@@ -87,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
     var out_file: Io.File.Writer = .init(.stdout(), io, &out_buf);
     const out = &out_file.interface;
 
-    if (!dry_run) try checkSafe(arena, io, common.spans.items, shm_prefix);
+    if (!dry_run) try cyclone.offline.checkSafe(arena, io, common.spans.items, shm_prefix, "deleting", "deletions");
 
     const spans = try arena.alloc(cyclone.Span, common.spans.items.len);
     for (common.spans.items, spans) |arg, *s| {
@@ -132,14 +132,14 @@ pub fn main(init: std.process.Init) !void {
     const dirs = deleter.dirs.values();
     const stripes = deleter.dirs.keys();
     const targets = try arena.alloc(cyclone.format.stripe.Copy, dirs.len);
-    for (dirs, stripes, targets) |*d, s, *t| {
+    for (dirs, stripes, targets) |d, s, *t| {
         if (d.deleted == 0) continue;
         t.* = d.syncTarget() catch cli.fatal("stripe {d}:{d}: copy {t} is in use with sync serial {d}, so the next sync would overwrite it; not writing anything", .{
             spanIndex(spans, s.span), s.block_index, d.source, d.header().sync_serial,
         });
     }
 
-    for (dirs, stripes, targets) |*d, s, target| {
+    for (dirs, stripes, targets) |d, s, target| {
         if (d.deleted == 0) continue;
         const si = spanIndex(spans, s.span);
         const old = d.header().sync_serial;
@@ -152,9 +152,9 @@ pub fn main(init: std.process.Init) !void {
         }
         try out.flush();
         d.prepareSync();
-        writeCopy(io, s.span.path, d, target) catch |err|
+        cyclone.offline.writeCopy(io, s.span.path, d, target) catch |err|
             cli.fatal("\n{s}: writing the directory: {s}; copy {t} is still intact", .{ s.span.path, @errorName(err), d.source });
-        verify(gpa, io, s, d, target) catch |err|
+        cyclone.offline.verify(gpa, io, s, d, target) catch |err|
             cli.fatal("\n{s}: the directory written does not read back: {s}", .{ s.span.path, @errorName(err) });
         try out.writeAll("\twritten\n");
     }
@@ -172,46 +172,4 @@ fn printUrl(out: *Io.Writer, key: *const cyclone.CacheKey, text: []const u8) !vo
 fn spanIndex(spans: []const cyclone.Span, span: *const cyclone.Span) usize {
     for (spans, 0..) |*s, i| if (s == span) return i;
     unreachable;
-}
-
-/// Refuses to go on while another process has a span open, and warns about
-/// ATS shared-memory directories, which a restart would use instead of the
-/// directory written here.
-fn checkSafe(arena: std.mem.Allocator, io: Io, spans: []const cli.SpanArg, shm_prefix: []const u8) !void {
-    var unreadable: usize = 0;
-    for (spans) |s| {
-        const o = cyclone.guard.openers(arena, io, s.path) catch |err|
-            cli.fatal("{s}: cannot check which processes have it open: {s}", .{ s.path, @errorName(err) });
-        if (o.found.len != 0) {
-            for (o.found) |p| std.debug.print("cyc: {s} is open in process {d} ({s})\n", .{ s.path, p.pid, p.name });
-            cli.fatal("stop ATS (and anything else using the spans) before deleting", .{});
-        }
-        unreadable = @max(unreadable, o.unreadable);
-    }
-    if (unreadable != 0)
-        std.debug.print("cyc: note: could not see the open files of {d} processes (other users'); run as root to check them too\n", .{unreadable});
-    const shm = try cyclone.guard.shmSegments(arena, io, shm_prefix);
-    if (shm.len != 0) {
-        std.debug.print("cyc: warning: /dev/shm has {d} ATS shared-memory segment(s) ({s}-*). With\n" ++
-            "     proxy.config.cache.shm.enabled, ATS restarts from those instead of the\n" ++
-            "     directory on disk, and these deletions would be undone. Remove them\n" ++
-            "     before starting ATS.\n", .{ shm.len, shm_prefix });
-    }
-}
-
-fn writeCopy(io: Io, path: []const u8, d: *const Directory, target: cyclone.format.stripe.Copy) !void {
-    const file = try Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
-    defer file.close(io);
-    try d.write(io, file, target);
-}
-
-/// Opens the stripe again from disk: ATS must now choose the copy written,
-/// and it must hold exactly what was meant to be written.
-fn verify(gpa: std.mem.Allocator, io: Io, s: *const cyclone.Stripe, d: *const Directory, target: cyclone.format.stripe.Copy) !void {
-    var again = try cyclone.Stripe.open(gpa, io, s.span, s.block_index, s.avg_obj_size);
-    defer again.close(gpa);
-    if (again.chosen != target) return error.OtherCopyChosen;
-    var back = try Directory.read(gpa, io, &again);
-    defer back.deinit(gpa);
-    if (!std.mem.eql(u8, back.raw, d.raw)) return error.ContentDiffers;
 }

@@ -39,11 +39,15 @@ pub const Deleter = struct {
     gpa: std.mem.Allocator,
     io: Io,
     cache: *Cache,
-    /// The directories changed so far, by stripe.
-    dirs: std.AutoArrayHashMapUnmanaged(*Stripe, Directory) = .empty,
+    /// The directories changed so far, by stripe. Each is allocated on its
+    /// own, so pointers to it stay valid as the map grows.
+    dirs: std.AutoArrayHashMapUnmanaged(*Stripe, *Directory) = .empty,
 
     pub fn deinit(self: *Deleter) void {
-        for (self.dirs.values()) |*d| d.deinit(self.gpa);
+        for (self.dirs.values()) |d| {
+            d.deinit(self.gpa);
+            self.gpa.destroy(d);
+        }
         self.dirs.deinit(self.gpa);
         self.* = undefined;
     }
@@ -68,14 +72,14 @@ pub const Deleter = struct {
         return .{ .span_index = ref.span_index, .block_index = ref.block_index, .removed = removed.items, .stale = stale };
     }
 
-    fn directory(self: *Deleter, s: *Stripe) !*Directory {
-        const gop = try self.dirs.getOrPut(self.gpa, s);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = Directory.read(self.gpa, self.io, s) catch |err| {
-                _ = self.dirs.swapRemove(s);
-                return err;
-            };
-        }
-        return gop.value_ptr;
+    /// The directory of `s` being changed, read from the span the first time.
+    pub fn directory(self: *Deleter, s: *Stripe) !*Directory {
+        if (self.dirs.get(s)) |d| return d;
+        const d = try self.gpa.create(Directory);
+        errdefer self.gpa.destroy(d);
+        d.* = try Directory.read(self.gpa, self.io, s);
+        errdefer d.deinit(self.gpa);
+        try self.dirs.put(self.gpa, s, d);
+        return d;
     }
 };

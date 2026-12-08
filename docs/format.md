@@ -257,6 +257,17 @@ object's other fragments keep their entries, unreachable without the head,
 until the cyclone buffer overwrites them. The Docs themselves are not
 touched.
 
+### Inserting an entry (`Directory::insert`)
+
+`cyc-insert` files entries as ATS does: the key's bucket head if it is
+empty; else the first empty row (1–3) of the bucket, unlinked from the
+segment's free list; else the free list's head. A row or free entry is
+linked at the chain's tail, so a probe that resumes after a collision cannot
+miss it. The entry gets the Doc's offset, its approximate size, the key's
+tag, the header's phase, `head` as below, and `pinned` clear. Where ATS
+purges a segment whose free list is empty (`freelist_clean` deletes every
+tenth head entry) or reinitializes one with a bad free list, cyclone refuses.
+
 ### Writing a directory back (`StripeSM::shutdown`)
 
 On shutdown ATS bumps `sync_serial` in the header, copies it to the footer,
@@ -410,6 +421,68 @@ alternate's body: one each for the two 2-alternate objects, two for the
 is added, the previous Doc stays, filed under the key of the alternate whose
 body it holds. Each multi-fragment object is a 2.4 KB
 vector Doc plus 1 MiB data fragments.
+
+### Writing an object (`cyc-insert`)
+
+What ATS writes for an HTTP object, checked against the fixture's objects
+(`tools/fixture/check-insert.sh`, part 1):
+
+- **Keys.** `earliest_key` is random, redrawn while its tag equals the URL
+  key's (`Cache::open_write`); data fragment *i* has key
+  `next_CacheKey` applied *i* times. The alternate's `object_key` is
+  `earliest_key`.
+- **Split.** With `frag = target_fragment_size - sizeof(Doc)` (1048504 by
+  default), ATS writes a fragment of `frag` bytes whenever more than
+  `frag + frag/4` bytes are still to come, and the rest at close
+  (`openWriteMain`, `openWriteClose`). If no fragment was written by then,
+  the whole body rides in the vector Doc (a single-fragment object). What
+  ATS writes depends on how the body arrived; cyclone uses a fixed rule
+  that reproduces all four multi-fragment objects in the fixture: a full
+  fragment while more than `frag + frag/4` bytes remain, then the rest (in
+  pieces of at most `MAX_FRAG_SIZE`). `frag_offsets` lists where fragments
+  1, 2, ... start.
+- **Docs.** Data fragments first, `hlen` 0, each filed under its own key,
+  fragment 0's entry marked head. Then the vector Doc, filed under the URL
+  key, head: alone, with `key = prev_CacheKey(earliest_key)`, or with the
+  body, with `key = earliest_key`. `total_len` is the body length in the
+  vector Doc; in a data fragment ATS writes the bytes received so far
+  (1085157 in `/large/1`'s first 1048504-byte fragment), cyclone the bytes
+  through that fragment. `sync_serial` is the header's; `write_serial` the
+  header's at the aggregation write; checksum `DOC_NO_CHECKSUM` unless
+  enabled.
+- **Space.** A Doc takes `round_to_approx_size(len)`: the directory's
+  approximate-size rounding (512 B units up to 32 KB, then 4 KB, 32 KB,
+  256 KB units), then the stripe header's `sector_size` (4096 in the
+  fixture). The padding is zeros (ATS leaves whatever its buffer held).
+- **Aggregation writes.** Docs are packed into buffers of at most
+  `AGG_SIZE` (4 MB) and written at `write_pos`; each write sets `agg_pos`
+  and `write_pos` past it, `last_write_pos` to where it began, and bumps
+  `write_serial` (`flush_aggregate_write_buffer`). Entries are inserted
+  after their buffer is written. On the next start, ATS's recovery reads
+  `[last_write_pos, write_pos)` as whole Docs whose `write_serial` is no
+  higher than the header's, and clears entries in the 8 MB past
+  `write_pos`; so the last write must stay under `RECOVERY_SIZE`, which
+  `AGG_SIZE` guarantees. Docs written past `write_pos` without moving it are
+  cleared by that recovery, which is also what happens to a `cyc-insert` cut
+  short before its directory is written.
+
+Not reproduced: the vector's bytes (see "Writing alternates"), random keys,
+how Docs fell into aggregation writes, and padding contents. Not supported:
+stripes past their first lap (writing over the previous lap needs ATS's
+evacuation of pinned and recently read objects) and writes that would reach
+the stripe's end (`agg_wrap`).
+
+Verified by `tools/fixture/check-insert.sh`: `/small/1` and `/large/1`,
+inserted again from the responses ATS cached (with its earliest key and
+times), have ATS's head Doc fields but `hlen`, ATS's alternates, fragments
+and directory entries. ATS master, started on a copy with a small object,
+one of six Docs in two aggregation writes, a 1.3 MB single-fragment object
+and a replaced object inserted, serves them byte for byte before and after
+a restart, serves the 56 other recorded responses, logs no clearing, and
+caches a new object from the origin in between. After an insert cut short
+between its Docs and its directory, it serves the cache as it was. It does
+not serve an insert whose `write_pos` was not advanced, nor one whose Docs
+have a `write_serial` above the header's.
 
 ## Alternates (`HTTPInfo`)
 

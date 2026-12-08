@@ -25,7 +25,11 @@ const Copy = stripe_fmt.Copy;
 const HeaderFooter = stripe_fmt.HeaderFooter;
 
 /// Offsets of fields written in a `StripeHeaderFooter`.
+const write_pos_offset = 16;
+const last_write_pos_offset = 24;
+const agg_pos_offset = 32;
 const sync_serial_offset = 52;
+const write_serial_offset = 56;
 const dirty_offset = 60;
 
 pub const Directory = struct {
@@ -36,6 +40,8 @@ pub const Directory = struct {
     raw: []u8,
     /// Entries deleted so far.
     deleted: u64 = 0,
+    /// Entries inserted so far.
+    inserted: u64 = 0,
 
     /// Reads the copy ATS would use.
     pub fn read(gpa: std.mem.Allocator, io: Io, stripe: *const Stripe) !Directory {
@@ -148,6 +154,94 @@ pub const Directory = struct {
             self.deleted += 1;
             self.put(s, e, .empty);
         }
+    }
+
+    /// Records an aggregation write of `n` bytes at the header's
+    /// `write_pos`, as `flush_aggregate_write_buffer` (Stripe.cc) does:
+    /// `agg_pos` and `write_pos` move past it, `last_write_pos` is where it
+    /// began, and `write_serial` goes up by one. The header only; a sync
+    /// does not copy these to the footer.
+    pub fn advance(self: *Directory, n: u64) void {
+        const h = self.header();
+        const from: u64 = @intCast(h.write_pos);
+        std.mem.writeInt(i64, self.raw[agg_pos_offset..][0..8], @intCast(from + n), .little);
+        std.mem.writeInt(i64, self.raw[last_write_pos_offset..][0..8], @intCast(from), .little);
+        std.mem.writeInt(i64, self.raw[write_pos_offset..][0..8], @intCast(from + n), .little);
+        std.mem.writeInt(u32, self.raw[write_serial_offset..][0..4], h.write_serial +% 1, .little);
+    }
+
+    /// `Directory::insert`: files `to_part` (offset, size, phase, flags)
+    /// under `slot`'s tag in its bucket. The entry is the bucket's head if
+    /// that is empty, else an empty row of the bucket, else one off the
+    /// segment's free list, appended at the chain's tail so that a probe
+    /// resuming from a collision cannot miss it. Where ATS purges a full
+    /// segment (`freelist_clean`) or reinitializes one with a bad free list
+    /// (`freelist_pop`), this refuses.
+    pub fn insert(self: *Directory, slot: Slot, to_part: Dir) error{ CorruptChain, SegmentFull, CorruptFreelist }!void {
+        const s = slot.segment;
+        const b: u16 = @intCast(slot.bucket * dir_fmt.depth);
+        const e: u16 = if (self.entry(s, b).isEmpty()) b else e: {
+            const row: u16 = for (1..dir_fmt.depth) |l| {
+                const r: u16 = b + @as(u16, @intCast(l));
+                if (self.entry(s, r).isEmpty()) {
+                    self.unlinkFromFreelist(s, r);
+                    break r;
+                }
+            } else try self.freelistPop(s);
+            // Append at the tail.
+            var last: u16 = b;
+            var steps: u64 = 0;
+            while (self.entry(s, last).next() != 0) {
+                steps += 1;
+                if (steps > self.maxBucketDepth()) return error.CorruptChain;
+                last = self.entry(s, last).next();
+                if (last >= self.segmentEntries()) return error.CorruptChain;
+            }
+            var ed = self.entry(s, row);
+            ed.setNext(0);
+            self.put(s, row, ed);
+            var ld = self.entry(s, last);
+            ld.setNext(row);
+            self.put(s, last, ld);
+            break :e row;
+        };
+        // `dir_assign_data` keeps the entry's own `next`.
+        var d = to_part;
+        d.setNext(self.entry(s, e).next());
+        d.setTag(slot.tag);
+        self.put(s, e, d);
+        self.inserted += 1;
+    }
+
+    /// `Directory::unlink_from_freelist`.
+    fn unlinkFromFreelist(self: *Directory, s: u64, e: u16) void {
+        const ed = self.entry(s, e);
+        if (ed.prev() != 0) {
+            var p = self.entry(s, ed.prev());
+            p.setNext(ed.next());
+            self.put(s, ed.prev(), p);
+        } else self.setFreelistHead(s, ed.next());
+        if (ed.next() != 0) {
+            var n = self.entry(s, ed.next());
+            n.setPrev(ed.prev());
+            self.put(s, ed.next(), n);
+        }
+    }
+
+    /// `freelist_pop`.
+    fn freelistPop(self: *Directory, s: u64) error{ SegmentFull, CorruptFreelist }!u16 {
+        const e = self.freelistHead(s);
+        if (e == 0) return error.SegmentFull;
+        if (e >= self.segmentEntries()) return error.CorruptFreelist;
+        const ed = self.entry(s, e);
+        if (!ed.isEmpty()) return error.CorruptFreelist;
+        self.setFreelistHead(s, ed.next());
+        if (ed.next() != 0) {
+            var h = self.entry(s, ed.next());
+            h.setPrev(0);
+            self.put(s, ed.next(), h);
+        }
+        return e;
     }
 
     /// The copy a sync writes: where the next `sync_serial` puts it. An
@@ -304,4 +398,67 @@ test "sync goes to the other copy with the next serial" {
     // B in use with an even serial: the sync would land on it.
     std.mem.writeInt(u32, d.raw[sync_serial_offset..][0..4], 8, .little);
     try testing.expectError(error.WouldOverwriteCopyInUse, d.syncTarget());
+}
+
+test "insert fills the head, then the bucket's rows, then the free list, at the tail" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    const s0: Slot = .{ .segment = 0, .bucket = 0, .tag = 7 };
+    var buf: [16]u16 = undefined;
+
+    try d.insert(s0, entryAt(100, 0, 0));
+    try testing.expectEqual(100, d.entry(0, 0).offset());
+    try testing.expectEqual(7, d.entry(0, 0).tag());
+    try testing.expectEqual(12, (try freeList(&d, &buf)).len);
+
+    // Rows 1-3 of bucket 0 next, each unlinked from the free list.
+    for ([_]u64{ 200, 300, 400 }, 1..) |off, row| {
+        try d.insert(.{ .segment = 0, .bucket = 0, .tag = 9 }, entryAt(off, 0, 0));
+        try testing.expectEqual(off, d.entry(0, row).offset());
+        try testing.expectEqual(9, d.entry(0, row).tag());
+        try testing.expectEqual(16 - 4 - row, (try freeList(&d, &buf)).len);
+    }
+    // The bucket's rows are full: the free list's head, linked at the tail.
+    const want = d.freelistHead(0);
+    try d.insert(s0, entryAt(500, 0, 0));
+    try testing.expectEqual(500, d.entry(0, want).offset());
+    var chain: [8]u64 = undefined;
+    var n: usize = 0;
+    var e: u16 = 0;
+    while (true) {
+        chain[n] = d.entry(0, e).offset();
+        n += 1;
+        e = d.entry(0, e).next();
+        if (e == 0) break;
+    }
+    try testing.expectEqualSlices(u64, &.{ 100, 200, 300, 400, 500 }, chain[0..n]);
+    try testing.expectEqual(8, (try freeList(&d, &buf)).len);
+    try testing.expectEqual(5, d.inserted);
+
+    // An inserted entry can be removed again, and its slot reused.
+    try testing.expect(try d.remove(s0, 500));
+    try d.insert(s0, entryAt(600, 0, 0));
+    try testing.expectEqual(600, d.entry(0, want).offset());
+}
+
+test "insert into a bucket whose head was emptied keeps the head's chain" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    try d.insert(.{ .segment = 0, .bucket = 1, .tag = 1 }, entryAt(10, 0, 0));
+    try testing.expectEqual(10, d.entry(0, 4).offset());
+    try testing.expectEqual(0, d.entry(0, 4).next());
+}
+
+test "a full segment is refused" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    var off: u64 = 1;
+    // Bucket 0 takes its head, its 3 rows and the 9 free rows of the other
+    // buckets; their heads are never on the free list.
+    while (off <= 13) : (off += 1) try d.insert(.{ .segment = 0, .bucket = 0, .tag = 1 }, entryAt(off, 0, 0));
+    try testing.expectEqual(0, d.freelistHead(0));
+    try testing.expectError(error.SegmentFull, d.insert(.{ .segment = 0, .bucket = 0, .tag = 1 }, entryAt(99, 0, 0)));
+    // Another bucket's empty head still takes one.
+    try d.insert(.{ .segment = 0, .bucket = 2, .tag = 1 }, entryAt(99, 0, 0));
+    try testing.expectEqual(99, d.entry(0, 8).offset());
 }

@@ -593,4 +593,14 @@ ats=$(echo "$out" | sed -n 's/^ATS: //p')
 echo "$out" | grep -v -e '^ATS: ' -e 'problems$' -e '^skip ' | sed 's/^/  /' >&2 || true
 check "cyc-delete (${ats:-ATS not run; set ATS_PREFIX})" "0 problems" "$(echo "$out" | tail -1)"
 
+# 14. cyc-insert on copies of the fixture (check-insert.sh): an object
+#     inserted from a response ATS cached has ATS's layout; new objects read
+#     back, and only directories and the space past write_pos change. With
+#     ATS_PREFIX, ATS serves them, before and after a restart, still caches,
+#     and does not serve the negative controls' broken inserts.
+out=$("$(dirname "$0")/check-insert.sh" "$fix" ${ATS_PREFIX:-} 2>&1) || true
+ats=$(echo "$out" | sed -n 's/^ATS: //p' | tail -1)
+echo "$out" | grep -v -e '^ATS: ' -e '^layout ' -e '^control ' -e '^cut short: ' -e 'problems$' -e '^skip ' | sed 's/^/  /' >&2 || true
+check "cyc-insert (${ats:-ATS not run; set ATS_PREFIX})" "0 problems" "$(echo "$out" | tail -1)"
+
 exit $fail

@@ -1,5 +1,6 @@
 //! cyclone: access to the Apache Traffic Server disk cache. Everything reads,
-//! except `dir_edit` and `delete`, which change stripe directories.
+//! except `dir_edit` and `delete`, which change stripe directories, and
+//! `insert`, which writes Docs.
 //!
 //! Targets the cache format of ATS master (cache DB version 24.3). See PLAN.md
 //! and docs/format.md for the on-disk layout.
@@ -22,7 +23,9 @@ pub const http_server = @import("http_server.zig");
 pub const conditional = @import("conditional.zig");
 pub const dir_edit = @import("dir_edit.zig");
 pub const delete = @import("delete.zig");
+pub const insert = @import("insert.zig");
 pub const guard = @import("guard.zig");
+pub const offline = @import("offline.zig");
 /// The text form of alternates shared with the ATS harness (tests and tools).
 pub const alt_spec = @import("alt_spec.zig");
 pub const format = struct {

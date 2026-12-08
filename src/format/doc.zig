@@ -103,6 +103,35 @@ pub const Doc = struct {
         };
     }
 
+    /// Writes the Doc into the first `headerLen` bytes of `b`, laid out as
+    /// `decode` reads it (`init_document` and the aggregator fill it in).
+    pub fn encode(d: Doc, b: []u8) void {
+        const hash_type = d.first_key.hash_type;
+        const kl = hash_type.keyLen();
+        std.debug.assert(b.len >= headerLen(hash_type));
+        const w = struct {
+            fn u(comptime T: type, bytes: []u8, at: usize, v: T) void {
+                std.mem.writeInt(T, bytes[at..][0..@sizeOf(T)], v, .little);
+            }
+        }.u;
+        const tail = 16 + kl + if (hash_type == .md5) kl else 0;
+        const key_at = if (hash_type == .md5) 16 + kl else tail + 24;
+        w(u32, b, 0, d.magic);
+        w(u32, b, 4, d.len);
+        w(u64, b, 8, d.total_len);
+        @memcpy(b[16..][0..kl], d.first_key.bytes[0..kl]);
+        @memcpy(b[key_at..][0..kl], d.key.bytes[0..kl]);
+        w(u32, b, tail, d.hlen);
+        b[tail + 4] = @backingInt(d.doc_type);
+        b[tail + 5] = d.v_major;
+        b[tail + 6] = d.v_minor;
+        b[tail + 7] = d.unused;
+        w(u32, b, tail + 8, d.sync_serial);
+        w(u32, b, tail + 12, d.write_serial);
+        w(u32, b, tail + 16, d.pinned);
+        w(u32, b, tail + 20, d.checksum);
+    }
+
     /// `Doc::prefix_len`: bytes before the data.
     pub fn prefixLen(d: Doc) u64 {
         return headerLen(d.first_key.hash_type) + @as(u64, d.hlen);
@@ -193,4 +222,14 @@ test "checksum sums chars after the Doc" {
     f[74] = 0x80;
     try testing.expectEqual(@as(u32, 0xFFFF_FF80), checksum(.md5, &f, true));
     try testing.expectEqual(@as(u32, 1 + 255 + 128), checksum(.md5, &f, false));
+}
+
+test "encode is the inverse of decode" {
+    for ([_]hash.HashType{ .md5, .sha256 }) |ht| {
+        const b = testDoc(ht);
+        const d = Doc.decode(ht, &b);
+        var out: [max_header_len]u8 = @splat(0);
+        d.encode(&out);
+        try testing.expectEqualSlices(u8, b[0..headerLen(ht)], out[0..headerLen(ht)]);
+    }
 }

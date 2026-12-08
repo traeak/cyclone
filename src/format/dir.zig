@@ -100,9 +100,67 @@ pub const Dir = struct {
         d.w[2] = i;
     }
 
+    /// `dir_set_offset`.
+    pub fn setOffset(d: *Dir, o: u64) void {
+        d.w[0] = @truncate(o);
+        d.w[1] = (d.w[1] & 0xff00) | @as(u16, @as(u8, @truncate(o >> 16)));
+        d.w[4] = @truncate(o >> 24);
+    }
+
+    /// `dir_set_approx_size`: the smallest unit whose 64 multiples reach
+    /// `s`, and the count of units minus one. `s` is a length already
+    /// rounded by `roundToApproxSize`, as ATS passes `agg_len`.
+    pub fn setApproxSize(d: *Dir, s: u64) void {
+        var b: u2 = 0;
+        while (b < 3 and s > sizeWithBlock(b)) b += 1;
+        const units = (s - 1) / blockSize(b);
+        d.w[1] = (d.w[1] & 0xff) | @as(u16, b) << 8 | @as(u16, @as(u6, @intCast(units))) << 10;
+    }
+
+    /// `dir_set_tag`: the low 12 bits of `t`.
+    pub fn setTag(d: *Dir, t: u32) void {
+        d.w[2] = (d.w[2] & ~@as(u16, 0xfff)) | @as(u16, @as(u12, @truncate(t)));
+    }
+
+    pub fn setPhase(d: *Dir, p: u1) void {
+        d.w[2] = (d.w[2] & ~@as(u16, 1 << 12)) | @as(u16, p) << 12;
+    }
+
+    pub fn setHead(d: *Dir, h: bool) void {
+        d.w[2] = (d.w[2] & ~@as(u16, 1 << 13)) | @as(u16, @intFromBool(h)) << 13;
+    }
+
+    pub fn setPinned(d: *Dir, p: bool) void {
+        d.w[2] = (d.w[2] & ~@as(u16, 1 << 14)) | @as(u16, @intFromBool(p)) << 14;
+    }
+
     /// `dir_clear`.
     pub const empty: Dir = .{ .w = @splat(0) };
 };
+
+/// `DIR_BLOCK_SIZE(b)`: the size unit for `big` = b.
+pub fn blockSize(b: u2) u64 {
+    return @as(u64, cache_block_size) << (3 * @as(u6, b));
+}
+
+/// `DIR_SIZE_WITH_BLOCK(b)`: the largest size the 6-bit count reaches.
+pub fn sizeWithBlock(b: u2) u64 {
+    return 64 * blockSize(b);
+}
+
+/// `round_to_approx_dir_size`: `l` rounded up to the unit an entry would
+/// record it in.
+pub fn roundToApproxDirSize(l: u64) u64 {
+    var b: u2 = 0;
+    while (b < 3 and l > sizeWithBlock(b)) b += 1;
+    return std.mem.alignForward(u64, l, blockSize(b));
+}
+
+/// `Stripe::round_to_approx_size`: the space a Doc of length `l` takes in
+/// the content area, also rounded to the stripe's sector size.
+pub fn roundToApproxSize(l: u64, sector_size: u64) u64 {
+    return std.mem.alignForward(u64, roundToApproxDirSize(l), sector_size);
+}
 
 /// Where a key lives in a directory (`Directory::probe`).
 pub const Slot = struct {
@@ -148,4 +206,40 @@ test "slot from key slices" {
     try std.testing.expectEqual(10 % 3, s.segment);
     try std.testing.expectEqual(7 % 5, s.bucket);
     try std.testing.expectEqual(0xbcd, s.tag);
+}
+
+test "setters write the fields the getters read" {
+    var d: Dir = .empty;
+    d.setNext(77);
+    d.setOffset(0x12_3456_789a);
+    d.setApproxSize(roundToApproxSize(1052891, 4096));
+    d.setTag(0xabcde);
+    d.setPhase(1);
+    d.setHead(true);
+    d.setPinned(false);
+    try std.testing.expectEqual(0x12_3456_789a, d.offset());
+    try std.testing.expectEqual(0xcde, d.tag());
+    try std.testing.expectEqual(1, d.phase());
+    try std.testing.expect(d.head());
+    try std.testing.expect(!d.pinned());
+    try std.testing.expectEqual(77, d.next());
+    d.setHead(false);
+    try std.testing.expect(!d.head());
+    try std.testing.expectEqual(1, d.phase());
+}
+
+test "approximate sizes as the fixture's entries have them" {
+    // Doc lengths ATS wrote and the sizes its entries record (sector 4096).
+    const cases = [_][2]u64{ .{ 3846, 4096 }, .{ 6409, 8192 }, .{ 2480, 4096 }, .{ 1048576, 1048576 }, .{ 1052891, 1081344 }, .{ 1061089, 1081344 } };
+    for (cases) |c| {
+        const r = roundToApproxSize(c[0], 4096);
+        try std.testing.expectEqual(c[1], r);
+        var d: Dir = .empty;
+        d.setApproxSize(r);
+        try std.testing.expectEqual(c[1], d.approxSize());
+    }
+    // Unit boundaries: 64 units of 512, then of 4 KB, 32 KB, 256 KB.
+    try std.testing.expectEqual(32768, roundToApproxDirSize(32768));
+    try std.testing.expectEqual(36864, roundToApproxDirSize(32769));
+    try std.testing.expectEqual(2 * 1024 * 1024 + 256 * 1024, roundToApproxDirSize(2 * 1024 * 1024 + 1));
 }

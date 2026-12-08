@@ -13,7 +13,7 @@ a conditional request, without running Traffic Server.
 Everything is **offline**: ATS must not be running on the spans while
 cyclone uses them. Everything is also **read-only**, except `cyc-delete`,
 which removes objects by changing stripe directories as ATS's own remove
-does.
+does, and `cyc-insert`, which writes objects as ATS's own writer does.
 
 ## Status
 
@@ -40,6 +40,7 @@ zig build test                     # unit tests, including the ATS golden data
 | `cyc-lookup` | find where a key lives: stripe, bucket, matching directory entries |
 | `cyc-doc` | read whole objects, and inspect spans, stripes, directories and single Docs |
 | `cyc-delete` | remove objects (writes to the spans) |
+| `cyc-insert` | write objects from saved responses (writes to the spans) |
 | `cyclone-d` | serve lookups, objects and bodies over HTTP/1.1 |
 
 `zig build cyc-key -- ARGS` builds and runs one tool. Each has `--help`.
@@ -110,6 +111,25 @@ users' processes). If ATS keeps its directories in shared memory
 before starting it again, or it will restart from them and the deletions are
 lost; `cyc-delete` warns when it sees them.
 
+## Inserting objects
+
+```
+$ cyc-insert --span /dev/sdb --span /dev/sdc 'http://example.com/a.js' a.js.http
+$ cyc-insert --span /dev/sdb --span /dev/sdc --replace --request-header 'Accept: */*' \
+      'http://example.com/a.js' a.js.http 'http://example.com/b.css' b.css.http
+```
+
+Each file is a raw HTTP/1.x response (status line, fields, empty line,
+body). `cyc-insert` stores it as the cached response to a GET of the URL,
+laid out as ATS's writer lays it out: data fragments, the vector Doc, and
+their directory entries, written after the stripe's write position, then the
+directory to its other copy as `cyc-delete` writes it. Docs reach the device
+before any directory points at them. It refuses a URL already cached (unless
+`--replace`), an empty body, and stripes that have wrapped or would wrap:
+overwriting older data needs ATS's evacuation, which it does not do yet. The
+same rules apply as for deleting: stop ATS first, and mind shared-memory
+directories.
+
 ## The service
 
 ```
@@ -148,17 +168,21 @@ source:
 - **A live ATS.** `tools/fixture/make-fixture.sh` runs ATS master in a sandbox
   in front of a test origin, fills two small spans with known objects
   (several fragments, Vary alternates, ETags), records what ATS logged and
-  served, and stops it cleanly. `tools/fixture/check.sh` then runs 13 checks of
+  served, and stops it cleanly. `tools/fixture/check.sh` then runs 14 checks of
   the tools and `cyclone-d` against that fixture, comparing them with ATS's
   logs and responses and with the bodies the origin sent.
 - **ATS reading what cyclone wrote.** For `cyc-delete`, the real ATS is
   started on a copy of the fixture that cyclone changed, and must miss
-  exactly the deleted objects and serve everything else unchanged.
+  exactly the deleted objects and serve everything else unchanged. For
+  `cyc-insert`, an object ATS cached is inserted again from the same
+  response and must get ATS's own layout; then ATS must serve inserted
+  objects byte for byte, before and after a restart, still cache new ones,
+  and refuse the inserts that negative controls break on purpose.
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic   # an installed ATS master
 zig build -Doptimize=ReleaseFast && tools/fixture/check.sh
-ATS_PREFIX=/path/to/ats tools/fixture/check.sh                  # also runs ATS on cyc-delete's output
+ATS_PREFIX=/path/to/ats tools/fixture/check.sh                  # also runs ATS on cyc-delete's and cyc-insert's output
 ```
 
 ## Documentation
@@ -173,8 +197,9 @@ ATS_PREFIX=/path/to/ats tools/fixture/check.sh                  # also runs ATS 
 ```
 src/format/   pure decoders over byte slices: span, stripe, dir, doc, http (alternates)
 src/          the library: key, url, assign, cache, stripe, dir, doc, object,
-              select, conditional, report; dir_edit, delete and guard for
-              cyc-delete; service and http_server for cyclone-d
+              select, conditional, report; dir_edit, delete, insert, guard
+              and offline for the tools that write; service and http_server
+              for cyclone-d
 src/bin/      the programs
 src/testdata/ golden data written by the ATS harnesses
 tools/        ATS harnesses (C++, built against an ATS checkout) and the fixture scripts

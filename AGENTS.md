@@ -6,14 +6,16 @@ in; docs/format.md is the on-disk format with ATS source references.
 
 ## Ground rules
 
-- **Offline, and read-only except `cyc-delete`.** The code may assume
-  nothing else uses the spans while it runs; do not add locking or
-  re-reading for a live cache. Only `dir_edit.zig` (through `cyc-delete`)
-  writes, and only directory copies, the way ATS's own sync writes them.
-  Everything else opens spans read-only and must stay that way. A new kind
-  of write needs the same standard: ATS itself started on cyclone's output
-  must accept it (see `check-delete.sh`), with a negative control showing
-  the check would fail without the change.
+- **Offline, and read-only except `cyc-delete` and `cyc-insert`.** The code
+  may assume nothing else uses the spans while it runs; do not add locking
+  or re-reading for a live cache. Only two things write: `dir_edit.zig`
+  writes directory copies, the way ATS's own sync writes them, and
+  `insert.zig` writes Docs past a stripe's `write_pos`, the way ATS's
+  aggregation writes do (on a stripe's first lap only). Everything else
+  opens spans read-only and must stay that way. A new kind of write needs
+  the same standard: ATS itself started on cyclone's output must accept it
+  (see `check-delete.sh`, `check-insert.sh`), with a negative control
+  showing the check would fail without the change.
 - **ATS master is the reference.** The source is at `../trafficserver`. When
   porting behaviour, port what ATS actually does, quirks included, and name
   the function and file it comes from in a comment (`SelectFromAlternates` in
@@ -33,8 +35,8 @@ zig build -Doptimize=ReleaseFast       # what check.sh and benchmarks use
 zig build test                         # unit tests, golden replays included
 zig build dev                          # alt-encode, which tools/ats-httpinfo/build.sh runs
 zig fmt src                            # before committing
-tools/fixture/check.sh                 # 13 checks against the fixture; needs a build first
-ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # check 13 also starts ATS on cyc-delete's output
+tools/fixture/check.sh                 # 14 checks against the fixture; needs a build first
+ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13 and 14 also start ATS on cyc-delete's and cyc-insert's output
 ```
 
 `check.sh` needs `tests/fixtures/basic` (not committed). Making it needs an
@@ -59,14 +61,15 @@ Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is.
 | `src/cache.zig` | spans + table + stripes + probe; shared by tools and service |
 | `src/object.zig` | head, alternates, fragment chain, `BodyReader`, ranges |
 | `src/select.zig`, `src/conditional.zig` | ATS's alternate selection and conditional requests |
-| `src/dir_edit.zig`, `src/delete.zig`, `src/guard.zig` | changing directories (ATS's remove and sync), deleting objects, and the checks before writing |
+| `src/dir_edit.zig`, `src/delete.zig`, `src/guard.zig`, `src/offline.zig` | changing directories (ATS's insert, remove and sync), deleting objects, the checks before writing and the directory write-back shared by the writing tools |
+| `src/insert.zig` | writing objects: ATS's fragment split and Doc keys, aggregation writes at `write_pos` |
 | `src/report.zig` | the JSON reports, shared by the tools and `cyclone-d` |
 | `src/service.zig` | `cyclone-d`'s operations, independent of transport; bodies are a pull `Source` |
 | `src/http_server.zig`, `src/bin/cyclone_d.zig` | HTTP/1.1 transport, listeners, shutdown |
-| `src/bin/` | the four programs; `src/cli.zig` holds the shared options |
+| `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh` |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh` |
 
 ## Golden data and the fixture
 
@@ -85,7 +88,9 @@ Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is.
 - New fixture data goes through `make-fixture.sh` (recorded from the live ATS,
   e.g. with `Cache-Control: only-if-cached`) and a check in `check.sh`.
 - `check.sh` runs under `/bin/sh` with `set -eu`: no bashisms, and guard
-  commands whose failure is expected (`wait $pid || true`).
+  commands whose failure is expected (`wait $pid || true`). A function
+  ending in `[ ... ] && cmd` returns 1 when the test is false and silently
+  ends the script; end it with `if ...; fi`.
 
 ## Pitfalls
 
@@ -99,6 +104,12 @@ Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is.
 - Copying spans elsewhere changes their path, and so their stripe hash: pass
   `--seed ORIGINAL_PATH` to cyclone and `hash_seed` in ATS's storage.yaml,
   as `check-delete.sh` does.
+- **The fixture's objects go stale** a day after it was recorded (max-age
+  86400). ATS then revalidates them with the origin instead of serving them
+  (502 when it is not running, not the 504 of a miss). The checks that start
+  ATS set `PROXY_CONFIG_HTTP_CACHE_WHEN_TO_REVALIDATE=3` (never stale).
+- `traffic_layout init` copies the install's own logs into a new runroot;
+  clear the log directory before grepping it for clearing messages.
 - ATS logs `recovery clearing offsets` on every restart; it is not a sign of
   a damaged directory. `clearing cache directory` or `clearing the disk`
   are.

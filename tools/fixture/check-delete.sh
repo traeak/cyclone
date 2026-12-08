@@ -93,6 +93,8 @@ else
   logdir=$rr/var/log/trafficserver
   sed -i -e "s|^runtimedir:.*|runtimedir: $rr/var/run|" -e "s|^logdir:.*|logdir: $logdir|" \
     -e "s|^cachedir:.*|cachedir: $rr/var/cache|" "$rr/runroot.yaml"
+  # traffic_layout copies the install's own logs; start with none.
+  rm -rf "$logdir"
   mkdir -p "$logdir" "$rr/var/run" "$rr/var/cache"
   etc=$(sed -n 's/^sysconfdir: *//p' "$rr/runroot.yaml")
   fetc=$(sed -n 's/^sysconfdir: *//p' "$fix/runroot/runroot.yaml")
@@ -115,7 +117,11 @@ cache:
     - id: 2
       size: 50%
 EOF
-  "$prefix/bin/traffic_server" --run-root="$rr/runroot.yaml" > "$tmp/ts.out" 2>&1 &
+  # The fixture's responses are fresh for a day after it was recorded; later,
+  # ATS would revalidate them with the origin (not running), so it is told to
+  # treat cached objects as never stale (when_to_revalidate 3).
+  PROXY_CONFIG_HTTP_CACHE_WHEN_TO_REVALIDATE=3 \
+    "$prefix/bin/traffic_server" --run-root="$rr/runroot.yaml" > "$tmp/ts.out" 2>&1 &
   ts_pid=$!
   for _ in $(seq 100); do
     curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" && break
