@@ -56,6 +56,49 @@ r Accept-Encoding	gzip
 s Vary	*
 end
 = -1 2 - 1 1.00100005 1 1 0 0
+case f9
+cfg 2 2 2 2 0
+c X	a
+r X	a
+s Vary	
+s Vary	*
+end
+= -1 2 - 1 1 1 0 0 0
+case f10
+cfg 2 2 2 2 0
+c X	a
+r X	b
+s Vary	Y
+s Vary	X
+end
+= -1 1 - 1 1 1 0 0 0
+case f11
+cfg 2 2 2 2 0
+c X	a
+r X	b
+s Vary	Y
+s Content-Type	text/plain
+s Vary	Z
+s vary	x
+end
+= -1 1 - 1 1 1 0 0 0
+case f12
+cfg 2 2 2 2 0
+c X	a
+r X	a
+s Vary	X
+s VARY	Cookie
+r Cookie	a=1
+end
+= -1 1 - 1 1 1 0 0 0
+case f13
+cfg 2 2 2 2 0
+c X	a
+r X	a
+s Vary	X
+s Vary	X, ,
+end
+= 1.00300312 0 - 1 1 1 0 0 0
 case 1
 cfg 2 2 2 2 0
 c Accept-Language	en-,fr;q=1,  en;q=0.001,  *;level=1;q=0.2
@@ -10077,7 +10120,7 @@ s Vary	X-Foo
 s Vary	X-Foo,Cookie, *
 s Content-Encoding	x-gzip
 end
-= -1 0 - 1 -1 1 0 0 1
+= -1 1 - 1 -1 1 0 0 1
 case 712
 cfg 2 2 2 2 0
 c Accept-Charset	iso-8859-1,utf-8;level=1 , koi8-r
@@ -11023,7 +11066,7 @@ s Content-Language	en-US,en
 s Vary	 , X-Foo,  Cookie
 s Content-Type	text/plain;charset=utf-8;format=flowed
 end
-= 0.702102184 0 0.699999988 1.00100005 1.00100005 1.00100005 1 0 0
+= -1 1 0.699999988 1.00100005 1.00100005 1.00100005 1 0 0
 case 778
 cfg 0 2 1 0 1
 c Accept	text/plain,text/plain,TEXT/HTML;Q=0.3, */*;level=1

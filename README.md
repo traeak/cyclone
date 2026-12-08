@@ -142,7 +142,9 @@ source:
   write golden data that the unit tests replay. This covers cache keys
   (`tools/ats-keygen`), the layout of the marshalled headers, alternate
   decoding, alternate selection, and conditional requests
-  (`tools/ats-httpinfo`).
+  (`tools/ats-httpinfo`). For writing alternates the harness goes further:
+  ATS unmarshals what cyclone encoded and must hold exactly what it holds
+  after storing the same headers itself.
 - **A live ATS.** `tools/fixture/make-fixture.sh` runs ATS master in a sandbox
   in front of a test origin, fills two small spans with known objects
   (several fragments, Vary alternates, ETags), records what ATS logged and

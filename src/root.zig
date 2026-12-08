@@ -23,12 +23,15 @@ pub const conditional = @import("conditional.zig");
 pub const dir_edit = @import("dir_edit.zig");
 pub const delete = @import("delete.zig");
 pub const guard = @import("guard.zig");
+/// The text form of alternates shared with the ATS harness (tests and tools).
+pub const alt_spec = @import("alt_spec.zig");
 pub const format = struct {
     pub const span = @import("format/span.zig");
     pub const stripe = @import("format/stripe.zig");
     pub const dir = @import("format/dir.zig");
     pub const doc = @import("format/doc.zig");
     pub const http = @import("format/http.zig");
+    pub const marshal = @import("format/marshal.zig");
 };
 
 pub const HashType = hash.HashType;

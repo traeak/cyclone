@@ -54,8 +54,11 @@ main()
   FIELD(HTTPCacheAlt, m_frag_offset_count);
   FIELD(HTTPCacheAlt, m_frag_offsets);
   FIELD(HTTPCacheAlt, m_integral_frag_offsets);
+  FIELD(HTTPCacheAlt, m_ext_buffer);
   FIELD(HTTPHdr, m_heap);
   CONST(HTTPCacheAlt::N_INTEGRAL_FRAG_OFFSETS);
+  CONST(CacheAltMagic::MARSHALED);
+  CONST(CacheAltMagic::MARSHALED_WKS);
 
   SIZE(HdrHeap);
   printf("const HDR_HEAP_HDR_SIZE %d\n", int(HDR_HEAP_HDR_SIZE));
@@ -67,13 +70,23 @@ main()
   FIELD(HdrHeap, m_next);
   FIELD(HdrHeap, m_free_size);
   FIELD(HdrHeap, m_ronly_heap);
+  FIELD(HdrHeap, m_read_write_heap);
+  FIELD(HdrHeap, m_lost_string_space);
+  CONST(HDR_BUF_RONLY_HEAPS);
+  CONST(HdrBufMagic::MARSHALED);
   SIZE(StrHeapDesc);
   FIELD(StrHeapDesc, m_heap_start);
   FIELD(StrHeapDesc, m_heap_len);
+  FIELD(StrHeapDesc, m_ref_count_ptr);
+  FIELD(StrHeapDesc, m_locked);
 
   BITS(HdrHeapObjImpl, m_type);
   BITS(HdrHeapObjImpl, m_length);
   BITS(HdrHeapObjImpl, m_obj_flags);
+  CONST(HdrHeapObjType::URL);
+  CONST(HdrHeapObjType::HTTP_HEADER);
+  CONST(HdrHeapObjType::MIME_HEADER);
+  CONST(HdrHeapObjType::FIELD_BLOCK);
 
   SIZE(HTTPHdrImpl);
   FIELD(HTTPHdrImpl, m_polarity);
@@ -86,10 +99,25 @@ main()
   FIELD(HTTPHdrImpl, u.resp.m_len_reason);
   FIELD(HTTPHdrImpl, u.resp.m_status);
   FIELD(HTTPHdrImpl, m_fields_impl);
+  CONST(HTTPType::REQUEST);
+  CONST(HTTPType::RESPONSE);
 
   SIZE(MIMEHdrImpl);
+  FIELD(MIMEHdrImpl, m_free_slot);
+  FIELD(MIMEHdrImpl, m_presence_bits);
+  FIELD(MIMEHdrImpl, m_slot_accelerators);
+  FIELD(MIMEHdrImpl, m_cooked_stuff);
   FIELD(MIMEHdrImpl, m_fblock_list_tail);
   FIELD(MIMEHdrImpl, m_first_fblock);
+  CONST(MIME_FIELD_FREE_SLOT_NONE);
+  FIELD(MIMECooked, m_cache_control);
+  FIELD(MIMECooked, m_pragma);
+  FIELD(MIMECookedCacheControl, m_mask);
+  FIELD(MIMECookedCacheControl, m_secs_max_age);
+  FIELD(MIMECookedCacheControl, m_secs_s_maxage);
+  FIELD(MIMECookedCacheControl, m_secs_max_stale);
+  FIELD(MIMECookedCacheControl, m_secs_min_fresh);
+  FIELD(MIMECookedPragma, m_no_cache);
 
   SIZE(MIMEFieldBlockImpl);
   CONST(MIME_FIELD_BLOCK_SLOTS);
@@ -106,6 +134,10 @@ main()
   BITS(MIMEField, m_len_value);
   BITS(MIMEField, m_readiness);
   BITS(MIMEField, m_flags);
+  BITS(MIMEField, m_n_v_raw_printable);
+  BITS(MIMEField, m_n_v_raw_printable_pad);
+  CONST(MIME_FIELD_SLOT_FLAGS_DUP_HEAD);
+  CONST(MIME_FIELD_SLOT_FLAGS_COOKED);
   CONST(MIME_FIELD_SLOT_READINESS_LIVE);
 
   SIZE(URLImpl);
@@ -131,4 +163,11 @@ main()
   FIELD(URLImpl, m_ptr_printed_string);
   FIELD(URLImpl, m_port);
   FIELD(URLImpl, m_url_type);
+  FIELD(URLImpl, m_scheme_wks_idx);
+  FIELD(URLImpl, m_type_code);
+  BITS(URLImpl, m_clean);
+  BITS(URLImpl, m_path_is_empty);
+  BITS(URLImpl, m_normalization_flags);
+  CONST(URLType::HTTP);
+  CONST(URLType::HTTPS);
 }

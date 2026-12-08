@@ -9,6 +9,13 @@
 #   selectq  runs ATS's alternate matching (HttpTransactCache.cc) on the cases
 #            from gen-select-cases.py; its output is
 #            src/testdata/select_golden.txt, which src/select.zig's tests replay.
+#   marshalq parses, marshals and unmarshals the cases from
+#            gen-marshal-cases.py; its output is src/testdata/marshal_golden.txt,
+#            which src/format/marshal.zig's tests replay. Then it unmarshals
+#            what cyclone's encoder writes for the same cases (alt-encode,
+#            from `zig build dev`) and the dumps must be identical. Given a
+#            fixture, every alternate ATS wrote there is also re-encoded, and
+#            ATS must read the same headers from both.
 #
 # usage: tools/ats-httpinfo/build.sh ATS_SOURCE_DIR [BUILD_DIR [FIXTURE_DIR]]
 #
@@ -40,7 +47,7 @@ link=$(echo "$cmds" | tail -1 | sed -E '
   s#-o src/proxy/hdrs/test_proxy_hdrs#-o PROG PROG.o#')
 
 cd "$build"
-for prog in layout altdump; do
+for prog in layout altdump marshalq; do
   eval "$compile -o $prog.o -c $here/$prog.cc"
   eval "$(echo "$link" | sed "s/PROG/$prog/g")"
 done
@@ -57,6 +64,20 @@ echo "wrote src/testdata/hdr_layout.txt ($(wc -l < "$root/src/testdata/hdr_layou
 python3 -I "$here/gen-select-cases.py" | ./selectq > "$root/src/testdata/select_golden.txt"
 echo "wrote src/testdata/select_golden.txt ($(grep -c '^case ' "$root/src/testdata/select_golden.txt") cases)"
 
+python3 -I "$here/gen-marshal-cases.py" | ./marshalq golden > "$root/src/testdata/marshal_golden.txt"
+echo "wrote src/testdata/marshal_golden.txt ($(grep -c '^case ' "$root/src/testdata/marshal_golden.txt") cases)"
+(cd "$root" && zig build dev)
+encode=$root/zig-out/bin/alt-encode
+awk '/^case /{buf=$0 "\n"; skip=0; next} /^skip/{skip=1; next} /^= /{buf=buf $0 "\n"; next}
+     /^end$/{if (!skip) printf "%send\n", buf}' "$root/src/testdata/marshal_golden.txt" > marshal_ats.txt
+"$encode" golden < "$root/src/testdata/marshal_golden.txt" | ./marshalq dump > marshal_cyclone.txt
+if diff -u marshal_ats.txt marshal_cyclone.txt > marshal.diff; then
+  echo "encoder: ATS reads cyclone's alternates as its own ($(grep -c '^case ' marshal_cyclone.txt) cases)"
+else
+  echo "encoder: ATS reads cyclone's alternates differently; see $build/marshal.diff" >&2
+  exit 1
+fi
+
 if [ -n "$fixture" ]; then
   fix=$fixture
   "$root/zig-out/bin/cyc-doc" dir --span "$fix/spans/span0.db" --span "$fix/spans/span1.db" --seed seed-span1 --docs --json |
@@ -67,6 +88,18 @@ for s in json.load(sys.stdin):
     for e in s["entries"]:
         if e["doc"]["magic_ok"] and e["doc"]["hlen"] > 0:
             print(spans[s["span_index"]], e["offset"])' "$fix/spans/span0.db" "$fix/spans/span1.db" |
-    sort -k1,1 -k2n | ./altdump > "$fix/alts_golden.txt"
+    sort -k1,1 -k2n > docs.txt
+  ./altdump < docs.txt > "$fix/alts_golden.txt"
   echo "wrote $fix/alts_golden.txt ($(grep -c '^doc ' "$fix/alts_golden.txt") alternates)"
+
+  # ATS's own alternates against cyclone's re-encoding of them, less the
+  # slot layout (empty slots left by deleted fields).
+  "$encode" reencode --orig < docs.txt | ./marshalq dump | python3 -I "$here/normalize-dump.py" > fixture_ats.txt
+  "$encode" reencode < docs.txt | ./marshalq dump | python3 -I "$here/normalize-dump.py" > fixture_cyclone.txt
+  if diff -u fixture_ats.txt fixture_cyclone.txt > fixture.diff; then
+    echo "encoder: the fixture's $(grep -c '^case ' fixture_cyclone.txt) alternates re-encode to the same headers"
+  else
+    echo "encoder: fixture alternates re-encode differently; see $build/fixture.diff" >&2
+    exit 1
+  fi
 fi

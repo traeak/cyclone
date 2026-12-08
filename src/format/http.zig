@@ -95,6 +95,10 @@ pub const layout = struct {
     /// port, path, params, query, fragment, in that order.
     pub const url_len = 4;
     pub const url_ptr = 24;
+    /// u32: m_url_type bits 0-7, m_type_code 8-15, m_clean 16,
+    /// m_path_is_empty 17, m_normalization_flags 18-19.
+    pub const url_bits = 108;
+    pub const url_path_is_empty_bit = 17;
 };
 
 pub const ObjType = enum(u8) {
@@ -124,6 +128,13 @@ pub const Url = struct {
     params: []const u8 = "",
     query: []const u8 = "",
     fragment: []const u8 = "",
+    /// The URL had a `?` or `#`, even with nothing after it: ATS then keeps
+    /// an empty string rather than none (`url_parse_http`).
+    has_query: bool = false,
+    has_fragment: bool = false,
+    /// No `/` at all after the authority (`m_path_is_empty`), as in
+    /// `http://h?q`; `http://h` alone gets one by convention.
+    path_is_empty: bool = false,
 
     /// The URL with each part present written out, as `url_print` does.
     pub fn format(u: Url, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -135,7 +146,8 @@ pub const Url = struct {
         }
         try w.writeAll(u.host);
         if (u.port.len != 0) try w.print(":{s}", .{u.port});
-        try w.print("/{s}", .{u.path});
+        if (!u.path_is_empty) try w.writeByte('/');
+        try w.writeAll(u.path);
         if (u.params.len != 0) try w.print(";{s}", .{u.params});
         if (u.query.len != 0) try w.print("?{s}", .{u.query});
         if (u.fragment.len != 0) try w.print("#{s}", .{u.fragment});
@@ -152,6 +164,9 @@ pub const Header = struct {
     /// Response only.
     status: i16 = 0,
     reason: []const u8 = "",
+    /// The status line had a reason, even an empty one (`HTTP/1.1 204 `
+    /// rather than `HTTP/1.1 304`).
+    has_reason: bool = false,
     /// Live fields in slot order, as ATS iterates them.
     fields: []const Field,
 
@@ -385,6 +400,7 @@ fn decodeHeap(gpa: std.mem.Allocator, buf: []const u8, avail: usize) Error!struc
         },
         .response => {
             header.reason = try h.str(hp + L.http_reason, try rd(u16, buf, hp + L.http_reason_len));
+            header.has_reason = try rd(u64, buf, hp + L.http_reason) != 0;
             header.status = try rd(i16, buf, hp + L.http_status);
         },
         else => {},
@@ -399,6 +415,9 @@ fn decodeUrl(h: Heap, at: usize) Error!Url {
         const len = try rd(u16, h.bytes, at + layout.url_len + 2 * i);
         @field(u, name) = try h.str(at + layout.url_ptr + 8 * i, len);
     }
+    u.has_query = try rd(u64, h.bytes, at + layout.url_ptr + 8 * 7) != 0;
+    u.has_fragment = try rd(u64, h.bytes, at + layout.url_ptr + 8 * 8) != 0;
+    u.path_is_empty = (try rd(u32, h.bytes, at + layout.url_bits) >> layout.url_path_is_empty_bit) & 1 != 0;
     return u;
 }
 
@@ -488,6 +507,8 @@ test "layout matches the ATS build (src/testdata/hdr_layout.txt)" {
         .{ "field URLImpl.m_len_fragment", L.url_len + 2 * 8 },
         .{ "field URLImpl.m_ptr_scheme", L.url_ptr },
         .{ "field URLImpl.m_ptr_fragment", L.url_ptr + 8 * 8 },
+        .{ "field URLImpl.m_url_type", L.url_bits },
+        .{ "bits URLImpl.m_path_is_empty", "108 17 1" },
     };
     const text = @embedFile("../testdata/hdr_layout.txt");
     inline for (want) |w| {

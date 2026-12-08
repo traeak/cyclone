@@ -507,6 +507,87 @@ Field names are stored as the origin sent them (`ETag`). ATS's
 `MIMEField::name_get()` gives its own spelling for a well-known name
 (`Etag`), so names compare without case against ATS's decoding (check 6).
 
+### Writing alternates (`src/format/marshal.zig`)
+
+cyclone encodes an alternate from decoded headers so that ATS master's
+`HTTPInfo::unmarshal` reads back the same headers, with the same derived
+state, as if ATS had parsed and stored them itself. The bytes differ from
+ATS's: `HdrHeap::marshal` copies a header's heaps as they are, dead objects
+and abandoned strings included, so ATS's output depends on how the header
+was built. cyclone writes each heap compactly: the 136-byte header,
+`HTTPHdrImpl`, `URLImpl` (requests), `MIMEHdrImpl` with its inline field
+block, the other field blocks, then every string once, in that order.
+
+| part | what cyclone writes |
+|---|---|
+| `HTTPCacheAlt` | magic `MARSHALED`, so no identity follows; `m_unmarshal_len` −1; the rest of each `HTTPHdr` (cached host, port, URL) zero, as newly constructed; the fragment table in full after the alternate when count > 4, and the first 4 offsets in the integral slots too |
+| `HdrHeap` | only the fields `check_marshalled` reads, the rest zero |
+| well-known-string indexes | −1 (method, scheme, each field), presence bits 0, accelerators all ones. With magic `MARSHALED` the reader rebuilds them all from the strings (`recompute_alt_wks_indices`) |
+| duplicate fields | chained in slot order through `m_next_dup`, the first one flagged `DUP_HEAD` (1); names compared ASCII case-insensitively (`mime_hdr_field_attach`) |
+| `COOKED` flag (2) | on every `Cache-Control` and `Pragma` field (`mime_field_name_set`) |
+| cooked values | computed as below (`MIMEHdrImpl::recompute_cooked_stuff`); `m_free_slot` −1 |
+| URL | `m_port` from the port's leading digits, and a port beyond 65535 dropped (`URLImpl::set_port`); `m_url_type` 0 without a scheme, 2 for `https` and `wss` in any case or exactly `https+unix`, else 1 (`URLImpl::set_scheme`); `m_clean` 1; `m_path_is_empty` as given; no printed string |
+| field slots | `n_v_raw_printable` 0, readiness live, no empty slots |
+
+ATS distinguishes a missing string (null pointer) from an empty one, and
+cyclone keeps the difference where its parser makes one: a query or fragment
+after a bare `?` or `#`, a status line with a reason that is empty
+(`HTTP/1.1 204 `) rather than absent (`HTTP/1.1 304`), and field values,
+which are never null. Every other empty string is a null pointer.
+
+**Cooked values.** `MIMEHdrImpl` keeps a digest of `Cache-Control` and
+`Pragma` that ATS reads when it decides freshness, and that is not rebuilt
+on reading. Cache-Control is read from the first of the targeted headers
+present (`proxy.config.http.cache.targeted_cache_control_headers`, which
+HttpSM applies to the server response; cyclone's `Options`), else from
+`Cache-Control`, including all its duplicates:
+
+- A single field whose value is exactly `public` or `private,no-cache`
+  (any case) sets those bits and nothing else.
+- Otherwise values are split on commas outside double quotes, trimmed of
+  spaces and tabs, a leading and a trailing quote dropped, empty values
+  skipped (`HdrCsvIter`). Each value's leading token is matched, without
+  case, against the 13 directives (`max-age` 1<<0, `no-cache`, `no-store`,
+  `no-transform`, `max-stale`, `min-fresh`, `only-if-cached`, `public`,
+  `private`, `must-revalidate`, `proxy-revalidate`, `s-maxage` 1<<11,
+  `need-revalidate-once` 1<<12); anything else sets nothing. An argument
+  after a directive that takes no number, or after an unknown one, is
+  skipped: `=` and a token or a quoted-string (`private="Set-Cookie"`,
+  `public=1`; ATS master since #13912, November 2026).
+- `max-age`, `s-maxage`, `max-stale` and `min-fresh` need `=` right after
+  the name and a digit or `-` right after it, read as an int32 and clamped
+  (`mime_parse_integer`). Otherwise the directive's bit is cleared, also
+  if an earlier value set it. A valueless `max-stale` means any age
+  (INT_MAX).
+- Anything else but spaces and tabs after the directive or its argument
+  makes the value malformed: it clears the bits that value set, though a
+  number it stored stays (`max-age=60 x` leaves mask 0 and max-age 60),
+  and then sets `no-cache`, `no-store` and `private` for every token
+  anywhere in the value that names one (`max-age=600; private` sets
+  `private` and max-age 600; `restrictive_cc_directives_in`, since
+  #13913).
+
+Pragma `no-cache` is set by a single field whose value is exactly
+`no-cache`, or by any value whose leading token is `no-cache`.
+
+What ATS does and cyclone does not reproduce: the original spacing between
+a field's name and value (ATS's parser sets `n_v_raw_printable` to reprint
+it; cyclone's fields print as `Name: value`), and the empty slots and stale
+accelerators that deleted fields leave behind.
+
+Verified against ATS (`tools/ats-httpinfo/build.sh`, ATS master at
+5c9ba32006, December 2026): `marshalq.cc` parses
+266 generated cases (`gen-marshal-cases.py`: field blocks, duplicates,
+about 130 Cache-Control and Pragma cases, 6 with targeted headers, 41 URLs,
+status lines, fragment tables, 60 random mixes; 3 more URLs ATS's parser
+rejects) with ATS's own parser, marshals and unmarshals them, and
+dumps everything ATS then holds, including the indexes it rebuilt, the
+header printed and copied. ATS unmarshalling cyclone's encoding of the same
+input must give an identical dump, and does. Every alternate in the fixture
+is re-encoded too, and ATS reads the same headers from both. The golden
+dumps (`src/testdata/marshal_golden.txt`) are replayed by the unit tests
+without ATS.
+
 ## Whole objects
 
 How ATS reads an object (`CacheVC::openReadStartHead`,
@@ -578,9 +659,10 @@ body, and the fragments read are exactly those the table puts the range in.
   the default 2 skips them unless the stored response has Vary. When neither
   request has the header, or both have it byte for byte, the factor is
   1.001.
-- Then Vary: every header it names must be in both requests with equal
-  comma-separated values (case and white space aside), or in neither;
-  `Vary: *` never matches.
+- Then Vary: every header it names, on any of its field lines (ATS master
+  since #14263, December 2026; before, only the first line), must be in
+  both requests with equal comma-separated values (case and white space
+  aside), or in neither; `Vary: *` never matches.
 - The highest quality wins; a tie goes to the smaller document age
   (RFC 2616 13.2.3 from the stored times, Age and Date), and among equal
   ages to the later alternate. Nothing is chosen unless the best quality is
@@ -597,7 +679,8 @@ Verified two ways. `tools/ats-httpinfo/selectq.cc` runs ATS's own
 `calculate_quality_of_match`, the four `calculate_quality_of_*_match`
 functions, `CalcVariability`, `match_content_encoding` and
 `mime_parse_date` on the cases from `gen-select-cases.py`; the unit tests
-replay its output (`src/testdata/select_golden.txt`, 808 cases and 27 dates).
+replay its output (`src/testdata/select_golden.txt`, 813 cases and 27 dates,
+from ATS master at 5c9ba32006).
 40,000 further random cases also matched. And `make-fixture.sh` asks the live
 ATS for 29 variants of three objects with `Cache-Control: only-if-cached`;
 check 9 confirms `cyc-doc object --select` picks the alternate whose body

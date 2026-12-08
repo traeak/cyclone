@@ -144,6 +144,13 @@ FIXED = [
     [("c", "X", '"a,b"'), ("r", "X", '"a,b"'), ("s", "Vary", "X")],
     [("c", "X", '"a\\",b"'), ("r", "X", '"a\\",b"'), ("s", "Vary", "x")],
     [("c", "Accept-Encoding", "gzip"), ("r", "Accept-Encoding", "gzip"), ("s", "Vary", "*")],
+    # Every Vary field line counts (#14263): a mismatch or "*" on a later line.
+    [("c", "X", "a"), ("r", "X", "a"), ("s", "Vary", ""), ("s", "Vary", "*")],
+    [("c", "X", "a"), ("r", "X", "b"), ("s", "Vary", "Y"), ("s", "Vary", "X")],
+    [("c", "X", "a"), ("r", "X", "b"), ("s", "Vary", "Y"), ("s", "Content-Type", "text/plain"), ("s", "Vary", "Z"),
+     ("s", "vary", "x")],
+    [("c", "X", "a"), ("r", "X", "a"), ("s", "Vary", "X"), ("s", "VARY", "Cookie"), ("r", "Cookie", "a=1")],
+    [("c", "X", "a"), ("r", "X", "a"), ("s", "Vary", "X"), ("s", "Vary", "X, ,")],
 ]
 
 

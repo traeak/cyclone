@@ -143,25 +143,36 @@ pub fn quality(cfg: Config, client: []const Field, cached_req: []const Field, ca
 }
 
 /// `CalcVariability`: every header the response's Vary names must be in
-/// both requests with matching values, or in neither.
+/// both requests with matching values, or in neither. The names come from
+/// every Vary field line, in order (ATS master since #14263; before it,
+/// only the first line counted).
 fn variability(cfg: Config, client: []const Field, cached_req: []const Field, cached_resp: []const Field, m: *Match) void {
-    const vary = first(cached_resp, "Vary") orelse return;
+    for (cached_resp) |line| {
+        if (!std.ascii.eqlIgnoreCase(line.name, "Vary")) continue;
+        if (!varyLine(cfg, client, cached_req, line.value, m)) return;
+    }
+}
+
+/// One Vary line's members (`value_get_comma_list`); false once the
+/// result is decided.
+fn varyLine(cfg: Config, client: []const Field, cached_req: []const Field, vary: []const u8, m: *Match) bool {
     var it = tokens(vary, ',');
     while (it.next()) |name| {
         if (name.len == 0) continue;
         if (std.mem.eql(u8, name, "*")) {
             m.variability = .all;
             m.vary_field = name;
-            return;
+            return false;
         }
         if (cfg.global_user_agent_header and std.ascii.eqlIgnoreCase(name, "User-Agent")) continue;
         if (cfg.ignore_accept_encoding_mismatch == 1 and std.ascii.eqlIgnoreCase(name, "Accept-Encoding")) continue;
         if (!varyValuesMatch(cached_req, client, name)) {
             m.variability = .some;
             m.vary_field = name;
-            return;
+            return false;
         }
     }
+    return true;
 }
 
 /// `HttpCompat::do_vary_header_values_match`: the same comma-separated
@@ -876,6 +887,22 @@ test "quality: Vary rules out a different Accept-Encoding" {
     const plain = [_]Field{.{ .name = "Content-Type", .value = "text/plain" }};
     m = quality(.{}, &gz, &none, &plain);
     try testing.expectEqual(@as(f32, 1.0), m.quality);
+}
+
+test "every Vary line counts (#14263)" {
+    const cookie = [_]Field{.{ .name = "Cookie", .value = "a=1" }};
+    const none = [_]Field{};
+    const resp = [_]Field{ .{ .name = "Vary", .value = "X-Foo" }, .{ .name = "vary", .value = "Cookie" } };
+    var m: Match = .{};
+    variability(.{}, &none, &cookie, &resp, &m);
+    try testing.expectEqual(Variability.some, m.variability);
+    try testing.expectEqualStrings("Cookie", m.vary_field);
+
+    // An empty first line does not hide a later "*".
+    const star = [_]Field{ .{ .name = "Vary", .value = "" }, .{ .name = "Vary", .value = "*" } };
+    m = .{};
+    variability(.{}, &none, &none, &star, &m);
+    try testing.expectEqual(Variability.all, m.variability);
 }
 
 test "accept qualities" {

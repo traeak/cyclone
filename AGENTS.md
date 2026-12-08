@@ -31,6 +31,7 @@ in; docs/format.md is the on-disk format with ATS source references.
 zig build                              # debug build
 zig build -Doptimize=ReleaseFast       # what check.sh and benchmarks use
 zig build test                         # unit tests, golden replays included
+zig build dev                          # alt-encode, which tools/ats-httpinfo/build.sh runs
 zig fmt src                            # before committing
 tools/fixture/check.sh                 # 13 checks against the fixture; needs a build first
 ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # check 13 also starts ATS on cyc-delete's output
@@ -50,7 +51,8 @@ Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is.
 
 | | |
 |---|---|
-| `src/format/` | pure decoders over byte slices, no I/O: span, stripe, dir, doc, http (alternate vector, header heaps) |
+| `src/format/` | pure decoders over byte slices, no I/O: span, stripe, dir, doc, http (alternate vector, header heaps); `marshal.zig` encodes alternates (the inverse of `http.zig`, with ATS's cooked Cache-Control values) |
+| `src/alt_spec.zig` | the text form of alternates in `marshal_golden.txt`, shared by the tests and `alt-encode` |
 | `src/key.zig`, `src/url.zig` | cache keys; URL → key |
 | `src/assign.zig` | the stripe assignment table |
 | `src/span.zig`, `src/stripe.zig`, `src/dir.zig`, `src/doc.zig` | reading those structures from a span |
@@ -63,15 +65,18 @@ Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is.
 | `src/http_server.zig`, `src/bin/cyclone_d.zig` | HTTP/1.1 transport, listeners, shutdown |
 | `src/bin/` | the four programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
-| `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions |
+| `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
 | `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh` |
 
 ## Golden data and the fixture
 
 - `tools/ats-keygen/build.sh ../trafficserver` regenerates
   `src/testdata/key_golden.txt`; `tools/ats-httpinfo/build.sh ../trafficserver`
-  regenerates `hdr_layout.txt` and `select_golden.txt` (the selection cases
-  and the `cond` blocks for conditionals, from `gen-select-cases.py`).
+  regenerates `hdr_layout.txt`, `select_golden.txt` (the selection cases
+  and the `cond` blocks for conditionals, from `gen-select-cases.py`) and
+  `marshal_golden.txt` (from `gen-marshal-cases.py`), and fails unless ATS
+  reads cyclone's encoded alternates exactly as it reads its own. Given the
+  fixture as a third argument, it also re-encodes every fixture alternate.
 - The harnesses build into `.ats-build/`. **If `../trafficserver` has moved
   (rebase, pull), rerun `build.sh`** before trusting a mismatch: a stale
   object there once produced 15 false conditional mismatches.

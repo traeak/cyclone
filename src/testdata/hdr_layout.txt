@@ -14,8 +14,11 @@ field HTTPCacheAlt.m_response_received_time 184 8
 field HTTPCacheAlt.m_frag_offset_count 192 4
 field HTTPCacheAlt.m_frag_offsets 200 8
 field HTTPCacheAlt.m_integral_frag_offsets 208 32
+field HTTPCacheAlt.m_ext_buffer 240 8
 field HTTPHdr.m_heap 0 8
 const HTTPCacheAlt::N_INTEGRAL_FRAG_OFFSETS 4
+const CacheAltMagic::MARSHALED 3703234285
+const CacheAltMagic::MARSHALED_WKS 3703234286
 const sizeof(HdrHeap) 136
 const HDR_HEAP_HDR_SIZE 136
 field HdrHeap.m_magic 0 4
@@ -26,12 +29,22 @@ field HdrHeap.m_writeable 28 1
 field HdrHeap.m_next 32 8
 field HdrHeap.m_free_size 40 4
 field HdrHeap.m_ronly_heap 56 72
+field HdrHeap.m_read_write_heap 48 8
+field HdrHeap.m_lost_string_space 128 4
+const HDR_BUF_RONLY_HEAPS 3
+const HdrBufMagic::MARSHALED 3703242477
 const sizeof(StrHeapDesc) 24
 field StrHeapDesc.m_heap_start 8 8
 field StrHeapDesc.m_heap_len 16 4
+field StrHeapDesc.m_ref_count_ptr 0 8
+field StrHeapDesc.m_locked 20 1
 bits HdrHeapObjImpl.m_type 0 0 8
 bits HdrHeapObjImpl.m_length 0 8 20
 bits HdrHeapObjImpl.m_obj_flags 0 28 4
+const HdrHeapObjType::URL 2
+const HdrHeapObjType::HTTP_HEADER 3
+const HdrHeapObjType::MIME_HEADER 4
+const HdrHeapObjType::FIELD_BLOCK 5
 const sizeof(HTTPHdrImpl) 48
 field HTTPHdrImpl.m_polarity 4 4
 field HTTPHdrImpl.m_version 8 2
@@ -43,9 +56,24 @@ field HTTPHdrImpl.u.resp.m_ptr_reason 16 8
 field HTTPHdrImpl.u.resp.m_len_reason 24 2
 field HTTPHdrImpl.u.resp.m_status 26 2
 field HTTPHdrImpl.m_fields_impl 40 8
+const HTTPType::REQUEST 1
+const HTTPType::RESPONSE 2
 const sizeof(MIMEHdrImpl) 592
+field MIMEHdrImpl.m_free_slot 4 4
+field MIMEHdrImpl.m_presence_bits 8 8
+field MIMEHdrImpl.m_slot_accelerators 16 16
+field MIMEHdrImpl.m_cooked_stuff 32 24
 field MIMEHdrImpl.m_fblock_list_tail 56 8
 field MIMEHdrImpl.m_first_fblock 64 528
+const MIME_FIELD_FREE_SLOT_NONE -1
+field MIMECooked.m_cache_control 0 20
+field MIMECooked.m_pragma 20 1
+field MIMECookedCacheControl.m_mask 0 4
+field MIMECookedCacheControl.m_secs_max_age 4 4
+field MIMECookedCacheControl.m_secs_s_maxage 8 4
+field MIMECookedCacheControl.m_secs_max_stale 12 4
+field MIMECookedCacheControl.m_secs_min_fresh 16 4
+field MIMECookedPragma.m_no_cache 0 1
 const sizeof(MIMEFieldBlockImpl) 528
 const MIME_FIELD_BLOCK_SLOTS 16
 field MIMEFieldBlockImpl.m_freetop 4 4
@@ -60,6 +88,10 @@ field MIMEField.m_len_name 26 2
 bits MIMEField.m_len_value 28 0 24
 bits MIMEField.m_readiness 28 28 2
 bits MIMEField.m_flags 28 30 2
+bits MIMEField.m_n_v_raw_printable 28 24 1
+bits MIMEField.m_n_v_raw_printable_pad 28 25 3
+const MIME_FIELD_SLOT_FLAGS_DUP_HEAD 1
+const MIME_FIELD_SLOT_FLAGS_COOKED 2
 const MIME_FIELD_SLOT_READINESS_LIVE 2
 const sizeof(URLImpl) 112
 field URLImpl.m_len_scheme 4 2
@@ -84,3 +116,10 @@ field URLImpl.m_ptr_fragment 88 8
 field URLImpl.m_ptr_printed_string 96 8
 field URLImpl.m_port 106 2
 field URLImpl.m_url_type 108 1
+field URLImpl.m_scheme_wks_idx 104 2
+field URLImpl.m_type_code 109 1
+bits URLImpl.m_clean 108 16 1
+bits URLImpl.m_path_is_empty 108 17 1
+bits URLImpl.m_normalization_flags 108 18 2
+const URLType::HTTP 1
+const URLType::HTTPS 2

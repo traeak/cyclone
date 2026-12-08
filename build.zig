@@ -9,6 +9,12 @@ const tools = [_]struct { name: []const u8, src: []const u8, desc: []const u8 }{
     .{ .name = "cyclone-d", .src = "src/bin/cyclone_d.zig", .desc = "Serve lookups and objects over HTTP/1.1" },
 };
 
+/// Programs for checking cyclone against ATS, built by `zig build dev`
+/// (tools/ats-httpinfo/build.sh runs them); not installed otherwise.
+const dev_tools = [_]struct { name: []const u8, src: []const u8 }{
+    .{ .name = "alt-encode", .src = "tools/ats-httpinfo/alt_encode.zig" },
+};
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -43,5 +49,19 @@ pub fn build(b: *std.Build) void {
 
         const exe_tests = b.addTest(.{ .root_module = exe.root_module });
         test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+    }
+
+    const dev_step = b.step("dev", "Build the programs that check cyclone against ATS");
+    for (dev_tools) |tool| {
+        const exe = b.addExecutable(.{
+            .name = tool.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(tool.src),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "cyclone", .module = mod }},
+            }),
+        });
+        dev_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
 }
