@@ -228,7 +228,8 @@ entry phase != header phase:  valid if blk >= (agg_pos  - start) / 512     # las
 ATS also counts its in-memory write buffer, which is empty offline. On
 startup, ATS runs recovery (`handle_recover_from_data`) and may drop
 entries near `write_pos` that were written after the last directory sync.
-cyclone reports the directory as it is on disk.
+cyclone reports the directory as it is on disk, or with `--recover` as
+recovery leaves it (see "Startup recovery" below).
 
 An object's head and its earliest data fragment must also pass
 `Stripe::dir_agg_valid`, which ATS checks after reading them
@@ -317,6 +318,71 @@ changes bytes only in the two directory copies written, and ATS master
 started on the copy misses exactly those objects (504 for
 `only-if-cached`), serves the other 51 recorded responses unchanged, clears
 nothing, and still misses them after its own shutdown sync.
+
+### Startup recovery (`StripeSM::handle_recover_from_data`)
+
+The directory on disk is the last one synced; Docs written since are past
+its `write_pos`, and entries for what they overwrote are still in it. On
+every start, before using a stripe, ATS walks the Docs written since and
+clears the entries in that space. `src/recover.zig` ports it; `--recover`
+(`cyc-doc`, `cyc-lookup`, `cyclone-d`) applies it in memory, so cyclone
+reads as ATS would after starting, and `cyc-doc stripe --recover` prints
+what it clears. The walk, reading 8 MB (`RECOVERY_SIZE`) at a time:
+
+1. Start at the header's `last_write_pos` (the stripe's start if that is at
+   the end). The Docs from there to `write_pos` (the last aggregation write
+   before the sync) must each have the Doc magic and a `write_serial` no
+   higher than the header's; if not, the whole directory is cleared ("no
+   valid directory found while recovering").
+2. Walk on over Docs whose `sync_serial` equals the last one accepted, or
+   rises to at most the header's plus one (a sync began meanwhile). At the
+   first other Doc, or bytes that are not a Doc, stop; but within
+   `AGG_SIZE` of the stripe's end go on from the start instead, since the
+   writer may have wrapped early. After a wrap, a first Doc at the start
+   that is not a Doc or has a lower `write_serial` ends the walk at the
+   end less `EVACUATION_SIZE`.
+3. Add `EVACUATION_SIZE` (8 MB) to where the walk stopped. If that is still
+   before `write_pos` but within 8 MB of it, recovery has lapped the stripe:
+   the whole directory is cleared. If it came back to `write_pos` exactly
+   after wrapping, nothing is. Otherwise every entry whose Doc starts in
+   `[write_pos, that point)` is emptied, whatever its phase, wrapping past
+   the end (`Directory::clear_range`, then `cleanup`), and ATS logs
+   "recovery clearing offsets of Stripe ... : [write_pos, point]". The
+   directory is written back with a new `sync_serial`, one more than the
+   highest seen, of the other parity; `write_pos` is not moved.
+
+Quirks kept: the first piece sets the serial to follow from the last Doc
+before `write_pos` (ATS compares with `last_write_serial`, still 0); the
+highest serial counts only Docs of the piece the walk ended in; a point
+past the stripe's end has the stripe's end subtracted, not its length.
+Where a debug ATS would fail an assertion (`write_pos` not after
+`last_write_pos`, or the first Docs not ending at `write_pos`) cyclone
+reports an error; a Doc whose length rounds to 0, on which ATS would loop,
+too.
+
+Writing most of a lap without a sync defeats the walk. A run ending
+between 16 and 8 MB short of the old `write_pos` loses the whole
+directory; one ending closer, or past it, stops the walk there and clears
+only the 8 MB after `write_pos`, so entries the run overwrote stay in the
+directory.
+Their Docs no longer carry their keys, so reads miss them, but a debug
+build of ATS aborts on the first such read (`doc->magic == DOC_MAGIC` in
+`CacheVC::handleReadDone`). That is why `cyc-insert` limits a run to a lap
+less 20 MB (`run_margin`).
+
+Verified by `check-insert-wrapped.sh` (check 16) against ATS master on the
+wrapped fixture: before each ATS start on a copy cyclone changed,
+`cyc-doc stripe --recover` predicted the range ATS then logged, serials
+included, and cyclone reading with `--recover` served exactly what ATS
+served: the untouched copy (cleared `[85196800, 93585408]`, 75 served),
+after a wrapping insert (57), after an insert cut short before its
+directory (37), and after cut-short runs longer than `cyc-insert` allows
+(fault `long_run_no_directory`): 38 objects of 3 MB (a range ending
+before the old `write_pos`, 5 served), 39 (the whole directory cleared,
+nothing served) and 42 (past the old `write_pos`; ATS logged the
+predicted `[85196800, 87269376]`, then aborted on a read, as above).
+Without `--recover`, cyclone serves two objects ATS's recovery dropped on
+the untouched copy (negative control).
 
 ## Key → stripe
 

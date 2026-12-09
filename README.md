@@ -90,6 +90,13 @@ $ cyc-doc object --span /dev/sdb --span /dev/sdc KEY --alt 1 --range bytes=0-102
 fragment that is missing or does not match; `--body` exits 1 if the object is
 incomplete. Most commands take `--json`.
 
+The tools read the directory as it is on disk. After an unclean stop, ATS
+drops entries on its next start for the space written since the directory
+was last saved. With `--recover`, `cyc-doc`, `cyc-lookup` and `cyclone-d`
+read as ATS would after starting: they make the same change in memory
+without writing the spans. `cyc-doc stripe --recover` prints the range
+ATS will clear.
+
 ## Deleting objects
 
 ```
@@ -181,6 +188,11 @@ source:
   response and must get ATS's own layout; then ATS must serve inserted
   objects byte for byte, before and after a restart, still cache new ones,
   and refuse the inserts that negative controls break on purpose.
+- **ATS's startup recovery.** Before each of those ATS starts, cyclone
+  predicts what ATS's recovery will clear from the directory; ATS must log
+  the same range, and cyclone reading with `--recover` must serve exactly
+  what ATS then serves, including runs cut short that clear the whole
+  directory.
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic   # an installed ATS master
@@ -201,8 +213,9 @@ ATS_PREFIX=/path/to/ats tools/fixture/check.sh                  # also runs ATS 
 ```
 src/format/   pure decoders over byte slices: span, stripe, dir, doc, http (alternates)
 src/          the library: key, url, assign, cache, stripe, dir, doc, object,
-              select, conditional, report; dir_edit, delete, insert, guard
-              and offline for the tools that write; service and http_server
+              select, conditional, report, recover (ATS's startup recovery);
+              dir_edit, delete, insert, guard and offline for the tools that
+              write; service and http_server
               for cyclone-d
 src/bin/      the programs
 src/testdata/ golden data written by the ATS harnesses

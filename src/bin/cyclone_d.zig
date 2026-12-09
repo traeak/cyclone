@@ -29,7 +29,7 @@ const usage =
     \\
     \\options:
     \\
-++ cli.Common.help ++
+++ cli.Common.help ++ cli.Common.recover_help ++
     \\  --volumes N,M,...   volumes of the host record, in order (as for cyc-lookup)
     \\  --unix PATH         listen on a unix domain socket; repeatable. A stale socket
     \\                      file at PATH is removed first

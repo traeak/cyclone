@@ -9,6 +9,7 @@ const span_fmt = @import("format/span.zig");
 const Span = span_mod.Span;
 const StripeBlock = span_mod.StripeBlock;
 const Issue = span_mod.Issue;
+const recover_mod = @import("recover.zig");
 
 pub const Geometry = fmt.Geometry;
 pub const HeaderFooter = fmt.HeaderFooter;
@@ -45,6 +46,15 @@ pub const Stripe = struct {
     /// segment), once `loadDirectory` has read them. Null: lookups read
     /// the directory from the span.
     entries: ?[]u8 = null,
+    /// What ATS's startup recovery does to this stripe, once
+    /// `recoverInMemory` has applied it to `entries`.
+    recovery: ?Recovery = null,
+
+    pub const Recovery = struct {
+        outcome: recover_mod.Outcome,
+        /// Entries in use that the clearing emptied.
+        cleared: u64,
+    };
 
     /// Reads the stripe's directory headers and footers. Fails only on I/O
     /// errors; an unusable stripe opens with `chosen == null`.
@@ -115,6 +125,37 @@ pub const Stripe = struct {
             if (try self.span.file.readPositionalAll(io, chunk, base + off) != chunk.len) return error.Truncated;
         }
         self.entries = raw;
+    }
+
+    /// Loads the directory and changes it in memory as ATS's startup
+    /// recovery would (`recover.zig`), so lookups see what a restarted ATS
+    /// would find. The span is not written. Does nothing for a stripe with
+    /// no usable directory, or one already recovered.
+    pub fn recoverInMemory(self: *Stripe, gpa: std.mem.Allocator, io: Io) !void {
+        if (self.recovery != null) return;
+        const h = self.header() orelse return;
+        try self.loadDirectory(gpa, io);
+        const outcome = try recover_mod.scan(gpa, io, self.span.file, self.geometry, h);
+        var cleared: u64 = 0;
+        switch (outcome) {
+            .unsynced, .nothing => {},
+            .clear => |c| {
+                var d = try @import("dir_edit.zig").Directory.read(gpa, io, self);
+                defer d.deinit(gpa);
+                cleared = try recover_mod.apply(&d, c);
+                @memcpy(self.entries.?, d.entriesBytes());
+                for (self.freelist, 0..) |*f, s| f.* = d.freelistHead(s);
+            },
+            .clear_all => {
+                const e = self.entries.?;
+                for (0..e.len / 10) |i| {
+                    if (std.mem.readInt(u16, e[i * 10 ..][0..2], .little) != 0 or e[i * 10 + 2] != 0 or
+                        std.mem.readInt(u16, e[i * 10 + 8 ..][0..2], .little) != 0) cleared += 1;
+                }
+                @memset(e, 0);
+            },
+        }
+        self.recovery = .{ .outcome = outcome, .cleared = cleared };
     }
 
     /// Header of the copy in use.

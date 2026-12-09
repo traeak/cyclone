@@ -65,6 +65,7 @@ without `tests/fixtures/wrapped` checks 15 and 16 are.
 | `src/select.zig`, `src/conditional.zig` | ATS's alternate selection and conditional requests |
 | `src/dir_edit.zig`, `src/delete.zig`, `src/guard.zig`, `src/offline.zig` | changing directories (ATS's insert, remove and sync), deleting objects, the checks before writing and the directory write-back shared by the writing tools |
 | `src/insert.zig` | writing objects: ATS's fragment split and Doc keys, aggregation writes at `write_pos` |
+| `src/recover.zig` | ATS's startup recovery (`handle_recover_from_data`): what it clears; `--recover` applies it in memory |
 | `src/report.zig` | the JSON reports, shared by the tools and `cyclone-d` |
 | `src/service.zig` | `cyclone-d`'s operations, independent of transport; bodies are a pull `Source` |
 | `src/http_server.zig`, `src/bin/cyclone_d.zig` | HTTP/1.1 transport, listeners, shutdown |

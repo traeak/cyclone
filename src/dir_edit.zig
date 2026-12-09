@@ -239,6 +239,40 @@ pub const Directory = struct {
         for (0..self.geometry.segments) |s| try self.cleanSegment(s);
     }
 
+    /// `Directory::clear_range` (CacheDir.cc): empties every entry whose
+    /// directory offset (`Dir.offset()`, blocks plus one) is in
+    /// `[from, to)`, whatever its phase, then cleans every segment, which
+    /// unlinks them (`Directory::cleanup`). Returns how many it emptied.
+    pub fn clearRange(self: *Directory, from: i64, to: i64) error{CorruptChain}!u64 {
+        var n: u64 = 0;
+        for (0..self.geometry.segments) |s| {
+            for (0..self.segmentEntries()) |i| {
+                var d = self.entry(s, i);
+                const o: i64 = @intCast(d.offset());
+                if (o >= from and o < to) {
+                    if (o != 0) n += 1;
+                    d.setOffset(0);
+                    self.put(s, i, d);
+                }
+            }
+        }
+        for (0..self.geometry.segments) |s| try self.cleanSegment(s);
+        return n;
+    }
+
+    /// Sets `sync_serial` in header and footer, as recovery does before it
+    /// writes the directory back (`handle_recover_from_data`, `Ldone`).
+    pub fn setSyncSerial(self: *Directory, serial: u32) void {
+        std.mem.writeInt(u32, self.raw[sync_serial_offset..][0..4], serial, .little);
+        std.mem.writeInt(u32, self.raw[self.footerStart() + sync_serial_offset ..][0..4], serial, .little);
+    }
+
+    /// The entries alone, as `Stripe.entries` holds them.
+    pub fn entriesBytes(self: *const Directory) []const u8 {
+        const at: usize = @intCast(self.geometry.headerLen());
+        return self.raw[at..][0..@intCast(self.geometry.entryCount() * dir_fmt.entry_len)];
+    }
+
     /// Records an aggregation write of `n` bytes at the header's
     /// `write_pos`, as `flush_aggregate_write_buffer` (Stripe.cc) does:
     /// `agg_pos` and `write_pos` move past it, `last_write_pos` is where it

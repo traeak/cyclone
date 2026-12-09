@@ -28,7 +28,7 @@ const usage =
     \\
     \\options:
     \\
-++ cli.Common.help ++
+++ cli.Common.help ++ cli.Common.recover_help ++
     \\  --volumes N,M,...   volumes of the host record, in order: a hosting.config
     \\                      volume= list or @volume= remap directive (default: all
     \\                      volumes, in the order ATS finds them on the spans)

@@ -26,7 +26,7 @@ const usage =
     \\
     \\options:
     \\
-++ cli.Common.help ++
+++ cli.Common.help ++ cli.Common.recover_help ++
     \\  --block S:B         only stripe block B of span S (both 0-based, as `span` lists them)
     \\  --segment N         dir: only directory segment N
     \\  --entries           dir: list entries in use (all of them, valid or not)
@@ -290,6 +290,7 @@ fn stripeCommand(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, out: 
             if (only) |o| if (o[1] != bi) continue;
             var stripe = try cyclone.Stripe.open(gpa, io, &span, bi, common.avgObjSize(b.number));
             defer stripe.close(gpa);
+            if (common.recover) try stripe.recoverInMemory(gpa, io);
             try reports.append(arena, try cyclone.report.stripeReport(gpa, io, arena, si, &stripe));
         }
     }
@@ -354,12 +355,23 @@ fn printStripe(out: *Io.Writer, r: StripeReport) !void {
     } else {
         try out.writeAll("\nusing       none\n");
     }
+    if (r.recovery) |rec| try printRecovery(out, rec);
 
     if (r.issues.len != 0) {
         try out.writeAll("\n");
         for (r.issues) |issue| try out.print("{s}: {s}\n", .{ @tagName(issue.severity), issue.message });
     }
     if (r.diagnosis) |d| try printDiagnosis(out, r, d);
+}
+
+fn printRecovery(out: *Io.Writer, rec: cyclone.Stripe.Recovery) !void {
+    try out.writeAll("recovery    ");
+    switch (rec.outcome) {
+        .unsynced => try out.writeAll("none: the directory was never synced\n"),
+        .nothing => try out.writeAll("nothing to clear: recovery came round to write_pos\n"),
+        .clear => |c| try out.print("clears offsets [{d}, {d}]: {d} entries; sync_serial {d} next {d}\n", .{ c.write_pos, c.recover_pos, rec.cleared, c.sync_serial, c.next_sync_serial }),
+        .clear_all => |why| try out.print("clears the whole directory ({s}): {d} entries\n", .{ @tagName(why), rec.cleared }),
+    }
 }
 
 fn printDiagnosis(out: *Io.Writer, r: StripeReport, d: cyclone.stripe.Diagnosis) !void {
@@ -422,6 +434,7 @@ fn dirCommand(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, out: *Io
             if (only) |o| if (o[1] != bi) continue;
             var stripe = try cyclone.Stripe.open(gpa, io, &span, bi, common.avgObjSize(b.number));
             defer stripe.close(gpa);
+            if (common.recover) try stripe.recoverInMemory(gpa, io);
             var o = opts;
             o.hash_type = common.hash_type;
             try reports.append(arena, try dirReport(gpa, io, arena, si, &stripe, o));
@@ -471,8 +484,10 @@ fn dirReport(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, si: usize
     var stats: cyclone.dir.Stats = .{};
     for (0..stripe.geometry.segments) |s| {
         if (opts.segment) |want| if (want != s) continue;
-        var seg = try cyclone.dir.Segment.read(gpa, io, stripe, s);
-        defer seg.deinit(gpa);
+        // The directory in memory when loaded (as --recover leaves it).
+        const buf = try gpa.alloc(u8, if (stripe.entries == null) cyclone.dir.Segment.byteLen(stripe) else 0);
+        defer gpa.free(buf);
+        var seg = try cyclone.dir.Segment.get(io, stripe, s, buf);
         stats.add(try cyclone.dir.segmentStats(gpa, stripe, &seg));
         if (!opts.entries) continue;
         for (0..seg.buckets) |b| {

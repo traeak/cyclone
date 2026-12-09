@@ -633,6 +633,8 @@ EOF
   #     the inserted objects and exactly the recorded ones that must
   #     survive; refusals change nothing; an insert cut short loses only what
   #     its Docs overwrote; a wrap that keeps the phase fails the check.
+  #     With ATS, also ATS's startup recovery: cyclone predicts the range
+  #     ATS logs clearing, and reads with --recover what ATS serves.
   out=$("$(dirname "$0")/check-insert-wrapped.sh" "$wfix" ${ATS_PREFIX:-} 2>&1) || true
   ats=$(echo "$out" | sed -n 's/^ATS after the insert (\(.*\)):.*/\1/p')
   echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true

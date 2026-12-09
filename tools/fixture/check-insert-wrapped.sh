@@ -24,8 +24,20 @@
 #     alone loses some), then on the inserted copy: it serves the inserted
 #     objects and exactly the recorded ones that must survive.
 #  4. an insert cut short after its Docs: ATS loses what the Docs overwrote
-#     and nothing else. Negative control: a wrap that keeps phase and cycle
-#     must not pass the check of part 3.
+#     and nothing else.
+#  5. ATS's startup recovery, ported (recover.zig): for every ATS start
+#     on a copy cyclone changed, `cyc-doc stripe --recover` predicts the
+#     range ATS logs clearing (or that it clears the whole directory), and
+#     cyclone reading with --recover serves exactly what ATS served. The
+#     runs cut short include ones longer than cyc-insert allows
+#     (long_run_no_directory): one whose recovery clears the whole
+#     directory, one just shorter, and one that went past the old
+#     write_pos, where recovery clears little and leaves entries on
+#     overwritten space (only its range is compared: a debug ATS aborts
+#     reading one). Negative control: on the untouched copy, reads
+#     without --recover differ from ATS's.
+#  6. Negative control: a wrap that keeps phase and cycle must not pass the
+#     check of part 3.
 #
 # Ends with "N problems".
 set -eu
@@ -236,22 +248,75 @@ EOF
   done
   problem "ATS did not start: $(tail -5 "$2")"
 }
-stop_ats() { # LOG: keeps the recovery line in LOG.recovery
+stop_ats() { # LOG [cleared]: keeps recovery's lines in LOG.recovery; with
+  # "cleared", recovery clearing the whole directory is expected
   if ! kill -TERM $ts_pid 2>/dev/null; then
     echo "  (ATS had exited: $(grep -h -m1 -i -e 'fatal' -e 'assert' -e 'failed' "$1" "$logdir/diags.log" 2>/dev/null | head -1))"
   fi
   wait $ts_pid || true
   ts_pid=
-  grep -h "recovery clearing offsets" "$logdir/diags.log" > "$1.recovery" || true
+  grep -h -e "recovery clearing offsets" -e "no valid directory found while recovering" "$logdir/diags.log" > "$1.recovery" || true
   bad=$(cat "$1" "$logdir/diags.log" 2>/dev/null |
     grep -i -e "clearing the disk" -e "clearing cache directory" -e "bad footer" -e "no valid directory" || true)
-  if [ -n "$bad" ]; then problem "ATS log: $bad"; fi
+  if [ -n "$bad" ] && [ "${2:-}" != cleared ]; then problem "ATS log: $bad"; fi
 }
-# ats DIR NAME WANT: ATS on DIR's copy serves WANT and nothing else of all.
+# ats DIR NAME [cleared]: ATS on DIR's copy; what it serves of all in
+# NAME.got.
 ats() {
   start_ats "$1" "$tmp/$2.ts"
   w fetch "$proxy_port" "$tmp/all" > "$tmp/$2.got"
-  stop_ats "$tmp/$2.ts"
+  stop_ats "$tmp/$2.ts" "${3:-}"
+}
+
+# predict DIR NAME: before ATS starts on DIR's copy as NAME (it writes
+# the directory it recovers), what cyclone predicts recovery does, and
+# what cyclone reads with --recover.
+predict() {
+  "$bin/cyc-doc" stripe $(spans_of "$1") --recover | sed -n 's/^recovery *//p' > "$tmp/$2.pred"
+  w read "$bin" "$(spans_of "$1") --recover" "$tmp/all" > "$tmp/$2.rec"
+}
+# recovered NAME [range]: the prediction matches the recovery ATS logged,
+# and (unless "range") cyclone with --recover served what ATS served.
+recovered() {
+  pred=$(cat "$tmp/$1.pred")
+  logged=$(cat "$tmp/$1.ts.recovery")
+  case $pred in
+    "clears offsets "*)
+      want=$(echo "$pred" | sed 's/^clears offsets \(\[[0-9]*, [0-9]*\]\).*\(sync_serial [0-9]* next [0-9]*\)$/\1 \2/')
+      got=$(echo "$logged" | sed -n 's/.*recovery clearing offsets of Stripe .* : //p' | head -1) ;;
+    "clears the whole directory"*)
+      want="the whole directory"
+      got=$(echo "$logged" | grep -q "no valid directory found while recovering" && echo "the whole directory" || true) ;;
+    *)
+      want=$pred
+      got=$logged ;;
+  esac
+  if [ "$want" != "$got" ]; then
+    problem "$1: cyclone predicts recovery clears $want; ATS logged: $logged"
+    return
+  fi
+  if [ "${2:-}" = range ]; then
+    echo "$1: recovery clears $want, as ATS logged"
+    return
+  fi
+  out=$(same "$tmp/$1.rec" "$tmp/$1.got")
+  if [ -n "$out" ]; then
+    problem "$1: cyclone with --recover and ATS differ: $out"
+    return
+  fi
+  echo "$1: recovery clears $want, as ATS logged; cyclone with --recover serves the $(awk -F'\t' '$2 == 200' "$tmp/$1.got" | wc -l) ATS served"
+}
+# same A B: the same URLs served, with the same bodies; prints differences.
+same() {
+  python3 -I - "$1" "$2" <<'PY2'
+import sys
+def load(p):
+    return {u: (s == "200", h if s == "200" else "-") for u, s, h in (l.rstrip("\n").split("\t") for l in open(p) if l.strip())}
+a, b = load(sys.argv[1]), load(sys.argv[2])
+diff = sorted(u for u in a.keys() | b.keys() if a.get(u) != b.get(u))
+if diff:
+    print(f"{len(diff)} URLs, first {diff[0]}: {a.get(diff[0])} and {b.get(diff[0])}")
+PY2
 }
 
 # Nothing to revalidate against, but ATS must not reach a real origin.
@@ -261,16 +326,27 @@ origin_pid=$!
 # Baseline: the untouched fixture. Its recovery alone clears entries past
 # write_pos.
 copy "$tmp/b"
+predict "$tmp/b" base
+# Negative control: without --recover, cyclone reads what ATS loses.
+w read "$bin" "$(spans_of "$tmp/b")" "$tmp/all" > "$tmp/base.norec"
 ats "$tmp/b" base
 w expect "$tmp/snap.json" "$tmp/before.json" "$tmp/before.json" "$tmp/base.ts.recovery" > "$tmp/base.want" 2> "$tmp/base.note"
 cleared=$(sed -n 's/.* lost //p' "$tmp/base.note")
 compare "ATS on the untouched copy (its recovery cleared $cleared)" "$tmp/base.want" "$tmp/base.got" || true
+recovered base
+if [ -z "$(same "$tmp/base.norec" "$tmp/base.got")" ]; then
+  problem "control: cyclone without --recover serves what ATS serves; the recovery check shows nothing"
+else
+  echo "control: without --recover, cyclone serves objects ATS's recovery dropped"
+fi
 
+predict "$tmp/a" ins
 ats "$tmp/a" ins
 w expect "$tmp/snap.json" "$tmp/before.json" "$tmp/a.json" "$tmp/ins.ts.recovery" > "$tmp/ins.expect" 2> "$tmp/ins.note"
 cat "$tmp/ins.expect" "$tmp/new" > "$tmp/ins.want"
 compare "ATS after the insert ($(sed -n 's/.* lost //p' "$tmp/ins.note") recorded objects lost, the $count inserted served)" \
   "$tmp/ins.want" "$tmp/ins.got" || true
+recovered ins
 
 # ATS writing into the directory cyclone wrapped and cleaned: 300 new
 # objects from the origin, then a restart (its own sync and recovery).
@@ -294,14 +370,59 @@ echo "ATS cached 300 objects into the wrapped directory, and served them and the
 # 4. Cut short after the Docs: the old directory, and recovery.
 copy "$tmp/c"
 CYCLONE_INSERT_FAULT=no_directory "$bin/cyc-insert" $(spans_of "$tmp/c") "$@" > /dev/null 2>&1 || problem "cut short: cyc-insert failed"
+predict "$tmp/c" cut
 ats "$tmp/c" cut
 w expect "$tmp/snap.json" "$tmp/before.json" "$tmp/before.json" "$tmp/cut.ts.recovery" > "$tmp/cut.want" 2> "$tmp/cut.note"
 grep -q "recovery clearing" "$tmp/cut.ts.recovery" || problem "cut short: ATS logged no recovery"
 compare "cut short: ATS ($(sed -n 's/.* lost //p' "$tmp/cut.note") recorded objects lost to recovery, none inserted)" \
   "$tmp/cut.want" "$tmp/cut.got" || true
+recovered cut
 rm -rf "$tmp/c" "$tmp/b"
 
-# Negative control: a wrap that keeps phase and cycle.
+# 5. Runs cut short that cyc-insert would refuse. The first length (in
+# 3 MB objects) for which cyclone predicts that recovery clears the whole
+# directory, the one before it, and the first after it.
+long_args() { # N: N objects, the bodies reused
+  for n in $(seq 1 "$1"); do printf '%s %s ' "$origin/long/$n" "$tmp/r$(((n - 1) % count + 1))"; done
+}
+long_cut() { # N DIR
+  copy "$2"
+  CYCLONE_INSERT_FAULT=long_run_no_directory "$bin/cyc-insert" $(spans_of "$2") $(long_args "$1") > /dev/null 2>&1 ||
+    problem "long run of $1 cut short: cyc-insert failed"
+}
+all_at=
+for n in $(seq 30 45); do
+  long_cut "$n" "$tmp/l"
+  if "$bin/cyc-doc" stripe $(spans_of "$tmp/l") --recover | grep -q "^recovery *clears the whole"; then
+    all_at=$n
+    break
+  fi
+done
+if [ -z "$all_at" ]; then
+  problem "no run of 30 to 45 objects makes recovery clear the whole directory"
+else
+  cp "$tmp/all" "$tmp/all.short"
+  for n in $((all_at - 1)) "$all_at" $((all_at + 3)); do
+    long_cut "$n" "$tmp/l"
+    long_args "$n" | tr ' ' '\n' | grep "^$origin/long/" > "$tmp/long.urls"
+    cat "$tmp/all.short" "$tmp/long.urls" > "$tmp/all"
+    predict "$tmp/l" "long$n"
+    if [ "$n" = "$all_at" ]; then ats "$tmp/l" "long$n" cleared; else ats "$tmp/l" "long$n"; fi
+    if [ "$n" -gt "$all_at" ]; then
+      # Past the old write_pos recovery clears little, and entries are
+      # left on overwritten space: a debug ATS aborts reading one
+      # (ink_assert(doc->magic == DOC_MAGIC) in CacheVC::handleReadDone),
+      # so only the range it logged at start is compared.
+      recovered "long$n" range
+    else
+      recovered "long$n"
+    fi
+  done
+  cp "$tmp/all.short" "$tmp/all"
+fi
+rm -rf "$tmp/l"
+
+# 6. Negative control: a wrap that keeps phase and cycle.
 copy "$tmp/n"
 CYCLONE_INSERT_FAULT=wrap_keeping_phase "$bin/cyc-insert" $(spans_of "$tmp/n") "$@" > /dev/null 2>&1 || true
 ats "$tmp/n" neg

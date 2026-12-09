@@ -95,6 +95,8 @@ pub fn main(init: std.process.Init) !void {
             cli.fatal("{s}: {s}", .{ arg.path, @errorName(err) });
     }
     defer for (spans) |*s| s.close(gpa, io);
+    // Writing starts from the directory on disk, as ATS will.
+    if (common.recover) cli.fatal("--recover is for the tools that only read", .{});
     var cache = cyclone.Cache.init(gpa, io, spans, common.cacheConfig(volumes)) catch |err| switch (err) {
         error.NoStripes => cli.fatal("no stripes{s}", .{if (volumes != null) " in the given --volumes" else ""}),
         else => return err,

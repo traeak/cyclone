@@ -458,6 +458,9 @@ pub const StripeReport = struct {
     diagnosis: ?stripe_mod.Diagnosis,
     /// Directory statistics, when asked for (a walk of every segment).
     dir_stats: ?dir.Stats = null,
+    /// What ATS's startup recovery does, when the stripe was read with
+    /// `--recover`.
+    recovery: ?stripe_mod.Stripe.Recovery = null,
 
     pub const CopyReport = struct {
         header: ?stripe_mod.HeaderFooter,
@@ -507,6 +510,7 @@ pub fn stripeReport(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, sp
         .freelist = try arena.dupe(u16, s.freelist),
         .issues = issues,
         .diagnosis = diagnosis,
+        .recovery = s.recovery,
     };
 }
 

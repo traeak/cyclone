@@ -64,6 +64,10 @@ pub const Fault = enum {
     no_directory,
     /// A wrap that keeps phase and cycle.
     wrap_keeping_phase,
+    /// `no_directory` after a run the run-length limit would refuse: a
+    /// crash after most of a lap written without a sync, for which ATS's
+    /// recovery clears the stripe or more than the run.
+    long_run_no_directory,
 };
 
 /// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a
@@ -281,7 +285,7 @@ pub const Writer = struct {
                 c.wraps += 1;
             }
             c.pos += approx;
-            if (c.covered + c.pos + run_margin > lap) return error.RunTooLong;
+            if (self.opts.fault != .long_run_no_directory and c.covered + c.pos + run_margin > lap) return error.RunTooLong;
         }
         // What the run overwrites, and the evacuation window after it.
         const reach = c.covered + c.pos + evacuation_size;

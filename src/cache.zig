@@ -21,6 +21,10 @@ pub const Config = struct {
     /// The host record's volumes, in order; null for all of them in the
     /// order ATS finds them (see `assign.collectStripes`).
     volumes: ?[]const i32 = null,
+    /// Read the stripes as a restarted ATS would find them: each
+    /// directory changed in memory as ATS's startup recovery changes it
+    /// (`Stripe.recoverInMemory`).
+    recover: bool = false,
 
     pub const VolumeSize = struct { volume: i32, size: u32 };
 
@@ -139,6 +143,8 @@ pub const Cache = struct {
         const s = try self.gpa.create(Stripe);
         errdefer self.gpa.destroy(s);
         s.* = try Stripe.open(self.gpa, self.io, span, block_index, self.config.avgObjSize(span.blocks[block_index].number));
+        errdefer s.close(self.gpa);
+        if (self.config.recover) try s.recoverInMemory(self.gpa, self.io);
         gop.value_ptr.* = s;
         return s;
     }

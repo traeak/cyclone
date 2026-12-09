@@ -48,6 +48,8 @@ pub const Common = struct {
     avg_obj_size: u32 = default_avg_obj_size,
     /// `--avg-obj-size VOL=N`: storage.yaml per-volume avg_obj_size.
     volume_avg_obj_size: std.ArrayList(cache.Config.VolumeSize) = .empty,
+    /// `--recover`: read as a restarted ATS would.
+    recover: bool = false,
 
     pub const hash_help =
         \\  --hash md5|sha256   cache key hash; ATS does not record it on disk (default: md5)
@@ -65,6 +67,14 @@ pub const Common = struct {
         \\
     ;
     pub const help = hash_help ++ span_help;
+    /// For the tools that only read.
+    pub const recover_help =
+        \\  --recover           read as ATS would after starting on the spans: each stripe's
+        \\                      directory changed in memory as ATS's startup recovery
+        \\                      changes it (it drops entries in the space written since
+        \\                      the directory was last saved); the spans are not written
+        \\
+    ;
 
     /// Handles `arg` if it is a common option. Returns false otherwise.
     pub fn parse(self: *Common, gpa: std.mem.Allocator, arg: []const u8, it: *ArgIterator) !bool {
@@ -78,6 +88,8 @@ pub const Common = struct {
         } else if (std.mem.eql(u8, arg, "--skip")) {
             const text = it.value(arg);
             self.lastSpan(arg).skip = std.fmt.parseInt(u64, text, 0) catch fatal("bad --skip '{s}'", .{text});
+        } else if (std.mem.eql(u8, arg, "--recover")) {
+            self.recover = true;
         } else if (std.mem.eql(u8, arg, "--avg-obj-size")) {
             const text = it.value(arg);
             if (std.mem.indexOfScalar(u8, text, '=')) |eq| {
@@ -104,6 +116,7 @@ pub const Common = struct {
             .avg_obj_size = self.avg_obj_size,
             .volume_avg_obj_size = self.volume_avg_obj_size.items,
             .volumes = volumes,
+            .recover = self.recover,
         };
     }
 

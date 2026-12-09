@@ -24,6 +24,7 @@ pub const conditional = @import("conditional.zig");
 pub const dir_edit = @import("dir_edit.zig");
 pub const delete = @import("delete.zig");
 pub const insert = @import("insert.zig");
+pub const recover = @import("recover.zig");
 pub const guard = @import("guard.zig");
 pub const offline = @import("offline.zig");
 /// The text form of alternates shared with the ATS harness (tests and tools).
