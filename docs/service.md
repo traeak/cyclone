@@ -2,7 +2,8 @@
 
 `cyclone-d` serves lookups and objects from an ATS cache over HTTP/1.1, on
 unix domain sockets and TCP. Like the tools, it reads the cache as it is on
-disk: nothing else may write the spans while it runs.
+disk: nothing else may write the spans while it runs. With `--writable` it
+also stores objects (see "Storing objects").
 
 ```
 cyclone-d --span /dev/sdb --span /dev/sdc --unix /run/cyclone.sock --listen 127.0.0.1:8090
@@ -22,6 +23,10 @@ It takes the same span options as the tools (`--span`, `--seed`, `--skip`,
 | `--disk-directories` | read directories from the spans for each lookup instead of loading them at startup |
 | `--shutdown-timeout S` | on SIGTERM or SIGINT, how long requests in flight may take to finish (default 10) |
 | `--access-log` | one line per request on stderr: method, target, status, bytes, time |
+| `--writable` | store objects (`PUT`); see "Storing objects" |
+| `--max-put BYTES` | the longest `PUT` body taken (default 64 MiB); longer gets 413 |
+| `--shm-prefix P` | with `--writable`, the ATS shared-memory directories to warn about (default `ats`) |
+| `--recover` | read as ATS would after starting on the spans (its startup recovery applied in memory); not with `--writable`, which runs it for real |
 
 All stripes are opened at startup, and their directories (the copy ATS would
 use) are read into memory, one task per stripe so stripes on different disks
@@ -148,6 +153,76 @@ then pulled fragment by fragment into the connection's buffer
 (`object.BodyReader`); each fragment's Doc is checked again when reading
 reaches it, and if it no longer matches, the connection is closed mid-body.
 
+## Storing objects
+
+With `--writable`, cyclone-d owns the spans: it refuses to start while
+another process has one open (a second cyclone-d included), and it warns
+about ATS shared-memory directories, which ATS would restart from instead.
+At startup it runs ATS's startup recovery on every stripe and writes the
+recovered directory back, as ATS does before using a stripe (docs/format.md,
+"Startup recovery"); a stripe whose recovery would clear its whole
+directory is refused, and so is one with no usable directory.
+
+```
+curl -X PUT --data-binary @a.js.http 'http://127.0.0.1:8090/v1/object?url=http%3A%2F%2Fexample.com%2Fa.js'
+```
+
+The body is a whole HTTP/1.x response, as `cyc-insert` takes it: status
+line, header fields, empty line, body (not chunked). It is stored as the
+cached response to a GET of U, replacing any copy cached, laid out as
+ATS's writer lays it out (`cyc-insert` in the README; docs/format.md,
+"Writing an object"). The answer is 201 with the key, the stripe, the Docs
+and bytes written, how many old head entries were removed, and whether
+the stripe was synced first; 400 for a response or URL it cannot store;
+409 for one refused without any change (a pinned object in the way, a Doc
+over 4 MB, more than a lap); 503 once a write to the stripe has failed;
+405 without `--writable`. A store is readable as soon as its `PUT` returns.
+
+How it writes (`src/store.zig`):
+
+- One store at a time. Its Docs go through the stripe's aggregation buffer
+  at `write_pos`, wrapping at the stripe's end as ATS does, and the last
+  buffer is written before the `PUT` returns. Directory entries are filed
+  only once their buffer is written: unlike ATS, nothing is read from the
+  buffer.
+- Readers walk a bucket under the stripe's lock and read Docs after;
+  writing a buffer and filing its entries hold the lock (a few MB of
+  writing at most).
+- The directory is written to disk (after the Docs are synced, to the copy
+  not in use, as ATS's sync does) when something changed since it was last
+  written (`dirty`), on SIGTERM or SIGINT once requests have ended, and
+  before a store would take the space written since the last
+  write past a lap less 20 MB, beyond which ATS's recovery could no longer
+  account for it. There is no periodic sync yet: after a crash, recovery
+  drops what was stored since the last one.
+- A full directory segment fails the stripe (it shows only once a
+  buffer's Docs are written), and a restart does not cure it: ATS would
+  purge entries there, which is not ported yet.
+- A write that fails part way leaves its stripe failed: it takes no more
+  stores and its directory is not written, so the next start recovers it
+  as after a crash.
+- Not yet: periodic syncs, stores to different stripes at once, streamed
+  bodies, readers checking that a Doc was not overwritten while they read
+  it, the alternate vector update (a store replaces every alternate).
+
+Verified by `tools/fixture/check-store.sh` (check 17) against ATS master on
+a copy of the wrapped fixture, and on a fresh span ATS made: there,
+cyclone-d starts and stops twice without writing (a sync skips a directory
+that is not dirty, as ATS's do), stores three objects, starts again on what
+it wrote, and ATS serves the three. On the fixture: refused to start where
+recovery would clear the whole directory, the span unchanged; started and
+stopped without storing, ATS
+then serves the same 75 objects as on the untouched copy; 40 objects of
+3 MB stored four at a time while other clients read every recorded object
+three times (each read answered 200 or 404; only statuses are compared) are
+each read back, body included, as soon
+as their `PUT` returns, one store synced first, and the stores wrapped the
+stripe; a second `--writable` cyclone-d is refused; after SIGTERM, cyclone
+predicts the range ATS's recovery logs, reads with `--recover` exactly what
+ATS serves, and ATS serves all 40 and exactly the 3 recorded objects that
+must survive. Negative control: with the directories not written on
+shutdown (fault `no_directory`), ATS serves none of five stored.
+
 ## Design
 
 - `src/service.zig`: the operations, independent of the transport. A
@@ -160,6 +235,8 @@ reaches it, and if it no longer matches, the connection is closed mid-body.
   object's `BodyReader`, or the directory scan.
 - `src/bin/cyclone_d.zig`: options, listeners, one task per connection
   (`std.Io.Group.concurrent`) up to `--max-connections`.
+- `src/store.zig`: storing objects with `--writable`; each stripe's
+  directory then lives in a `Stripe.Live`, which readers lock.
 - `Stripe.loadDirectory` / `Cache.loadDirectories`: the directories in
   memory; `dir.BucketChain` walks a bucket from memory or from the span.
 

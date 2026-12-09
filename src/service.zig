@@ -6,8 +6,10 @@
 //! transport (`http_server.zig`); HTTP/2 would map the same pulls onto its
 //! flow-control window.
 //!
-//! The cache is read as it is on disk: nothing else may write the spans
-//! while the service runs.
+//! Nothing else may write the spans while the service runs. Read-only, the
+//! cache is read as it is on disk; with a `Store` (cyclone-d --writable),
+//! the service also stores objects, and reads see the directories the
+//! store keeps in memory.
 
 const std = @import("std");
 const Io = std.Io;
@@ -23,6 +25,7 @@ const dir = @import("dir.zig");
 const Stripe = @import("stripe.zig").Stripe;
 const hash = @import("hash.zig");
 const conditional = @import("conditional.zig");
+const store_mod = @import("store.zig");
 
 pub const Op = enum {
     /// The cache key of a cache-key URL.
@@ -120,6 +123,45 @@ pub const Response = struct {
 pub const Service = struct {
     cache: *Cache,
     select_config: select.Config = .{},
+    /// Set when the service may store objects.
+    store: ?*store_mod.Store = null,
+
+    /// Stores `raw`, a whole HTTP/1.x response, as the cached response to
+    /// a GET of `url_text` (provisional: the body comes whole, not
+    /// streamed). Answers 201 with where it went, 400 for a response or URL
+    /// it cannot store, 409 for one refused without any change, 503 once
+    /// the stripe has failed, 405 when read-only.
+    pub fn put(svc: *Service, arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, now: i64) !Response {
+        const st = svc.store orelse return jsonError(arena, 405, "read-only: start cyclone-d with --writable to store objects", .{});
+        const r = st.put(arena, url_text, raw, now) catch |err| return switch (err) {
+            error.BadUrl => jsonError(arena, 400, "not a URL that parses", .{}),
+            error.NoHeaderEnd => jsonError(arena, 400, "no empty line after the response's header fields", .{}),
+            error.BadStatusLine => jsonError(arena, 400, "not an HTTP/1.x status line", .{}),
+            error.BadField => jsonError(arena, 400, "a header field without a colon, or folded", .{}),
+            error.Chunked => jsonError(arena, 400, "chunked bodies are not supported; give the body as is", .{}),
+            error.LengthMismatch => jsonError(arena, 400, "Content-Length does not match the body", .{}),
+            error.PathParams => jsonError(arena, 400, "URLs with path parameters (;) are not supported", .{}),
+            error.EmptyBody => jsonError(arena, 400, "empty body: ATS does not cache an object without one", .{}),
+            error.PinnedInRange => jsonError(arena, 409, "refused: a pinned object is in the space this would overwrite; ATS would evacuate it, and this does not", .{}),
+            error.FragmentTooLarge => jsonError(arena, 409, "refused: a Doc would not fit an aggregation write (4 MB)", .{}),
+            error.RunTooLong => jsonError(arena, 409, "refused: larger than the stripe holds less 20 MB", .{}),
+            error.StripeFailed => jsonError(arena, 503, "an earlier write to this stripe failed; it takes no more until a restart recovers it", .{}),
+            else => {
+                std.debug.print("cyclone-d: storing {s}: {s}; the stripe takes no more writes\n", .{ url_text, @errorName(err) });
+                return jsonError(arena, 503, "storing failed: {s}; the stripe takes no more writes until a restart recovers it", .{@errorName(err)});
+            },
+        };
+        var key_buf: [64]u8 = undefined;
+        const key_hex = try std.fmt.bufPrint(&key_buf, "{f}", .{r.key});
+        return json(arena, 201, .{
+            .key = key_hex,
+            .stripe = try std.fmt.allocPrint(arena, "{d}:{d}", .{ r.span_index, r.block_index }),
+            .docs = r.docs,
+            .bytes = r.bytes,
+            .replaced = r.replaced,
+            .synced_first = r.synced_first,
+        });
+    }
 
     /// Answers `req`. Everything the response points to, including a body
     /// stream, is allocated with `arena`, which must outlive the response.
@@ -167,7 +209,7 @@ pub const Service = struct {
             const s = try cache.stripe(t[0], t[1]);
             r.* = try report.stripeReport(cache.gpa, cache.io, arena, t[0], s);
             if (req.stats and s.chosen != null) {
-                if (s.entries == null and buf.len < dir.Segment.byteLen(s)) buf = try arena.alloc(u8, dir.Segment.byteLen(s));
+                if (dir.Segment.needsBuffer(s) and buf.len < dir.Segment.byteLen(s)) buf = try arena.alloc(u8, dir.Segment.byteLen(s));
                 r.dir_stats = try report.dirStats(cache.gpa, cache.io, s, buf);
             }
         }
@@ -185,7 +227,7 @@ pub const Service = struct {
                 return jsonError(arena, 404, "stripe {d}:{d} has no usable directory", .{ t[0], t[1] });
             if (req.segment) |seg| if (req.stripe != null and seg >= s.geometry.segments)
                 return jsonError(arena, 404, "no segment {d}; stripe {d}:{d} has {d}", .{ seg, t[0], t[1], s.geometry.segments });
-            if (s.chosen != null and s.entries == null) buf_len = @max(buf_len, dir.Segment.byteLen(s));
+            if (s.chosen != null and dir.Segment.needsBuffer(s)) buf_len = @max(buf_len, dir.Segment.byteLen(s));
         }
         const scan = try arena.create(DirScan);
         scan.* = .{

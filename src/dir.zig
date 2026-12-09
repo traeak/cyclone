@@ -23,9 +23,13 @@ pub fn contentOffset(stripe: *const Stripe, d: Dir) u64 {
 /// must be behind `write_pos`. An entry from the previous phase must be
 /// ahead of `agg_pos`, where the cyclone buffer has not overwritten it yet.
 pub fn entryValid(stripe: *const Stripe, d: Dir) bool {
-    const h = stripe.header() orelse return false;
+    return entryValidUnder(stripe.header() orelse return false, stripe.geometry, d);
+}
+
+/// `entryValid` against header `h`, as taken together with the entry.
+pub fn entryValidUnder(h: stripe_fmt.HeaderFooter, g: stripe_fmt.Geometry, d: Dir) bool {
     if (d.isEmpty()) return false;
-    const start: i64 = @intCast(stripe.geometry.start);
+    const start: i64 = @intCast(g.start);
     const block: i64 = @intCast(d.offset() - 1);
     if (d.phase() == h.phase) return block < @divFloor(h.write_pos - start, fmt.cache_block_size);
     return block >= @divFloor(h.agg_pos - start, fmt.cache_block_size);
@@ -41,10 +45,13 @@ pub const agg_size: i64 = 4 * 1024 * 1024;
 /// that follows `agg_pos` (`vol_out_of_phase_agg_valid`), so that it can
 /// still be evacuated as it is read. Otherwise ATS skips it and probes on.
 pub fn entryAggValid(stripe: *const Stripe, d: Dir) bool {
-    const h = stripe.header() orelse return false;
+    return entryAggValidUnder(stripe.header() orelse return false, stripe.geometry, d);
+}
+
+pub fn entryAggValidUnder(h: stripe_fmt.HeaderFooter, g: stripe_fmt.Geometry, d: Dir) bool {
     if (d.isEmpty()) return false;
-    if (d.phase() == h.phase) return entryValid(stripe, d);
-    const start: i64 = @intCast(stripe.geometry.start);
+    if (d.phase() == h.phase) return entryValidUnder(h, g, d);
+    const start: i64 = @intCast(g.start);
     const block: i64 = @intCast(d.offset() - 1);
     return block >= @divFloor(h.agg_pos - start + agg_size, fmt.cache_block_size);
 }
@@ -88,15 +95,27 @@ pub const Segment = struct {
         return @intCast(stripe.geometry.buckets * fmt.depth * fmt.entry_len);
     }
 
+    /// Whether `get` needs a buffer for this stripe.
+    pub fn needsBuffer(stripe: *const Stripe) bool {
+        return stripe.entries == null or stripe.live != null;
+    }
+
     /// Segment `s` without allocating: a view of the directory in memory
     /// when the stripe has it loaded, else read into `buf` (at least
-    /// `byteLen(stripe)` bytes, reused from one segment to the next). Not to be
-    /// passed to `deinit`.
+    /// `byteLen(stripe)` bytes when `needsBuffer`, reused from one segment
+    /// to the next). A stripe with a writer is copied into `buf` under its
+    /// lock. Not to be passed to `deinit`.
     pub fn get(io: Io, stripe: *const Stripe, s: u64, buf: []u8) !Segment {
         const copy = stripe.chosen orelse return error.NoUsableDirectory;
         const g = stripe.geometry;
         if (s >= g.segments) return error.NoSuchSegment;
         const n = byteLen(stripe);
+        if (stripe.live != null) {
+            stripe.readLock();
+            defer stripe.readUnlock();
+            @memcpy(buf[0..n], stripe.entries.?[@intCast(s * n)..][0..n]);
+            return .{ .index = s, .buckets = g.buckets, .freelist_head = stripe.live.?.dir.freelistHead(s), .raw = buf[0..n] };
+        }
         const raw = if (stripe.entries) |mem| mem[@intCast(s * n)..][0..n] else blk: {
             const b = buf[0..n];
             if (try stripe.span.file.readPositionalAll(io, b, g.entriesOffset(copy) + s * n) != n) return error.Truncated;

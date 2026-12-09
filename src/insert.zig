@@ -288,11 +288,26 @@ pub const Writer = struct {
             if (self.opts.fault != .long_run_no_directory and c.covered + c.pos + run_margin > lap) return error.RunTooLong;
         }
         // What the run overwrites, and the evacuation window after it.
-        const reach = c.covered + c.pos + evacuation_size;
-        const first_end = @min(end, from + reach);
+        const overwrites = c.covered + c.pos + evacuation_size;
+        const first_end = @min(end, from + overwrites);
         if (dir.pinnedIn(from, first_end) != null) return error.PinnedInRange;
-        if (from + reach > end and dir.pinnedIn(g.start, g.start + (from + reach - end)) != null) return error.PinnedInRange;
+        if (from + overwrites > end and dir.pinnedIn(g.start, g.start + (from + overwrites - end)) != null) return error.PinnedInRange;
         try self.cursors.put(self.gpa, s, c);
+    }
+
+    /// How far the pieces reserved for `s` reach past the stripe's
+    /// `write_pos` when the reservation began, any gap left by a wrap
+    /// included; 0 when nothing is reserved.
+    pub fn reach(self: *const Writer, s: *Stripe) u64 {
+        const c = self.cursors.get(s) orelse return 0;
+        return c.covered + c.pos;
+    }
+
+    /// Forgets what was reserved for `s`, so the next `reserve` starts from
+    /// its header as it is then. For a writer that keeps going after a
+    /// flush (cyclone-d), where `write_pos` has moved since.
+    pub fn forget(self: *Writer, s: *Stripe) void {
+        _ = self.cursors.remove(s);
     }
 
     /// Opens `dir`'s stripe for writing. Call `reserve` first.

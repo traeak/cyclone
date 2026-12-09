@@ -356,9 +356,13 @@ before `write_pos` (ATS compares with `last_write_serial`, still 0); the
 highest serial counts only Docs of the piece the walk ended in; a point
 past the stripe's end has the stripe's end subtracted, not its length.
 Where a debug ATS would fail an assertion (`write_pos` not after
-`last_write_pos`, or the first Docs not ending at `write_pos`) cyclone
-reports an error; a Doc whose length rounds to 0, on which ATS would loop,
-too.
+`last_write_pos` by less than the 8 MB piece, or the first Docs not ending
+at `write_pos`) cyclone reports an error; a Doc whose length rounds to 0,
+on which ATS would loop, too. A directory synced when nothing was ever
+written (serial above 0, `write_pos == last_write_pos`) is one such case,
+which is why syncs skip a directory that is not dirty, as ATS's do. Another,
+not yet met: a sync right after a flush that ended exactly at the stripe's
+end.
 
 Writing most of a lap without a sync defeats the walk. A run ending
 between 16 and 8 MB short of the old `write_pos` loses the whole

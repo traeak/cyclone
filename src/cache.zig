@@ -208,33 +208,41 @@ pub const Cache = struct {
     }
 
     /// Walks `key`'s bucket in `s` and checks every tag match against its
-    /// Doc. Candidates are allocated with `arena`.
+    /// Doc. Candidates are allocated with `arena`. With a writer on the
+    /// stripe, the walk and the validity checks hold its lock; the Docs are
+    /// read after.
     pub fn probe(self: *Cache, arena: std.mem.Allocator, s: *const Stripe, key: *const CacheKey) !Probe {
         if (s.chosen == null) return error.NoUsableDirectory;
         const slot = dir.Slot.of(key, s.geometry.segments, s.geometry.buckets);
         var p: Probe = .{ .slot = slot };
         var candidates: std.ArrayList(Candidate) = .empty;
-        var chain = try dir.BucketChain.init(self.io, s, slot.segment, slot.bucket);
-        while (try chain.next()) |link| {
-            p.chain_length += 1;
-            const d = link.dir;
-            if (d.isEmpty() or d.tag() != slot.tag) continue;
-            var c: Candidate = .{
-                .index = link.index,
-                .dir = d,
-                .offset = dir.contentOffset(s, d),
-                .valid = dir.entryValid(s, d),
-                .agg_valid = dir.entryAggValid(s, d),
-            };
+        {
+            s.readLock();
+            defer s.readUnlock();
+            const h = s.headerLocked() orelse return error.NoUsableDirectory;
+            var chain = try dir.BucketChain.init(self.io, s, slot.segment, slot.bucket);
+            while (try chain.next()) |link| {
+                p.chain_length += 1;
+                const d = link.dir;
+                if (d.isEmpty() or d.tag() != slot.tag) continue;
+                try candidates.append(arena, .{
+                    .index = link.index,
+                    .dir = d,
+                    .offset = dir.contentOffset(s, d),
+                    .valid = dir.entryValidUnder(h, s.geometry, d),
+                    .agg_valid = dir.entryAggValidUnder(h, s.geometry, d),
+                });
+            }
+            p.chain_error = chain.err;
+        }
+        for (candidates.items) |*c| {
             if (doc.readHeader(self.io, s.span.file, self.config.hash_type, c.offset)) |h| {
                 c.doc = h;
-                c.verdict = doc.check(h, d, key);
+                c.verdict = doc.check(h, c.dir, key);
             } else |err| {
                 c.read_error = err;
             }
-            try candidates.append(arena, c);
         }
-        p.chain_error = chain.err;
         p.candidates = candidates.items;
         return p;
     }

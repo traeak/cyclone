@@ -639,6 +639,16 @@ EOF
   ats=$(echo "$out" | sed -n 's/^ATS after the insert (\(.*\)):.*/\1/p')
   echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
   check "cyc-insert, wrapping (${ats:-ATS not run; set ATS_PREFIX})" "0 problems" "$(echo "$out" | tail -1)"
+
+  # 17. cyclone-d --writable on a copy of the wrapped fixture
+  #     (check-store.sh): objects stored over HTTP while others read, each
+  #     readable once its PUT returns; with ATS_PREFIX, ATS serves them and
+  #     exactly the recorded objects that must survive, and serves none
+  #     when the directories are not written (negative control).
+  out=$("$(dirname "$0")/check-store.sh" "$wfix" ${ATS_PREFIX:-} 2>&1) || true
+  ats=$(echo "$out" | sed -n 's/^ATS after the stores (\(.*\)):.*/\1/p')
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  check "cyclone-d --writable (${ats:-ATS not run; set ATS_PREFIX})" "0 problems" "$(echo "$out" | tail -1)"
 else
   echo "skip  wrapped stripe (no $wfix; tools/fixture/make-fixture.sh ATS_PREFIX $wfix wrapped)"
 fi

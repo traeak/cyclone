@@ -13,7 +13,8 @@ a conditional request, without running Traffic Server.
 Everything is **offline**: ATS must not be running on the spans while
 cyclone uses them. Everything is also **read-only**, except `cyc-delete`,
 which removes objects by changing stripe directories as ATS's own remove
-does, and `cyc-insert`, which writes objects as ATS's own writer does.
+does, `cyc-insert`, which writes objects as ATS's own writer does, and
+`cyclone-d --writable`, which stores objects the same way while it serves.
 
 ## Status
 
@@ -159,7 +160,10 @@ bytes per directory entry, as ATS does), and answers:
 
 The alternate is chosen from the request's own header fields, so a proxy can
 pass its client's Accept-Encoding and the like through. It stops gracefully on
-SIGTERM. See [docs/service.md](docs/service.md) for the options, every route,
+SIGTERM. With `--writable` it also stores objects: `PUT /v1/object?url=U`
+with a whole HTTP/1.x response as the body, written as `cyc-insert` writes
+it, readable as soon as the `PUT` returns, and the directories written back
+on SIGTERM. See [docs/service.md](docs/service.md) for the options, every route,
 and its limits.
 
 ## How it is checked
@@ -178,7 +182,7 @@ source:
   in front of a test origin, fills two small spans with known objects
   (several fragments, Vary alternates, ETags), records what ATS logged and
   served, and stops it cleanly. A second fixture has one stripe that has
-  wrapped. `tools/fixture/check.sh` then runs 16 checks of
+  wrapped. `tools/fixture/check.sh` then runs 17 checks of
   the tools and `cyclone-d` against that fixture, comparing them with ATS's
   logs and responses and with the bodies the origin sent.
 - **ATS reading what cyclone wrote.** For `cyc-delete`, the real ATS is
@@ -193,6 +197,11 @@ source:
   the same range, and cyclone reading with `--recover` must serve exactly
   what ATS then serves, including runs cut short that clear the whole
   directory.
+- **ATS reading what `cyclone-d --writable` stored.** Objects stored over
+  HTTP while other clients read, enough to wrap the stripe and force a
+  sync, must each read back at once; after a stop, ATS must serve them all
+  and exactly the recorded objects that must survive, and none when the
+  directories are not written.
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic   # an installed ATS master
@@ -214,8 +223,9 @@ ATS_PREFIX=/path/to/ats tools/fixture/check.sh                  # also runs ATS 
 src/format/   pure decoders over byte slices: span, stripe, dir, doc, http (alternates)
 src/          the library: key, url, assign, cache, stripe, dir, doc, object,
               select, conditional, report, recover (ATS's startup recovery);
-              dir_edit, delete, insert, guard and offline for the tools that
-              write; service and http_server
+              dir_edit, delete, insert, response, guard and offline for the
+              tools that write; store (cyclone-d --writable), service and
+              http_server
               for cyclone-d
 src/bin/      the programs
 src/testdata/ golden data written by the ATS harnesses

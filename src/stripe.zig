@@ -10,6 +10,7 @@ const Span = span_mod.Span;
 const StripeBlock = span_mod.StripeBlock;
 const Issue = span_mod.Issue;
 const recover_mod = @import("recover.zig");
+const Directory = @import("dir_edit.zig").Directory;
 
 pub const Geometry = fmt.Geometry;
 pub const HeaderFooter = fmt.HeaderFooter;
@@ -49,6 +50,17 @@ pub const Stripe = struct {
     /// What ATS's startup recovery does to this stripe, once
     /// `recoverInMemory` has applied it to `entries`.
     recovery: ?Recovery = null,
+    /// Set while a writer owns the stripe (`store.zig`, cyclone-d
+    /// --writable): its directory in memory, changed as Docs are written.
+    /// `header()` and `entries` then come from it, and every reader holds
+    /// `live.lock` while it uses them (`readLock`).
+    live: ?*Live = null,
+
+    pub const Live = struct {
+        dir: Directory,
+        io: Io,
+        lock: Io.Mutex = .init,
+    };
 
     pub const Recovery = struct {
         outcome: recover_mod.Outcome,
@@ -102,7 +114,8 @@ pub const Stripe = struct {
 
     pub fn close(self: *Stripe, gpa: std.mem.Allocator) void {
         gpa.free(self.freelist);
-        if (self.entries) |e| gpa.free(e);
+        // A writer's entries are its directory's, freed with it.
+        if (self.live == null) if (self.entries) |e| gpa.free(e);
         self.* = undefined;
     }
 
@@ -158,8 +171,38 @@ pub const Stripe = struct {
         self.recovery = .{ .outcome = outcome, .cleared = cleared };
     }
 
-    /// Header of the copy in use.
+    /// Hands the stripe to a writer: from now on `header()` and `entries`
+    /// are `live`'s, which must outlive the stripe's use.
+    pub fn goLive(self: *Stripe, gpa: std.mem.Allocator, live: *Live) void {
+        if (self.entries) |e| gpa.free(e);
+        self.entries = live.dir.entriesMut();
+        self.live = live;
+    }
+
+    /// Held while reading `header()` or `entries` of a stripe a writer
+    /// owns; nothing for others. Not recursive.
+    pub fn readLock(self: *const Stripe) void {
+        if (self.live) |l| l.lock.lockUncancelable(l.io);
+    }
+
+    pub fn readUnlock(self: *const Stripe) void {
+        if (self.live) |l| l.lock.unlock(l.io);
+    }
+
+    /// Header of the copy in use, or a snapshot of the writer's directory
+    /// header (taking its lock: not under `readLock`).
     pub fn header(self: *const Stripe) ?HeaderFooter {
+        if (self.live) |l| {
+            l.lock.lockUncancelable(l.io);
+            defer l.lock.unlock(l.io);
+            return l.dir.header();
+        }
+        return self.headerLocked();
+    }
+
+    /// `header()` for a caller already under `readLock`.
+    pub fn headerLocked(self: *const Stripe) ?HeaderFooter {
+        if (self.live) |l| return l.dir.header();
         const c = self.chosen orelse return null;
         return self.copies[@intFromEnum(c)].header;
     }

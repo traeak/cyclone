@@ -6,16 +6,24 @@ in; docs/format.md is the on-disk format with ATS source references.
 
 ## Ground rules
 
-- **Offline, and read-only except `cyc-delete` and `cyc-insert`.** The code
-  may assume nothing else uses the spans while it runs; do not add locking
-  or re-reading for a live cache. Only two things write: `dir_edit.zig`
-  writes directory copies, the way ATS's own sync writes them, and
-  `insert.zig` writes Docs past a stripe's `write_pos`, the way ATS's
-  aggregation writes do, wrapping as `agg_wrap` does. Everything else
-  opens spans read-only and must stay that way. A new kind of write needs
-  the same standard: ATS itself started on cyclone's output must accept it
-  (see `check-delete.sh`, `check-insert.sh`), with a negative control
-  showing the check would fail without the change.
+- **Offline, and read-only except `cyc-delete`, `cyc-insert` and
+  `cyclone-d --writable`.** The code may assume no other process uses the
+  spans while it runs; do not add re-reading for a cache ATS is running
+  on. Only two things write: `dir_edit.zig` writes directory copies, the
+  way ATS's own sync writes them, and `insert.zig` writes Docs past a
+  stripe's `write_pos`, the way ATS's aggregation writes do, wrapping as
+  `agg_wrap` does. Everything else opens spans read-only and must stay
+  that way. A new kind of write needs the same standard: ATS itself
+  started on cyclone's output must accept it (see `check-delete.sh`,
+  `check-insert.sh`, `check-store.sh`), with a negative control showing the
+  check would fail without the change.
+- **Locking is for `cyclone-d --writable` only.** There `store.zig` changes
+  a stripe's directory while connections read it: readers hold the
+  stripe's `Live.lock` while they walk a bucket or read the header
+  (`Stripe.readLock`, `headerLocked`; `header()` takes it itself, so never
+  call it under the lock), and read Docs after. Stores are one at a time
+  (`Store.lock`). The offline tools take no locks: with no writer, the
+  lock is never used.
 - **ATS master is the reference.** The source is at `../trafficserver`. When
   porting behaviour, port what ATS actually does, quirks included, and name
   the function and file it comes from in a comment (`SelectFromAlternates` in
@@ -35,8 +43,8 @@ zig build -Doptimize=ReleaseFast       # what check.sh and benchmarks use
 zig build test                         # unit tests, golden replays included
 zig build dev                          # alt-encode, which tools/ats-httpinfo/build.sh runs
 zig fmt src                            # before committing
-tools/fixture/check.sh                 # 16 checks against the fixtures; needs a build first
-ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14 and 16 also start ATS on cyc-delete's and cyc-insert's output
+tools/fixture/check.sh                 # 17 checks against the fixtures; needs a build first
+ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 and 17 also start ATS on what cyclone wrote
 ```
 
 `check.sh` needs `tests/fixtures/basic` (not committed). Making it needs an
@@ -44,12 +52,12 @@ installed ATS master:
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic
-tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 and 16
+tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 to 17
 tools/ats-httpinfo/build.sh ../trafficserver .ats-build tests/fixtures/basic   # alts_golden.txt for check 6
 ```
 
 Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is;
-without `tests/fixtures/wrapped` checks 15 and 16 are.
+without `tests/fixtures/wrapped` checks 15 to 17 are.
 
 ## Where things are
 
@@ -65,6 +73,7 @@ without `tests/fixtures/wrapped` checks 15 and 16 are.
 | `src/select.zig`, `src/conditional.zig` | ATS's alternate selection and conditional requests |
 | `src/dir_edit.zig`, `src/delete.zig`, `src/guard.zig`, `src/offline.zig` | changing directories (ATS's insert, remove and sync), deleting objects, the checks before writing and the directory write-back shared by the writing tools |
 | `src/insert.zig` | writing objects: ATS's fragment split and Doc keys, aggregation writes at `write_pos` |
+| `src/store.zig`, `src/response.zig` | `cyclone-d --writable`: recovery at start, stores (`PUT`), syncs, the stripe locks; saved responses as alternates (shared with `cyc-insert`) |
 | `src/recover.zig` | ATS's startup recovery (`handle_recover_from_data`): what it clears; `--recover` applies it in memory |
 | `src/report.zig` | the JSON reports, shared by the tools and `cyclone-d` |
 | `src/service.zig` | `cyclone-d`'s operations, independent of transport; bodies are a pull `Source` |
@@ -72,7 +81,7 @@ without `tests/fixtures/wrapped` checks 15 and 16 are.
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh` and `wrapped.py` (which objects a wrapped stripe must still serve) |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `ats-lib.sh` (their shared ATS helpers) and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 

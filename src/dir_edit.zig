@@ -137,6 +137,7 @@ pub const Directory = struct {
     /// the entry to look at next, as ATS's does: the successor, or the head
     /// again after a shuffle, or null.
     fn deleteEntry(self: *Directory, s: u64, e: u16, p: ?u16) ?u16 {
+        self.setDirty(1);
         const no = self.entry(s, e).next();
         if (p) |pi| {
             self.deleted += 1;
@@ -273,6 +274,11 @@ pub const Directory = struct {
         return self.raw[at..][0..@intCast(self.geometry.entryCount() * dir_fmt.entry_len)];
     }
 
+    pub fn entriesMut(self: *Directory) []u8 {
+        const at: usize = @intCast(self.geometry.headerLen());
+        return self.raw[at..][0..@intCast(self.geometry.entryCount() * dir_fmt.entry_len)];
+    }
+
     /// Records an aggregation write of `n` bytes at the header's
     /// `write_pos`, as `flush_aggregate_write_buffer` (Stripe.cc) does:
     /// `agg_pos` and `write_pos` move past it, `last_write_pos` is where it
@@ -335,6 +341,7 @@ pub const Directory = struct {
         d.setTag(slot.tag);
         self.put(s, e, d);
         self.inserted += 1;
+        self.setDirty(1);
     }
 
     /// `Directory::unlink_from_freelist`.
@@ -376,6 +383,22 @@ pub const Directory = struct {
         const target: Copy = if ((self.header().sync_serial +% 1) & 1 == 1) .b else .a;
         if (target == self.source) return error.WouldOverwriteCopyInUse;
         return target;
+    }
+
+    /// The header's `dirty`, which ATS sets in `Directory::insert`,
+    /// `overwrite`, `delete_entry` and `init_segment`. Its syncs skip a
+    /// directory that is not dirty (`CacheSync`, `StripeSM::shutdown`).
+    pub fn setDirty(self: *Directory, v: u32) void {
+        std.mem.writeInt(u32, self.raw[dirty_offset..][0..4], v, .little);
+    }
+
+    /// Sets up the copy as ATS's periodic sync (`CacheSync`) writes it:
+    /// `dirty` cleared, then `sync_serial` one higher in header and footer.
+    pub fn preparePeriodicSync(self: *Directory) void {
+        self.setDirty(0);
+        const serial = self.header().sync_serial +% 1;
+        std.mem.writeInt(u32, self.raw[sync_serial_offset..][0..4], serial, .little);
+        std.mem.writeInt(u32, self.raw[self.footerStart() + sync_serial_offset ..][0..4], serial, .little);
     }
 
     /// Sets up the copy as `StripeSM::shutdown` writes it: `sync_serial`

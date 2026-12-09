@@ -1,0 +1,249 @@
+#!/bin/sh
+# cyclone-d --writable on a copy of the wrapped fixture (check 17): objects
+# stored over HTTP while it serves, written as ATS's writer writes them.
+#
+# usage: tools/fixture/check-store.sh WRAPPED_FIXTURE [ATS_PREFIX]
+#
+# STORE_OBJECTS (default 40) sets how many objects of about 3 MB are
+# stored: 40 are more than a lap less 20 MB, so the store must sync once
+# along the way, and they wrap the stripe.
+#
+#  0. With ATS: a fresh span ATS made, which cyclone-d starts and stops on
+#     twice without writing (its directory is not dirty), then stores three
+#     objects on, and starts on again; ATS serves the three.
+#  1. With ATS: cyclone-d started --writable and stopped, storing nothing
+#     (it runs ATS's recovery and writes the directory back): ATS then
+#     serves exactly what it serves on the untouched copy.
+#  2. Refused, changing nothing: a start where ATS's recovery would clear
+#     the whole directory. Then the objects stored, four PUTs at a time while other clients read
+#     recorded objects: each is read back from cyclone-d, body included,
+#     as soon as its PUT returns; at least one store synced first; no read
+#     fails. A second --writable cyclone-d on the same span is refused.
+#  3. With ATS, after cyclone-d stopped (writing its directories): ATS's
+#     recovery clears what cyclone predicts (check-insert-wrapped.sh's
+#     `predict`/`recovered`), cyclone with --recover serves what ATS serves,
+#     and ATS serves every stored object and exactly the recorded ones that
+#     must survive (wrapped.py expect).
+#  4. Negative control: with the directories not written on shutdown
+#     (fault no_directory), ATS serves none of five objects stored.
+#
+# Ends with "N problems".
+set -eu
+
+fix=$(cd "${1:?usage: $0 WRAPPED_FIXTURE [ATS_PREFIX]}" && pwd)
+prefix=${2:-}
+[ -n "$prefix" ] && prefix=$(cd "$prefix" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+bin=$(cd "$here/../.." && pwd)/zig-out/bin
+origin=http://127.0.0.1:18081
+origin_port=18081
+proxy_port=18093
+dport=18094
+tmp=$(mktemp -d)
+ts_pid=
+d_pid=
+origin_pid=
+cleanup() {
+  [ -n "$ts_pid" ] && kill "$ts_pid" 2>/dev/null || true
+  [ -n "$d_pid" ] && kill "$d_pid" 2>/dev/null || true
+  [ -n "$origin_pid" ] && kill "$origin_pid" 2>/dev/null || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+problems=0
+. "$here/ats-lib.sh"
+
+start_d() { # DIR LOG
+  "$bin/cyclone-d" $(spans_of "$1") --writable --listen "127.0.0.1:$dport" > "$2" 2>&1 &
+  d_pid=$!
+  for _ in $(seq 100); do
+    curl -s -o /dev/null "http://127.0.0.1:$dport/v1/stripes" && return 0
+    sleep 0.1
+  done
+  problem "cyclone-d did not start: $(tail -3 "$2")"
+}
+stop_d() { # LOG
+  kill -TERM "$d_pid"
+  wait "$d_pid" || problem "cyclone-d exited with an error: $(tail -2 "$1")"
+  d_pid=
+}
+enc() { echo "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's|/|%2F|g' -e 's/?/%3F/g' -e 's/&/%26/g'; }
+
+awk -F'\t' 'NR > 1 { print $1 }' "$fix/manifest.tsv" > "$tmp/recorded"
+w snapshot "$bin" "$(spans_of "$fix/spans")" "$tmp/recorded" > "$tmp/snap.json"
+w header "$bin" "$(spans_of "$fix/spans")" > "$tmp/before.json"
+
+count=${STORE_OBJECTS:-40}
+: > "$tmp/new"
+for n in $(seq 1 "$count"); do
+  len=$((3000000 + n * 11))
+  head -c "$len" /dev/urandom > "$tmp/r$n.body"
+  { printf 'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nCache-Control: max-age=86400\r\n\r\n' "$len"; cat "$tmp/r$n.body"; } > "$tmp/r$n"
+  printf '%s/put/%s\t%s\n' "$origin" "$n" "$(sha256sum < "$tmp/r$n.body" | cut -d' ' -f1)" >> "$tmp/new"
+done
+cut -f1 "$tmp/new" > "$tmp/new.urls"
+cat "$tmp/recorded" "$tmp/new.urls" > "$tmp/all"
+
+# One store and its read-back: N -> "N PUT_STATUS GET_STATUS SHA".
+cat > "$tmp/put1.sh" <<'EOF'
+set -eu
+dport=$1 tmp=$2 n=$3 url=$4
+code=$(curl -s -o "$tmp/put$n.json" -w '%{http_code}' -X PUT --data-binary @"$tmp/r$n" "http://127.0.0.1:$dport/v1/object?url=$url" || echo 000)
+get=$(curl -s -o "$tmp/get$n" -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$url" || echo 000)
+echo "$n $code $get $(sha256sum < "$tmp/get$n" | cut -d' ' -f1)"
+rm -f "$tmp/get$n"
+EOF
+
+if [ -n "$prefix" ]; then
+  python3 "$here/origin.py" $origin_port > /dev/null 2>&1 &
+  origin_pid=$!
+  sleep 0.5
+  kill -0 "$origin_pid" 2>/dev/null || problem "the test origin did not start (is port $origin_port in use?)"
+
+  # 0. A fresh span: ATS makes it and stops; cyclone-d starts and stops
+  # twice with nothing to store (nothing changed: no directory written),
+  # stores three objects, stops, and starts again on what it wrote; ATS
+  # then serves the three.
+  mkdir -p "$tmp/f"
+  truncate -s 160M "$tmp/f/span0.db"
+  start_ats "$tmp/f" "$tmp/fresh0.ts"
+  stop_ats "$tmp/fresh0.ts" cleared # a new span: ATS clears it
+  for _ in 1 2; do
+    start_d "$tmp/f" "$tmp/f.log"
+    stop_d "$tmp/f.log"
+  done
+  start_d "$tmp/f" "$tmp/f.log"
+  for n in 1 2 3; do
+    sh "$tmp/put1.sh" "$dport" "$tmp" "$n" "$(enc "$origin/put/$n")" > /dev/null
+  done
+  stop_d "$tmp/f.log"
+  start_d "$tmp/f" "$tmp/f.log"
+  stop_d "$tmp/f.log"
+  head -3 "$tmp/new.urls" > "$tmp/all.f"
+  cp "$tmp/all" "$tmp/all.keep"
+  cp "$tmp/all.f" "$tmp/all"
+  ats "$tmp/f" fresh
+  cp "$tmp/all.keep" "$tmp/all"
+  n200=$(awk -F'\t' '$2 == 200' "$tmp/fresh.got" | wc -l)
+  if [ "$n200" = 3 ]; then
+    echo "fresh span: cyclone-d started and stopped on it, stored 3, restarted; ATS serves the 3"
+  else
+    problem "fresh span: ATS served $n200 of the 3 stored"
+  fi
+  rm -rf "$tmp/f"
+
+  # 1. Started and stopped, nothing stored.
+  copy "$tmp/z"
+  start_d "$tmp/z" "$tmp/z.log"
+  stop_d "$tmp/z.log"
+  ats "$tmp/z" zero
+  w expect "$tmp/snap.json" "$tmp/before.json" "$tmp/before.json" "$tmp/zero.ts.recovery" > "$tmp/zero.want" 2> /dev/null
+  compare "ATS after cyclone-d started --writable and stopped" "$tmp/zero.want" "$tmp/zero.got" || true
+  rm -rf "$tmp/z"
+fi
+
+# Refused: a copy whose recovery would clear the whole directory (a run cut
+# short that cyc-insert would not allow; the length as check-insert-wrapped.sh
+# finds it). cyclone-d must not start, and must leave the span as it was.
+refused=
+for n in $(seq 30 45); do
+  copy "$tmp/c"
+  args=
+  for i in $(seq 1 "$n"); do args="$args $origin/long/$i $tmp/r$(((i - 1) % count + 1))"; done
+  CYCLONE_INSERT_FAULT=long_run_no_directory "$bin/cyc-insert" $(spans_of "$tmp/c") $args > /dev/null 2>&1 || true
+  if "$bin/cyc-doc" stripe $(spans_of "$tmp/c") --recover | grep -q "^recovery *clears the whole"; then
+    cp --sparse=always "$tmp/c/span0.db" "$tmp/c/span0.before"
+    if timeout 20 "$bin/cyclone-d" $(spans_of "$tmp/c") --writable --listen "127.0.0.1:$((dport + 2))" > "$tmp/c.log" 2>&1; then
+      problem "cyclone-d --writable started where recovery clears the whole directory"
+    elif ! grep -q "would clear a stripe's whole directory" "$tmp/c.log"; then
+      problem "cyclone-d --writable failed, but not for recovery clearing the stripe: $(tail -1 "$tmp/c.log")"
+    elif ! cmp -s "$tmp/c/span0.db" "$tmp/c/span0.before"; then
+      problem "cyclone-d --writable refused to start, but changed the span"
+    else
+      refused=$n
+    fi
+    break
+  fi
+done
+rm -rf "$tmp/c"
+if [ -n "$refused" ]; then echo "refused to start where recovery clears the whole directory ($refused objects cut short), span unchanged"; else problem "no copy made where recovery clears the whole directory"; fi
+
+# 2. Stores, with reads alongside.
+copy "$tmp/a"
+start_d "$tmp/a" "$tmp/a.log"
+if timeout 10 "$bin/cyclone-d" $(spans_of "$tmp/a") --writable --listen "127.0.0.1:$((dport + 1))" > "$tmp/second.log" 2>&1; then
+  problem "a second --writable cyclone-d on the same span started"
+elif grep -q "is open in process" "$tmp/second.log"; then
+  echo "a second --writable cyclone-d on the same span: refused"
+else
+  problem "a second --writable cyclone-d failed, but not for the span in use: $(tail -1 "$tmp/second.log")"
+fi
+(
+  for _ in 1 2 3; do
+    while read -r u; do
+      curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$dport/v1/body?url=$(enc "$u")" || echo 000
+    done < "$tmp/recorded"
+  done
+) > "$tmp/reads" &
+reader=$!
+while IFS="$(printf '\t')" read -r u _; do
+  echo "${u##*/} $(enc "$u")"
+done < "$tmp/new" | xargs -P 4 -n 2 sh "$tmp/put1.sh" "$dport" "$tmp" > "$tmp/puts" || true
+wait "$reader" || true
+bad=$(python3 -I - "$tmp/new" "$tmp/puts" <<'PY'
+import sys
+want = {u.rsplit("/", 1)[1]: sha for u, sha in (l.rstrip("\n").split("\t") for l in open(sys.argv[1]))}
+got = {f[0]: f[1:] for f in (l.split() for l in open(sys.argv[2]))}
+bad = [f"{n}: PUT {got[n][0]}, GET {got[n][1]}" if n in got else f"{n}: no result" for n in want
+       if n not in got or got[n][0] != "201" or got[n][1] != "200" or got[n][2] != want[n]]
+print("; ".join(bad[:5]) + (f" ... {len(bad)} in all" if len(bad) > 5 else ""))
+PY
+)
+if [ -n "$bad" ]; then problem "stored objects not read back as stored: $bad"; else echo "$count objects stored, each read back from cyclone-d as soon as its PUT returned"; fi
+synced=$(cat "$tmp"/put*.json | grep -c '"synced_first": true' || true)
+[ "$synced" -ge 1 ] || problem "no store synced first; the run never came near a lap"
+reads=$(wc -l < "$tmp/reads")
+failed=$(grep -cv -e '^200$' -e '^404$' "$tmp/reads" || true)
+[ "$failed" = 0 ] || problem "$failed of $reads reads alongside the stores failed: $(grep -v -e '^200$' -e '^404$' "$tmp/reads" | sort | uniq -c | tr '\n' ' ')"
+echo "$reads reads of recorded objects alongside the stores; $synced store(s) synced first"
+stop_d "$tmp/a.log"
+grep -q "directories written" "$tmp/a.log" || problem "cyclone-d did not write its directories: $(tail -2 "$tmp/a.log")"
+w header "$bin" "$(spans_of "$tmp/a")" > "$tmp/a.json"
+python3 -I -c 'import json, sys; b, a = (json.load(open(p)) for p in sys.argv[1:]); sys.exit(0 if a["write_pos"] < b["write_pos"] else 1)' \
+  "$tmp/before.json" "$tmp/a.json" || problem "the stores did not wrap the stripe"
+
+if [ -z "$prefix" ]; then
+  echo "skip ATS (no ATS_PREFIX)"
+  echo "$problems problems"
+  [ "$problems" = 0 ]
+  exit
+fi
+
+# 3. ATS on what cyclone-d left.
+predict "$tmp/a" store
+ats "$tmp/a" store
+recovered store
+w expect "$tmp/snap.json" "$tmp/before.json" "$tmp/a.json" "$tmp/store.ts.recovery" > "$tmp/store.expect" 2> "$tmp/store.note"
+cat "$tmp/store.expect" "$tmp/new" > "$tmp/store.want"
+compare "ATS after the stores ($(sed -n 's/.* lost //p' "$tmp/store.note") recorded objects lost, the $count stored served)" \
+  "$tmp/store.want" "$tmp/store.got" || true
+rm -rf "$tmp/a"
+
+# 4. Negative control: no directories written on shutdown.
+copy "$tmp/n"
+CYCLONE_INSERT_FAULT=no_directory start_d "$tmp/n" "$tmp/n.log"
+for n in 1 2 3 4 5; do
+  sh "$tmp/put1.sh" "$dport" "$tmp" "$n" "$(enc "$origin/put/$n")" > /dev/null
+done
+stop_d "$tmp/n.log"
+head -5 "$tmp/new.urls" > "$tmp/all"
+ats "$tmp/n" neg
+served=$(awk -F'\t' '$2 == 200' "$tmp/neg.got" | wc -l)
+if [ "$served" = 0 ]; then
+  echo "control no_directory: ATS served none of the 5 stored"
+else
+  problem "control no_directory: ATS served $served of 5 objects whose directory was never written"
+fi
+
+echo "$problems problems"
+[ "$problems" = 0 ]

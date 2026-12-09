@@ -22,7 +22,7 @@ origin=http://127.0.0.1:18081
 
 tmp=$(mktemp -d)
 ts_pid=
-trap '[ -n "$ts_pid" ] && kill $ts_pid 2>/dev/null; rm -rf "$tmp"' EXIT
+trap '[ -n "$ts_pid" ] && kill $ts_pid 2>/dev/null || true; rm -rf "$tmp"' EXIT
 cp --sparse=always "$fix/spans/span0.db" "$fix/spans/span1.db" "$tmp/"
 # The copies hash as the originals did: span0 by its original path, span1 by
 # its hash_seed.

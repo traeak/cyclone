@@ -38,7 +38,7 @@ origin=http://127.0.0.1:$origin_port
 tmp=$(mktemp -d)
 ts_pid=
 origin_pid=
-trap '[ -n "$ts_pid" ] && kill $ts_pid 2>/dev/null; [ -n "$origin_pid" ] && kill $origin_pid 2>/dev/null; rm -rf "$tmp"' EXIT
+trap '[ -n "$ts_pid" ] && kill $ts_pid 2>/dev/null || true; [ -n "$origin_pid" ] && kill $origin_pid 2>/dev/null || true; rm -rf "$tmp"' EXIT
 problems=0
 problem() {
   echo "  $*" >&2

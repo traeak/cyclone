@@ -31,6 +31,8 @@ pub const Options = struct {
     /// Set when the server is shutting down: responses then close the
     /// connection instead of keeping it alive.
     stopping: ?*const std.atomic.Value(bool) = null,
+    /// The largest PUT body read; a longer one gets 413.
+    max_put: u64 = 64 * 1024 * 1024,
 };
 
 const read_buffer_len = 16 * 1024;
@@ -81,9 +83,14 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
     const keep_alive = request.head.keep_alive and !stopping;
 
     var resp: service.Response = undefined;
-    if (method != .GET and method != .HEAD) {
-        resp = try plain(arena, 405, "only GET and HEAD\n");
-        resp.fields = &.{.{ .name = "Allow", .value = "GET, HEAD" }};
+    var reuse = keep_alive;
+    if (method == .PUT) {
+        resp = try put(svc, io, arena, target, request, body_buffer, options, &reuse);
+    } else if (method != .GET and method != .HEAD) {
+        resp = try plain(arena, 405, "only GET, HEAD and PUT\n");
+        resp.fields = &.{.{ .name = "Allow", .value = "GET, HEAD, PUT" }};
+        // The body, if any, is not read.
+        reuse = false;
     } else switch (try route(arena, target, request)) {
         .request => |req| resp = try svc.handle(arena, req),
         .not_found => resp = try plain(arena, 404, help),
@@ -91,16 +98,49 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
     }
 
     const len = resp.length() orelse 0;
-    try send(arena, request, resp, body_buffer, keep_alive);
+    try send(arena, request, resp, body_buffer, reuse);
     if (options.access_log) {
         const us = start.durationTo(Io.Clock.awake.now(io)).toMicroseconds();
         std.debug.print("{s} {s} {d} {d} {d}us\n", .{ @tagName(method), target, resp.status, len, us });
     }
-    return keep_alive;
+    return reuse;
+}
+
+/// PUT /v1/object?url=U with a whole HTTP/1.x response as the body.
+/// `reuse` is cleared when the body is left unread.
+fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const u8, request: *std.http.Server.Request, body_buffer: []u8, options: Options, reuse: *bool) !service.Response {
+    const q = std.mem.indexOfScalar(u8, target, '?');
+    const path = target[0 .. q orelse target.len];
+    const query = if (q) |i| target[i + 1 ..] else "";
+    var url: ?[]const u8 = null;
+    var params = std.mem.splitScalar(u8, query, '&');
+    while (params.next()) |p| {
+        const eq = std.mem.indexOfScalar(u8, p, '=') orelse p.len;
+        if (std.mem.eql(u8, p[0..eq], "url") and eq < p.len) url = try percentDecode(arena, p[eq + 1 ..]);
+    }
+    if (!std.mem.eql(u8, path, "/v1/object") or url == null) {
+        reuse.* = false;
+        return plain(arena, 404, help);
+    }
+    if (svc.store == null) {
+        reuse.* = false;
+        return svc.put(arena, url.?, "", 0);
+    }
+    const n = request.head.content_length orelse {
+        reuse.* = false;
+        return plain(arena, 411, "a PUT needs a Content-Length\n");
+    };
+    if (n > options.max_put) {
+        reuse.* = false;
+        return plain(arena, 413, try std.fmt.allocPrint(arena, "longer than --max-put ({d} bytes)\n", .{options.max_put}));
+    }
+    const reader = request.readerExpectContinue(body_buffer) catch return error.WriteFailed;
+    const raw = try reader.readAlloc(arena, @intCast(n));
+    return svc.put(arena, url.?, raw, Io.Clock.real.now(io).toSeconds());
 }
 
 const help =
-    \\cyclone-d: read-only access to an ATS cache
+    \\cyclone-d: access to an ATS cache
     \\
     \\  GET /v1/key?url=U
     \\  GET /v1/lookup/KEY        or ?url=U
@@ -108,6 +148,7 @@ const help =
     \\  GET /v1/body/KEY          or ?url=U    [&alt=N]    (Range, If-Range)
     \\  GET /v1/stripes[/S:B]     [?stats=1]
     \\  GET /v1/dir[/S:B]         [?segment=N] [&docs=1] [&heads=1] [&valid=1]   (JSON lines)
+    \\  PUT /v1/object?url=U      body: a whole HTTP/1.x response    (--writable)
     \\
     \\KEY is a cache key in hex; U a cache-key URL, percent-encoded. Without alt,
     \\the alternate is chosen as ATS would for this request's header fields.

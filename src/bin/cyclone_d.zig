@@ -15,7 +15,8 @@ const usage =
     \\usage: cyclone-d --span PATH... (--unix PATH | --listen HOST:PORT)... [options]
     \\
     \\Serve lookups and objects from an ATS cache over HTTP/1.1. The cache must
-    \\not be in use: nothing else may write the spans while this runs.
+    \\not be in use: nothing else may write the spans while this runs. With
+    \\--writable, also store objects, written as ATS's own writer writes them.
     \\
     \\  GET /v1/key?url=U
     \\  GET /v1/lookup/KEY        or ?url=U
@@ -23,6 +24,8 @@ const usage =
     \\  GET /v1/body/KEY          or ?url=U    [&alt=N]    (Range, If-Range)
     \\  GET /v1/stripes[/S:B]     [?stats=1]
     \\  GET /v1/dir[/S:B]         [?segment=N] [&docs=1] [&heads=1] [&valid=1]   (JSON lines)
+    \\  PUT /v1/object?url=U      body: a whole HTTP/1.x response; stored as the
+    \\                            cached response to a GET of U   (--writable)
     \\
     \\KEY is a cache key in hex; U a cache-key URL, percent-encoded. Without alt,
     \\the alternate is chosen as ATS would for the request's own header fields.
@@ -48,6 +51,14 @@ const usage =
     \\                      take to finish before their connections are cut (default
     \\                      10); a second signal stops at once
     \\  --access-log        log each request to stderr
+    \\  --writable          store objects (PUT). At start, ATS's recovery is run on
+    \\                      every stripe and the directories written back, as ATS
+    \\                      does; refused while another process has a span open,
+    \\                      or when recovery would clear a stripe. On SIGTERM or
+    \\                      SIGINT the directories are written once requests end
+    \\  --max-put BYTES     the longest PUT body taken (default 64 MiB)
+    \\  --shm-prefix P      ATS shared-memory directory prefix to warn about
+    \\                      (default ats)
     \\
 ;
 
@@ -111,6 +122,8 @@ pub fn main(init: std.process.Init) !void {
     var backlog: u31 = std.math.maxInt(u31);
     var disk_directories = false;
     var shutdown_timeout: u32 = 10;
+    var writable = false;
+    var shm_prefix: []const u8 = "ats";
 
     var it: cli.ArgIterator = .init(args);
     while (it.next()) |arg| {
@@ -142,12 +155,31 @@ pub fn main(init: std.process.Init) !void {
             disk_directories = true;
         } else if (std.mem.eql(u8, arg, "--access-log")) {
             options.access_log = true;
+        } else if (std.mem.eql(u8, arg, "--writable")) {
+            writable = true;
+        } else if (std.mem.eql(u8, arg, "--shm-prefix")) {
+            shm_prefix = it.value(arg);
+        } else if (std.mem.eql(u8, arg, "--max-put")) {
+            const text = it.value(arg);
+            options.max_put = std.fmt.parseInt(u64, text, 10) catch cli.fatal("bad --max-put '{s}'", .{text});
         } else {
             cli.fatal("unknown argument '{s}'\n\n{s}", .{ arg, usage });
         }
     }
     if (common.spans.items.len == 0) cli.fatal("give every --span, in storage.yaml order\n\n{s}", .{usage});
     if (unix_paths.items.len == 0 and tcp.items.len == 0) cli.fatal("give at least one --unix PATH or --listen HOST:PORT", .{});
+    var store_opts: cyclone.store.Options = .{};
+    if (writable) {
+        if (common.recover) cli.fatal("--writable runs ATS's recovery itself; drop --recover", .{});
+        if (disk_directories) cli.fatal("--writable keeps the directories in memory; drop --disk-directories", .{});
+        if (common.hash_type != .md5) cli.fatal("--writable: only MD5 cache keys are supported", .{});
+        // Only for the negative controls of the check scripts.
+        if (init.environ_map.get("CYCLONE_INSERT_FAULT")) |f| {
+            store_opts.insert.fault = std.meta.stringToEnum(cyclone.insert.Fault, f) orelse cli.fatal("CYCLONE_INSERT_FAULT: unknown fault '{s}'", .{f});
+            std.debug.print("cyclone-d: warning: CYCLONE_INSERT_FAULT={s}: writing a broken cache on purpose\n", .{f});
+        }
+        try cyclone.offline.checkSafe(arena, io, common.spans.items, shm_prefix, "starting --writable", "writes");
+    }
 
     const spans = try arena.alloc(Span, common.spans.items.len);
     for (common.spans.items, spans) |a, *sp| {
@@ -161,7 +193,19 @@ pub fn main(init: std.process.Init) !void {
     };
     defer cache.deinit();
     const unusable = try cache.openAll();
-    if (!disk_directories) {
+    var store: ?cyclone.store.Store = null;
+    if (writable) {
+        if (unusable != 0) cli.fatal("--writable: {d} stripe(s) have no usable directory (is --avg-obj-size right?)", .{unusable});
+        const t0 = Io.Clock.awake.now(io);
+        store = cyclone.store.Store.open(gpa, io, &cache, store_opts) catch |err| cli.fatal("--writable: {s}", .{switch (err) {
+            error.RecoveryClearsStripe => "ATS's recovery would clear a stripe's whole directory; start ATS on the spans once, or clear them",
+            else => @errorName(err),
+        }});
+        const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+        std.debug.print("cyclone-d: writable: {d} stripe(s) recovered and in memory in {d} ms\n", .{ store.?.owned.count(), ms });
+    }
+    defer if (store) |*st| st.deinit();
+    if (!disk_directories and !writable) {
         const t0 = Io.Clock.awake.now(io);
         const bytes = cache.loadDirectories() catch |err| cli.fatal("cannot load the directories: {s}", .{@errorName(err)});
         const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
@@ -169,7 +213,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (unusable != 0) std.debug.print("cyclone-d: {d} stripe(s) have no usable directory (is --avg-obj-size right?); their objects will miss\n", .{unusable});
 
-    var svc: cyclone.service.Service = .{ .cache = &cache, .select_config = select_config };
+    var svc: cyclone.service.Service = .{ .cache = &cache, .select_config = select_config, .store = if (store) |*st| st else null };
     var shared: Shared = .{ .svc = &svc, .options = options, .max_connections = max_connections, .gpa = gpa };
     shared.options.stopping = &shared.stopping;
     defer shared.conns.deinit(gpa);
@@ -231,6 +275,18 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
     group.await(io) catch {};
+    if (store) |*st| {
+        st.close() catch |err| {
+            std.debug.print("cyclone-d: writing the directories: {s}; ATS's recovery will start from the last ones written\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        var failed: usize = 0;
+        for (st.owned.values()) |o| if (o.failed != null) {
+            failed += 1;
+        };
+        if (failed != 0) std.debug.print("cyclone-d: {d} stripe(s) failed a write; their directories were not written\n", .{failed});
+        std.debug.print("cyclone-d: directories written\n", .{});
+    }
     std.debug.print("cyclone-d: stopped\n", .{});
 }
 
