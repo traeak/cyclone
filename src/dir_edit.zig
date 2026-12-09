@@ -44,8 +44,16 @@ pub const Directory = struct {
     deleted: u64 = 0,
     /// Entries inserted so far.
     inserted: u64 = 0,
+    /// Negative controls: a full segment cleaned but not purged, and a
+    /// purge of the heads after those ATS purges (`n % 10 == 1`).
+    no_purge: bool = false,
+    purge_shifted: bool = false,
     /// Entries ATS would no longer trust, removed by `cleanSegment`.
     cleaned: u64 = 0,
+    /// Head entries purged from full segments (`freelistClean`), and the
+    /// purges (each one ATS's "cache directory overflow" warning).
+    purged: u64 = 0,
+    purges: u64 = 0,
 
     /// Reads the copy ATS would use.
     pub fn read(gpa: std.mem.Allocator, io: Io, stripe: *const Stripe) !Directory {
@@ -308,10 +316,12 @@ pub const Directory = struct {
     /// that is empty, else an empty row of the bucket, else one off the
     /// segment's free list, appended at the chain's tail so that a probe
     /// resuming from a collision cannot miss it. When the free list is
-    /// empty, ATS cleans the segment of entries it no longer trusts and
-    /// starts over (`freelist_clean`, then `goto Lagain`); if that frees
-    /// nothing it purges every tenth head, and a bad free list makes it
-    /// reinitialize the segment (`freelist_pop`): those two this refuses.
+    /// empty, ATS cleans the segment, purging every tenth head if cleaning
+    /// frees nothing, and starts over (`freelist_pop` calls
+    /// `freelist_clean`, then `goto Lagain`): `freelistClean`, as often as
+    /// it takes. Refused: a pass that frees nothing (no stale entry and no
+    /// head: ATS would start over for ever), and a bad free list (ATS
+    /// reinitializes the segment).
     pub fn insert(self: *Directory, slot: Slot, to_part: Dir) error{ CorruptChain, SegmentFull, CorruptFreelist }!void {
         const s = slot.segment;
         const b: u16 = @intCast(slot.bucket * dir_fmt.depth);
@@ -324,8 +334,12 @@ pub const Directory = struct {
                     break r;
                 }
             } else if (self.freelistHead(s) == 0) {
-                try self.cleanSegment(s);
-                if (self.freelistHead(s) == 0) return error.SegmentFull;
+                // ATS starts over whatever the clean did: an emptied head
+                // is not on the free list, and the next pass purges again.
+                // Only a pass that frees nothing would repeat for ever.
+                const before = self.cleaned + self.purged;
+                try self.freelistClean(s);
+                if (self.cleaned + self.purged == before) return error.SegmentFull;
                 continue :again;
             } else try self.freelistPop(s);
             // Append at the tail.
@@ -352,6 +366,32 @@ pub const Directory = struct {
         self.put(s, e, d);
         self.inserted += 1;
         self.setDirty(1);
+    }
+
+    /// `freelist_clean` (CacheDir.cc): cleans segment `s`; if its free
+    /// list is still empty, deletes every tenth head entry, counting heads
+    /// bucket by bucket and row by row from the segment's start (the first,
+    /// the eleventh, ...), whatever their age, and cleans it again. ATS
+    /// logs "cache directory overflow on '<span>' segment <s>, purging...".
+    /// The purged objects' other fragments stay where they are, filed but
+    /// unreachable, as in ATS.
+    pub fn freelistClean(self: *Directory, s: u64) error{CorruptChain}!void {
+        try self.cleanSegment(s);
+        if (self.freelistHead(s) != 0) return;
+        self.purges += 1;
+        var n: u64 = 0;
+        for (0..self.segmentEntries()) |i| {
+            var d = self.entry(s, i);
+            if (d.head()) {
+                if (n % 10 == @intFromBool(self.purge_shifted) and !self.no_purge) {
+                    d.setOffset(0);
+                    self.put(s, i, d);
+                    self.purged += 1;
+                }
+                n += 1;
+            }
+        }
+        try self.cleanSegment(s);
     }
 
     /// `Directory::unlink_from_freelist`.
@@ -513,8 +553,10 @@ test "an insert into a full segment cleans it and starts over" {
     var d = testDirectory(&raw);
     const s0: Slot = .{ .segment = 0, .bucket = 0, .tag = 7 };
     for (0..13) |i| try d.insert(s0, inPhase(100 + i, 0, 0, 0));
-    // All valid: nothing to clean, so ATS would purge; this refuses.
+    // All valid, and none a head: nothing to clean or purge. ATS would
+    // start over for ever; this refuses.
     try testing.expectError(error.SegmentFull, d.insert(s0, inPhase(500, 0, 0, 0)));
+    try testing.expectEqual(0, d.purged);
     try testing.expectEqual(0, d.cleaned);
     // write_pos moved back behind all but the first (block 100, offset 100
     // counting from 1): cleaning frees 12, and the insert goes to row 1.
@@ -693,7 +735,124 @@ test "insert into a bucket whose head was emptied keeps the head's chain" {
     try testing.expectEqual(0, d.entry(0, 4).next());
 }
 
-test "a full segment is refused" {
+/// `inPhase`, marked head.
+fn headAt(offset: u64) Dir {
+    var e = inPhase(offset, 0, 0, 0);
+    e.setHead(true);
+    return e;
+}
+
+/// The offsets reachable from bucket `bucket`'s chain in segment 0.
+fn chainOffsets(d: *const Directory, bucket: u16, buf: []u64) []u64 {
+    var n: usize = 0;
+    var e: u16 = bucket * dir_fmt.depth;
+    while (true) {
+        const x = d.entry(0, e);
+        if (x.isEmpty()) break;
+        buf[n] = x.offset();
+        n += 1;
+        if (x.next() == 0) break;
+        e = x.next();
+    }
+    return buf[0..n];
+}
+
+test "an insert into a full segment of heads purges every tenth head" {
+    for ([_]bool{ false, true }) |control| {
+        var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+        var d = testDirectory(&raw);
+        d.no_purge = control;
+        const s0: Slot = .{ .segment = 0, .bucket = 0, .tag = 7 };
+        // Rows 0 to 3, then the free rows 5, 6, 7, 9, 10, 11, 13, 14, 15:
+        // offsets 100 to 112, all heads, all valid.
+        for (0..13) |i| try d.insert(s0, headAt(100 + i));
+        try testing.expectEqual(0, d.freelistHead(0));
+        if (control) {
+            // Negative control: cleaned only, nothing is freed.
+            try testing.expectError(error.SegmentFull, d.insert(s0, headAt(500)));
+            continue;
+        }
+        try d.insert(s0, headAt(500));
+        // Heads counted row by row from the segment's start: the first
+        // (row 0, offset 100) and the eleventh (row 13, offset 110).
+        try testing.expectEqual(2, d.purged);
+        try testing.expectEqual(1, d.purges);
+        try testing.expectEqual(0, d.cleaned);
+        var buf: [16]u64 = undefined;
+        const c = chainOffsets(&d, 0, &buf);
+        try testing.expectEqual(12, c.len);
+        for (c) |o| try testing.expect(o != 100 and o != 110);
+        try testing.expectEqual(500, c[c.len - 1]);
+        // One row purged is left free.
+        var fbuf: [16]u16 = undefined;
+        try testing.expectEqual(1, (try freeList(&d, &fbuf)).len);
+    }
+}
+
+test "a purge counts heads only, and first cleans what it can" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    const s0: Slot = .{ .segment = 0, .bucket = 0, .tag = 7 };
+    // Every third a fragment, not a head: heads are 100, 101, 103, 104,
+    // 106, 107, 109, 110, 112.
+    for (0..13) |i| {
+        var e = inPhase(100 + i, 0, 0, 0);
+        e.setHead(i % 3 != 2);
+        try d.insert(s0, e);
+    }
+    try d.insert(s0, headAt(500));
+    // Nine heads: only the first goes.
+    try testing.expectEqual(1, d.purged);
+    var buf: [16]u64 = undefined;
+    for (chainOffsets(&d, 0, &buf)) |o| try testing.expect(o != 100);
+    // A segment that cleaning frees is not purged: write_pos moved back
+    // behind offset 105, so 106 to 112 and 500 are no longer valid.
+    setPositions(&d, 105 * 512, 105 * 512);
+    try d.insert(s0, headAt(50));
+    try testing.expectEqual(1, d.purges);
+    try testing.expectEqual(8, d.cleaned);
+}
+
+test "after a purge the insert starts over: an emptied bucket head takes it" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    // Bucket 0's head, rows and the 9 free rows: no heads.
+    for (0..13) |i| try d.insert(.{ .segment = 0, .bucket = 0, .tag = 7 }, inPhase(100 + i, 0, 0, 0));
+    // Bucket 1's head (index 4), the segment's only head.
+    try d.insert(.{ .segment = 0, .bucket = 1, .tag = 8 }, headAt(200));
+    try testing.expectEqual(0, d.freelistHead(0));
+    // Bucket 1 is in use and the free list empty: the purge empties index
+    // 4 (a head with no successor, not put on the free list); starting
+    // over, the insert takes it, as ATS's `goto Lagain` does.
+    try d.insert(.{ .segment = 0, .bucket = 1, .tag = 9 }, headAt(300));
+    try testing.expectEqual(1, d.purged);
+    try testing.expectEqual(300, d.entry(0, 4).offset());
+    try testing.expectEqual(9, d.entry(0, 4).tag());
+}
+
+test "a purge that frees too little is repeated" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    // Two heads in bucket 0 (row 0 and row 1), the rest fragments; the
+    // other buckets' heads empty but full rows: every free row used.
+    for (0..13) |i| {
+        var e = inPhase(100 + i, 0, 0, 0);
+        e.setHead(i < 2);
+        try d.insert(.{ .segment = 0, .bucket = 0, .tag = 7 }, e);
+    }
+    try testing.expectEqual(0, d.freelistHead(0));
+    // First pass: the first head (row 0) goes; its successor moves into
+    // row 0 and row 1 goes to the free list, which the insert takes.
+    try d.insert(.{ .segment = 0, .bucket = 0, .tag = 7 }, headAt(500));
+    try testing.expectEqual(1, d.purges);
+    // Again full; heads now 101 (moved to row 0) and 500: the next pass
+    // purges 101.
+    try d.insert(.{ .segment = 0, .bucket = 0, .tag = 7 }, headAt(501));
+    try testing.expectEqual(2, d.purges);
+    try testing.expectEqual(2, d.purged);
+}
+
+test "a full segment with no head to purge is refused" {
     var raw: [3 * 8192 + 16 * 10]u8 = undefined;
     var d = testDirectory(&raw);
     var off: u64 = 1;

@@ -64,6 +64,8 @@ pub const Fault = enum {
     no_directory,
     /// A wrap that keeps phase and cycle.
     wrap_keeping_phase,
+    /// A full segment purges the heads after those ATS purges.
+    purge_shifted,
     /// `no_directory` after a run the run-length limit would refuse: a
     /// crash after most of a lap written without a sync, for which ATS's
     /// recovery clears the stripe or more than the run.
@@ -415,6 +417,11 @@ pub const Writer = struct {
         defer unlockLive(w);
         if (self.opts.fault != .no_advance) w.dir.advance(w.pos);
         const g = w.stripe.geometry;
+        const purged = w.dir.purged;
+        defer if (w.dir.purged != purged) {
+            // ATS's warning, from `freelist_clean`.
+            std.debug.print("cyclone: cache directory overflow on '{s}', purging: {d} heads purged\n", .{ w.stripe.span.path, w.dir.purged - purged });
+        };
         for (w.pending.items) |p| {
             var e: dir_fmt.Dir = .empty;
             // `offset_to_vol_offset`: 512-byte blocks from the content
@@ -424,6 +431,7 @@ pub const Writer = struct {
             e.setPhase(@intCast(h.phase & 1));
             e.setHead(p.head);
             e.setPinned(false);
+            w.dir.purge_shifted = self.opts.fault == .purge_shifted;
             try w.dir.insert(dir_fmt.Slot.of(&p.dir_key, g.segments, g.buckets), e);
         }
         w.pending.clearRetainingCapacity();

@@ -669,6 +669,21 @@ EOF
   out=$("$(dirname "$0")/check-overwrite.sh" "$wfix" 2>&1) || true
   echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
   check "a read overwritten while it reads (cut short, then a miss)" "0 problems" "$(echo "$out" | tail -1)"
+
+  # 20. A full directory segment (check-purge.sh): ATS, inserting into it,
+  #     purges every tenth head (freelist_clean); cyc-insert storing the
+  #     same object into the same directory purges the same entries, index
+  #     for index, and ATS on its copy serves what it kept and nothing it
+  #     purged. A purge shifted by one head differs (negative control).
+  #     Needs ATS.
+  if [ -n "${ATS_PREFIX:-}" ]; then
+    out=$("$(dirname "$0")/check-purge.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+    echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+    n=$(echo "$out" | sed -n 's/^cyclone: \([0-9]*\) heads purged.*/\1/p')
+    check "a full directory segment purged as ATS purges it (${n:-?} heads)" "0 problems" "$(echo "$out" | tail -1)"
+  else
+    echo "skip  a full directory segment purged (needs ATS_PREFIX)"
+  fi
 else
   echo "skip  wrapped stripe (no $wfix; tools/fixture/make-fixture.sh ATS_PREFIX $wfix wrapped)"
 fi

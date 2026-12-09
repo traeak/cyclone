@@ -30,7 +30,9 @@ const usage =
     \\overwritten are lost, as in ATS. It refuses to write a span another
     \\process has open, a URL already cached (unless --replace), an empty
     \\body, more than a stripe holds less 20 MB in one run, and overwriting a
-    \\pinned object (ATS would evacuate it; this does not).
+    \\pinned object (ATS would evacuate it; this does not). A directory
+    \\segment found full is purged as ATS purges it: every tenth head entry
+    \\goes, and those objects are lost.
     \\
     \\Output is one line per object:
     \\  KEY  STRIPE  inserted: DOCS docs, BYTES bytes  URL
@@ -214,7 +216,7 @@ pub fn main(init: std.process.Init) !void {
         };
         for (inputs) |*in| if (in.refused == null) {
             add(&writer, &deleter, in.stripe, in) catch |err| cli.fatal("{s}: {s}; {s}", .{ in.url, switch (err) {
-                error.SegmentFull => "the directory segment is full (ATS would purge entries)",
+                error.SegmentFull => "the directory segment is full of entries none of which is a head (ATS would purge none, and retry for ever)",
                 error.CorruptChain, error.CorruptFreelist => "the directory segment is corrupt",
                 else => @errorName(err),
             }, cut_short });
@@ -262,9 +264,9 @@ pub fn main(init: std.process.Init) !void {
             if (w.wraps != 0) try out.print(" (wrapped; phase {d}, cycle {d})", .{ d.header().phase, d.header().cycle });
             try out.writeAll("\t");
         }
-        try out.print("{d} entries inserted, {d} removed, {d} stale cleaned\tcopy {t} (serial {d}) -> copy {t} (serial {d})", .{
-            d.inserted, d.deleted, d.cleaned, d.source, old, target, old +% 1,
-        });
+        try out.print("{d} entries inserted, {d} removed, {d} stale cleaned", .{ d.inserted, d.deleted, d.cleaned });
+        if (d.purges != 0) try out.print(", {d} heads purged from full segments ({d} times)", .{ d.purged, d.purges });
+        try out.print("\tcopy {t} (serial {d}) -> copy {t} (serial {d})", .{ d.source, old, target, old +% 1 });
         try out.flush();
         d.prepareSync();
         cyclone.offline.writeCopy(io, s.span.path, d, target) catch |err|

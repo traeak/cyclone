@@ -182,7 +182,7 @@ source:
   in front of a test origin, fills two small spans with known objects
   (several fragments, Vary alternates, ETags), records what ATS logged and
   served, and stops it cleanly. A second fixture has one stripe that has
-  wrapped. `tools/fixture/check.sh` then runs 19 checks of
+  wrapped. `tools/fixture/check.sh` then runs 20 checks of
   the tools and `cyclone-d` against that fixture, comparing them with ATS's
   logs and responses and with the bodies the origin sent.
 - **ATS reading what cyclone wrote.** For `cyc-delete`, the real ATS is

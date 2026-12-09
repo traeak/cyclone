@@ -290,9 +290,19 @@ empty; else the first empty row (1–3) of the bucket, unlinked from the
 segment's free list; else the free list's head. A row or free entry is
 linked at the chain's tail, so a probe that resumes after a collision cannot
 miss it. The entry gets the Doc's offset, its approximate size, the key's
-tag, the header's phase, `head` as below, and `pinned` clear. Where ATS
-purges a segment whose free list is empty (`freelist_clean` deletes every
-tenth head entry) or reinitializes one with a bad free list, cyclone refuses.
+tag, the header's phase, `head` as below, and `pinned` clear.
+
+When the free list is empty, `freelist_pop` calls `freelist_clean` and
+`insert` starts over: the segment is cleaned of entries no longer valid
+(`clean_segment`), and if that frees nothing, every tenth head entry is
+deleted, counting heads in the order of the segment's entries (bucket by
+bucket, row by row; the first, the eleventh, ...), whatever their age, and
+the segment cleaned again. The purged objects' other fragments stay filed,
+unreachable. ATS logs "cache directory overflow on '<span>' segment <s>,
+purging...". cyclone does the same (`Directory.freelistClean`) and prints a
+warning. Two cases it refuses: a full segment with no head to purge, where
+ATS would start over for ever, and a bad free list, which ATS
+reinitializes (`init_segment`, losing the segment).
 
 ### Writing a directory back (`StripeSM::shutdown`)
 
@@ -595,8 +605,22 @@ What ATS writes for an HTTP object, checked against the fixture's objects
 
 Not reproduced: the vector's bytes (see "Writing alternates"), random keys,
 how Docs fell into aggregation writes, and padding contents. Not
-supported: evacuating pinned objects (refused), and purging a full segment
-(refused).
+supported: evacuating pinned objects (refused).
+
+Verified by `tools/fixture/check-purge.sh` (check 20) against ATS master:
+the wrapped fixture's one segment filled by `cyc-insert` (with ATS's startup
+recovery applied between rounds, through `cyclone-d --writable`, since it
+frees the entries just past `write_pos`), ATS asked for an object whose
+bucket is in use logs the overflow and purges 1659 heads; `cyc-insert`
+storing the same response into the same full directory purges the same
+1659, and `cyclone-d --writable` storing it with a `PUT` too: each
+directory copy in use is ATS's byte for byte (free list head, entries,
+chain links), but for the new object's entry. ATS on cyclone's copy
+serves the new object and the objects cyclone kept (a sample of 373),
+none of the 1653 it purged, and caches more objects into that directory
+and serves them after a restart. Negative control: a purge shifted by
+one head (`CYCLONE_INSERT_FAULT=purge_shifted`) differs in about 4160
+lines.
 
 Verified by `tools/fixture/check-insert.sh`: `/small/1` and `/large/1`,
 inserted again from the responses ATS cached (with its earliest key and
