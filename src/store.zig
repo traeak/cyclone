@@ -11,9 +11,10 @@
 //!   directory in memory, under its lock.
 //! - **Storing** an object is one at a time (`lock`). It probes the key,
 //!   checks the Docs fit (`Writer.reserve`: no pinned entry in the way, no
-//!   Doc over 4 MB), removes the object's old head entries, then writes its
-//!   Docs and flushes the last buffer, so the object is readable when
-//!   `put` returns. Entries are filed only once their buffer is written,
+//!   Doc over 4 MB), then writes its Docs and flushes the last buffer, so
+//!   the object is readable when `put` returns. A URL cached already gets
+//!   a new alternate as ATS adds one (`insert.planStore`): its head Doc is
+//!   rewritten with the whole vector and its entry overwritten in place. Entries are filed only once their buffer is written,
 //!   never for Docs still in memory (ATS also reads from its buffer; here
 //!   nothing is published before it is on the device's page cache).
 //! - **Syncing** writes the directory to the copy not in use, after the
@@ -41,8 +42,7 @@
 //! `sync_lock` (one directory written at a time; never waits for `lock`),
 //! then `Owned.state` (a few fields, held for no I/O).
 //!
-//! Not yet: a buffer shared by concurrent stores, streamed bodies, ATS's
-//! alternate vector update (a store replaces the object).
+//! Not yet: a buffer shared by concurrent stores, streamed bodies.
 
 const std = @import("std");
 const Io = std.Io;
@@ -63,6 +63,7 @@ pub var sync_pause: ?[]const u8 = null;
 
 pub const Options = struct {
     insert: insert.Options = .{},
+    update: insert.UpdateOptions = .{},
 };
 
 /// One stripe the store writes.
@@ -108,8 +109,17 @@ pub const Stored = struct {
     block_index: usize,
     docs: usize,
     bytes: u64,
-    /// Head entries of an earlier copy removed.
-    replaced: usize,
+    /// The new alternate's index and how many the vector holds.
+    alternate: usize,
+    alternates: usize,
+    /// The alternate it replaced, if any (by index).
+    replaced: ?usize,
+    /// Alternate 0 evicted for `max_alts`.
+    evicted: bool,
+    /// What became of the old head's resident body: "refiled" (its entry
+    /// moved to its own key), "rewritten" (copied into the new head), or
+    /// null.
+    resident: ?[]const u8,
     /// Whether the stripe was synced first, to keep recovery able to find
     /// what was written.
     synced_first: bool,
@@ -182,12 +192,15 @@ pub const Store = struct {
     }
 
     /// Stores `raw`, a whole HTTP/1.x response, as the cached response to
-    /// a GET of `url_text`, replacing any copy cached. `now` is the request
-    /// and response time recorded.
-    pub fn put(self: *Store, arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, now: i64) !Stored {
+    /// a GET of `url_text` with fields `request` after Host. A URL cached
+    /// already gets it as an alternate, as ATS's writer adds one
+    /// (`insert.planStore`). `now` is the request and response time
+    /// recorded, and the time selection ages alternates at.
+    pub fn put(self: *Store, arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, request: []const http.Field, sel: @import("select.zig").Config, now: i64) !Stored {
         const key = url_mod.cacheKey(url_text, .md5, .{}) catch return error.BadUrl;
-        const built = try response.alternateFor(arena, url_text, raw, &.{}, now);
-        const plan = try insert.plan(arena, key, insert.randomEarliestKey(self.io, key), built.alt, built.body, self.opts.insert);
+        const built = try response.alternateFor(arena, url_text, raw, request, now);
+        if (built.body.len == 0) return error.EmptyBody;
+        const earliest = insert.randomEarliestKey(self.io, key);
 
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
@@ -200,6 +213,7 @@ pub const Store = struct {
         // Checks first, changing nothing.
         const probe = try self.cache.probe(arena, s, &key);
         if (probe.chain_error != null) return error.CorruptChain;
+        const plan = try insert.planStore(arena, self.cache, s, probe, key, earliest, built.alt, built.body, self.opts.insert, .{ .update = self.opts.update, .select = sel, .now = now });
         var synced_first = false;
         self.writer.forget(s);
         try self.writer.reserve(s, d, plan.pieces);
@@ -213,7 +227,7 @@ pub const Store = struct {
         }
 
         // From here a failure leaves the stripe to recovery.
-        const done = self.write(o, probe, plan.pieces) catch |err| {
+        const done = self.write(o, plan.pieces) catch |err| {
             o.fail(self.io, err);
             return err;
         };
@@ -222,26 +236,22 @@ pub const Store = struct {
             .span_index = ref.span_index,
             .block_index = ref.block_index,
             .docs = plan.pieces.len,
-            .bytes = done.bytes,
-            .replaced = done.replaced,
+            .bytes = done,
+            .alternate = if (plan.update) |u| u.index else 0,
+            .alternates = if (plan.update) |u| u.count else 1,
+            .replaced = if (plan.update) |u| u.replaced else null,
+            .evicted = if (plan.update) |u| u.evicted else false,
+            .resident = if (plan.update) |u| (if (u.moved) "refiled" else if (u.rewritten) "rewritten" else null) else null,
             .synced_first = synced_first,
         };
     }
 
-    /// Removes the old head entries (under the stripe's lock) and writes
-    /// the Docs (`Writer` takes the lock to change the directory).
-    fn write(self: *Store, o: *Owned, probe: @import("cache.zig").Probe, pieces: []const insert.Piece) !struct { bytes: u64, replaced: usize } {
+    /// Writes the Docs (`Writer` takes the stripe's lock to change the
+    /// directory: the new head's entry and a moved resident alternate's
+    /// in one hold). Returns the bytes written.
+    fn write(self: *Store, o: *Owned, pieces: []const insert.Piece) !u64 {
         const s = o.stripe;
         const d = &o.live.dir;
-        var replaced: usize = 0;
-        {
-            o.live.lock.lockUncancelable(self.io);
-            defer o.live.lock.unlock(self.io);
-            for (probe.candidates) |c| {
-                if (!c.valid or c.verdict != .first_key) continue;
-                if (try d.remove(probe.slot, c.dir.offset())) replaced += 1;
-            }
-        }
         const w = try self.writer.begin(s, d);
         var bytes: u64 = 0;
         for (pieces) |p| {
@@ -250,7 +260,7 @@ pub const Store = struct {
         }
         try self.writer.flush(w);
         self.writer.forget(s);
-        return .{ .bytes = bytes, .replaced = replaced };
+        return bytes;
     }
 
     /// The periodic sync (`CacheSync`): every stripe whose directory

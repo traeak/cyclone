@@ -76,8 +76,9 @@ cache:
       size: 100%
 EOF
   # The fixture's responses are fresh for a day after it was recorded; ATS
-  # is told to treat cached objects as never stale (when_to_revalidate 3).
-  PROXY_CONFIG_HTTP_CACHE_WHEN_TO_REVALIDATE=3 \
+  # is told to treat cached objects as never stale (when_to_revalidate 3),
+  # unless the caller sets when_to_revalidate.
+  PROXY_CONFIG_HTTP_CACHE_WHEN_TO_REVALIDATE=${when_to_revalidate:-3} \
     "$prefix/bin/traffic_server" --run-root="$rr/runroot.yaml" > "$2" 2>&1 &
   ts_pid=$!
   for _ in $(seq 100); do

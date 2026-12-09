@@ -26,6 +26,9 @@ const doc_fmt = @import("format/doc.zig");
 const stripe_fmt = @import("format/stripe.zig");
 const http = @import("format/http.zig");
 const marshal = @import("format/marshal.zig");
+const cache_mod = @import("cache.zig");
+const doc_io = @import("doc.zig");
+const select = @import("select.zig");
 
 /// `AGG_SIZE` (AggregateWriteBuffer.h): the largest aggregation write.
 pub const agg_size: u64 = 4 * 1024 * 1024;
@@ -66,6 +69,9 @@ pub const Fault = enum {
     wrap_keeping_phase,
     /// A full segment purges the heads after those ATS purges.
     purge_shifted,
+    /// A vector rewritten over an old head that held a body does not
+    /// refile that body's entry (`move_resident_alt` ignored).
+    no_move,
     /// `no_directory` after a run the run-length limit would refuse: a
     /// crash after most of a lap written without a sync, for which ATS's
     /// recovery clears the stripe or more than the run.
@@ -101,12 +107,60 @@ pub const Piece = struct {
     bytes: []u8,
     dir_key: CacheKey,
     head: bool,
+    /// A new head for a cached object: the entry it takes the place of
+    /// (`Directory::overwrite`), and the resident alternate to refile.
+    update: ?HeadUpdate = null,
+};
+
+/// What `openWriteCloseHeadDone` does to the directory for a vector
+/// rewritten over an object's old head Doc.
+pub const HeadUpdate = struct {
+    /// The old head's entry (`od->first_dir`), overwritten in place.
+    old: dir_fmt.Dir,
+    /// The old head's resident alternate, filed under its own key at the
+    /// old head (`single_doc_key`, `single_doc_dir`) if still valid then.
+    moved: ?CacheKey,
 };
 
 pub const Plan = struct {
     pieces: []Piece,
     /// The alternate as written in the vector.
     alternate: http.Alternate,
+    /// For an object cached already (`planUpdate`): what happened to its
+    /// vector.
+    update: ?UpdateResult = null,
+};
+
+/// The records.yaml settings an update of a cached object depends on.
+pub const UpdateOptions = struct {
+    /// `proxy.config.cache.limits.http.max_alts`.
+    max_alts: u32 = 5,
+    /// `proxy.config.cache.alt_rewrite_max_size`.
+    alt_rewrite_max_size: u32 = 4096,
+};
+
+/// A cached object as `openWriteStartDone` finds it.
+pub const Existing = struct {
+    /// Its head Doc and directory entry (`od->first_dir`).
+    doc: doc_fmt.Doc,
+    entry: dir_fmt.Dir,
+    /// The head Doc's data: the resident alternate's body, if any.
+    data: []const u8,
+    alternates: []const http.Alternate,
+};
+
+pub const UpdateResult = struct {
+    /// Where the new alternate went in the vector, and how many it holds.
+    index: usize,
+    count: usize,
+    /// The alternate replaced (`f.update`), by its old index.
+    replaced: ?usize,
+    /// Alternate 0 evicted for `max_alts`.
+    evicted: bool,
+    /// The old resident body refiled under its own key at the old head, or
+    /// copied into the new head (`rewrite_resident_alt`).
+    moved: bool,
+    rewritten: bool,
 };
 
 /// Data bytes per fragment: `target_fragment_size` in CacheWrite.cc.
@@ -140,6 +194,153 @@ pub fn split(arena: std.mem.Allocator, n: u64, opts: Options) ![]u64 {
 /// The Docs of one object: `alt` (request, response and times) with body
 /// `body`, filed under `first_key`, its data keyed from `earliest_key`.
 pub fn plan(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: []const u8, opts: Options) !Plan {
+    var d = try dataPieces(arena, first_key, earliest_key, alt, body, opts);
+    const vector = try marshal.encodeVector(arena, &.{d.alternate}, opts.marshal);
+    try d.pieces.append(arena, try headPiece(arena, first_key, earliest_key, vector, body, d.single, null));
+    return .{ .pieces = d.pieces.items, .alternate = d.alternate };
+}
+
+/// The Docs of a new alternate for an object cached already, as ATS's
+/// writer leaves them (`CacheVC::updateVector`, `openWriteCloseHeadDone`):
+/// the data fragments, then a head Doc with the whole vector over the old
+/// one. `replace` is the alternate the request matched, which ATS
+/// replaces in place when it revalidates it (`f.update`, `update_key`);
+/// null adds the new one at the end, after evicting alternate 0 when the
+/// vector holds `max_alts` already. When the old head Doc held a body
+/// (`single_fragment`), that alternate, if kept, still reads it there: its
+/// entry moves to its own key (`move_resident_alt`), unless the body is
+/// under `alt_rewrite_max_size` and the new head carries no body of its
+/// own, in which case it is copied into the new head
+/// (`rewrite_resident_alt`).
+pub fn planUpdate(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: []const u8, opts: Options, existing: Existing, replace: ?usize, uo: UpdateOptions) !Plan {
+    var d = try dataPieces(arena, first_key, earliest_key, alt, body, opts);
+    var alts: std.ArrayList(http.Alternate) = .empty;
+    try alts.appendSlice(arena, existing.alternates);
+    // `openWriteStartDone`: the old head's own body.
+    var move_resident = existing.doc.singleFragment();
+    const single_doc_key = existing.doc.key;
+    var result: UpdateResult = .{ .index = 0, .count = 0, .replaced = replace, .evicted = false, .moved = false, .rewritten = false };
+    // `get_alternate_index`: the replaced alternate by its object key.
+    var index: ?usize = null;
+    if (replace) |r| {
+        index = altIndex(alts.items, existing.alternates[r].object_key);
+        if (existing.alternates[r].object_key.eql(&single_doc_key)) move_resident = false;
+    }
+    if (uo.max_alts > 1 and alts.items.len >= uo.max_alts and index == null) {
+        if (move_resident and altIndex(alts.items, single_doc_key) == 0) move_resident = false;
+        _ = alts.orderedRemove(0);
+        result.evicted = true;
+    }
+    if (index) |i| alts.items[i] = d.alternate else try alts.append(arena, d.alternate);
+    result.index = index orelse alts.items.len - 1;
+    result.count = alts.items.len;
+
+    var resident: ?Resident = null;
+    if (move_resident) {
+        // ATS checks `have_res_alt` (the head's key is `single_doc_key`),
+        // true here by construction; and a fragment written, which is a
+        // body not carried by the head.
+        if (existing.data.len < uo.alt_rewrite_max_size and !d.single) {
+            move_resident = false;
+            result.rewritten = true;
+            resident = .{ .key = single_doc_key, .data = existing.data };
+        }
+    }
+    result.moved = move_resident;
+    const vector = try marshal.encodeVector(arena, alts.items, opts.marshal);
+    var head = try headPiece(arena, first_key, earliest_key, vector, body, d.single, resident);
+    head.update = .{ .old = existing.entry, .moved = if (move_resident) single_doc_key else null };
+    try d.pieces.append(arena, head);
+    return .{ .pieces = d.pieces.items, .alternate = d.alternate, .update = result };
+}
+
+/// How a store into a URL cached already proceeds.
+pub const StoreOptions = struct {
+    update: UpdateOptions = .{},
+    /// For choosing the alternate a stored request replaces.
+    select: select.Config = .{},
+    /// The time selection ages alternates at.
+    now: i64,
+};
+
+/// The Docs for storing `alt` with `body` under `first_key`, in stripe `s`
+/// whose probe for the key is `probe`. Without a cached object, a new one
+/// (`plan`). With one (`openWriteStartDone`: the first valid entry whose
+/// Doc names `first_key`; collisions are passed over), a new alternate for
+/// it (`planUpdate`), replacing the alternate the stored request selects
+/// (`SelectFromAlternates`) as ATS does after revalidating it. ATS would
+/// not write when that alternate is still fresh; a store always does.
+/// Refused, as ATS fails the write (`ECACHE_BAD_META_DATA`): a head Doc
+/// without a vector that decodes.
+pub fn planStore(arena: std.mem.Allocator, cache: *Cache, s: *Stripe, probe: cache_mod.Probe, first_key: CacheKey, earliest_key: CacheKey, given: http.Alternate, body: []const u8, opts: Options, so: StoreOptions) !Plan {
+    const alt = try normalizeRequest(arena, given, so.select);
+    const c = for (probe.candidates) |c| {
+        if (c.valid and c.verdict == .first_key) break c;
+    } else return plan(arena, first_key, earliest_key, alt, body, opts);
+    const d = c.doc.?;
+    if (d.doc_type != .http or d.hlen == 0) return error.BadVector;
+    const frag = try doc_io.readFragmentWithin(arena, cache.io, s.span.file, cache.config.hash_type, c.offset, c.dir.approxSize());
+    const alts = doc_io.alternates(arena, frag, d) catch return error.BadVector;
+    if (alts.len == 0) return error.BadVector;
+    const request: []const http.Field = if (alt.request) |r| r.fields else &.{};
+    const chosen = try select.select(arena, so.select, request, alts, so.now);
+    const existing: Existing = .{
+        .doc = d,
+        .entry = c.dir,
+        .data = frag[@intCast(d.prefixLen())..][0..@intCast(d.dataLen())],
+        .alternates = alts,
+    };
+    return planUpdate(arena, first_key, earliest_key, alt, body, opts, existing, chosen.index, so.update);
+}
+
+/// `alt` with its request's Accept-Encoding normalized as ATS normalizes
+/// the client's request before the cache sees it
+/// (`proxy.config.http.normalize_ae`): ATS selects with that request and
+/// stores it, so a `br` and an `identity` request, normalized alike, share
+/// one alternate (the fixture's `/vary/1`).
+pub fn normalizeRequest(arena: std.mem.Allocator, alt: http.Alternate, cfg: select.Config) !http.Alternate {
+    var a = alt;
+    if (a.request) |r| {
+        var req = r;
+        req.fields = try select.normalizeAcceptEncoding(arena, r.fields, cfg.normalize_ae);
+        a.request = req;
+    }
+    return a;
+}
+
+fn altIndex(alts: []const http.Alternate, key: CacheKey) ?usize {
+    for (alts, 0..) |a, i| if (a.object_key.eql(&key)) return i;
+    return null;
+}
+
+/// An old resident body carried into the new head Doc.
+const Resident = struct { key: CacheKey, data: []const u8 };
+
+/// The new head Doc: the vector alone, keyed just before the earliest key;
+/// or with the whole body, keyed with it (`update_document_key`); or with
+/// an old resident body, keyed with its key, its length as `total_len`
+/// (`rewrite_resident_alt` in `_copy_writer_to_aggregation`).
+fn headPiece(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, vector: []const u8, body: []const u8, single: bool, resident: ?Resident) !Piece {
+    const dl = doc_fmt.headerLen(.md5);
+    const data: []const u8 = if (resident) |r| r.data else if (single) body else &.{};
+    const bytes = try arena.alloc(u8, dl + vector.len + data.len);
+    const key = if (resident) |r| r.key else if (single) earliest_key else earliest_key.prev();
+    const total: u64 = if (resident) |r| r.data.len else body.len;
+    docHeader(first_key, key, @intCast(vector.len), total).encode(bytes);
+    @memcpy(bytes[dl..][0..vector.len], vector);
+    @memcpy(bytes[dl + vector.len ..], data);
+    return .{ .bytes = bytes, .dir_key = first_key, .head = true };
+}
+
+const DataPieces = struct {
+    pieces: std.ArrayList(Piece),
+    alternate: http.Alternate,
+    /// No data fragments: the body rides in the head Doc.
+    single: bool,
+};
+
+/// The alternate as the vector records it, and the data fragments.
+fn dataPieces(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: []const u8, opts: Options) !DataPieces {
     if (body.len == 0) return error.EmptyBody;
     const frags = try split(arena, body.len, opts);
     const offsets = try arena.alloc(u64, if (frags.len == 0) 0 else frags.len - 1);
@@ -155,7 +356,6 @@ pub fn plan(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKe
     a.object_key = earliest_key;
     a.object_size = @intCast(body.len);
     a.frag_offsets = offsets;
-    const vector = try marshal.encodeVector(arena, &.{a}, opts.marshal);
 
     const dl = doc_fmt.headerLen(.md5);
     var pieces: std.ArrayList(Piece) = .empty;
@@ -172,16 +372,7 @@ pub fn plan(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKe
         key = key.next();
     }
 
-    // The vector Doc: alone, keyed just before the earliest key; or with
-    // the whole body, keyed with it (`update_document_key`).
-    const single = frags.len == 0;
-    const data: u64 = if (single) body.len else 0;
-    const bytes = try arena.alloc(u8, dl + vector.len + data);
-    docHeader(first_key, if (single) earliest_key else earliest_key.prev(), @intCast(vector.len), body.len).encode(bytes);
-    @memcpy(bytes[dl..][0..vector.len], vector);
-    if (single) @memcpy(bytes[dl + vector.len ..], body);
-    try pieces.append(arena, .{ .bytes = bytes, .dir_key = first_key, .head = true });
-    return .{ .pieces = pieces.items, .alternate = a };
+    return .{ .pieces = pieces, .alternate = a, .single = frags.len == 0 };
 }
 
 /// `init_document`: everything but the serials, which the aggregator sets.
@@ -223,6 +414,7 @@ const Pending = struct {
     approx: u64,
     dir_key: CacheKey,
     head: bool,
+    update: ?HeadUpdate,
 };
 
 /// Where the next Doc would go if everything reserved so far were written:
@@ -392,7 +584,7 @@ pub const Writer = struct {
             d.checksum = doc_fmt.checksum(.md5, out, self.opts.signed_char);
             d.encode(out);
         }
-        try w.pending.append(self.gpa, .{ .at = w.pos, .approx = approx, .dir_key = piece.dir_key, .head = piece.head });
+        try w.pending.append(self.gpa, .{ .at = w.pos, .approx = approx, .dir_key = piece.dir_key, .head = piece.head, .update = piece.update });
         w.pos += approx;
         w.docs += 1;
     }
@@ -432,7 +624,15 @@ pub const Writer = struct {
             e.setHead(p.head);
             e.setPinned(false);
             w.dir.purge_shifted = self.opts.fault == .purge_shifted;
-            try w.dir.insert(dir_fmt.Slot.of(&p.dir_key, g.segments, g.buckets), e);
+            const slot = dir_fmt.Slot.of(&p.dir_key, g.segments, g.buckets);
+            if (p.update) |u| {
+                // `openWriteCloseHeadDone`: the head in place of the old
+                // one, then the moved resident alternate, a copy of the
+                // old head's entry under its own tag, if still valid.
+                _ = try w.dir.overwrite(slot, e, u.old);
+                if (u.moved) |k| if (w.dir.valid(u.old) and self.opts.fault != .no_move)
+                    try w.dir.insert(dir_fmt.Slot.of(&k, g.segments, g.buckets), u.old);
+            } else try w.dir.insert(slot, e);
         }
         w.pending.clearRetainingCapacity();
         w.written += w.pos;
@@ -581,4 +781,158 @@ test "an empty body is refused" {
     defer arena.deinit();
     const k: CacheKey = .{ .hash_type = .md5 };
     try testing.expectError(error.EmptyBody, plan(arena.allocator(), k, k, testAlternate(), "", .{}));
+}
+
+/// The cached object `p` leaves, as `planUpdate` takes it.
+fn existingFrom(a: std.mem.Allocator, p: Plan, offset: u64) !Existing {
+    const head = p.pieces[p.pieces.len - 1].bytes;
+    var d = doc_fmt.Doc.decode(.md5, head);
+    // Set when the Doc is copied to a buffer.
+    d.len = @intCast(head.len);
+    var e: dir_fmt.Dir = .empty;
+    e.setOffset(offset);
+    e.setHead(true);
+    return .{
+        .doc = d,
+        .entry = e,
+        .data = head[72 + d.hlen ..],
+        .alternates = try http.decodeVector(a, head[72..][0..d.hlen], .md5, true),
+    };
+}
+
+const UpdateTest = struct {
+    arena: std.heap.ArenaAllocator,
+    first: CacheKey,
+
+    fn init() !UpdateTest {
+        return .{ .arena = .init(testing.allocator), .first = try CacheKey.parseHex(.md5, "82a0ff8bdca282d3df6360b2b143c908") };
+    }
+    fn key(n: u8) CacheKey {
+        var k: CacheKey = .{ .hash_type = .md5 };
+        @memset(k.bytes[0..16], n);
+        return k;
+    }
+    fn head(p: Plan) doc_fmt.Doc {
+        return doc_fmt.Doc.decode(.md5, p.pieces[p.pieces.len - 1].bytes);
+    }
+    fn headData(p: Plan) []const u8 {
+        const b = p.pieces[p.pieces.len - 1].bytes;
+        return b[72 + head(p).hlen ..];
+    }
+    fn objectKeys(t: *UpdateTest, p: Plan, out: []CacheKey) ![]CacheKey {
+        const b = p.pieces[p.pieces.len - 1].bytes;
+        const alts = try http.decodeVector(t.arena.allocator(), b[72..][0..head(p).hlen], .md5, true);
+        for (alts, 0..) |x, i| out[i] = x.object_key;
+        return out[0..alts.len];
+    }
+};
+
+const multi: Options = .{ .target_fragment_size = 72 + 4 };
+
+test "a second alternate: the old resident body's entry moves to its own key" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "hello", .{});
+    const p = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "world", .{}, try existingFrom(a, p0, 100), null, .{});
+    const u = p.update.?;
+    try testing.expectEqual(1, u.index);
+    try testing.expectEqual(2, u.count);
+    try testing.expect(u.moved and !u.rewritten and !u.evicted);
+    // The new head carries the new body, keyed with its earliest key.
+    try testing.expect(UpdateTest.head(p).key.eql(&UpdateTest.key(2)));
+    try testing.expectEqualStrings("world", UpdateTest.headData(p));
+    const hu = p.pieces[p.pieces.len - 1].update.?;
+    try testing.expectEqual(100, hu.old.offset());
+    try testing.expect(hu.moved.?.eql(&UpdateTest.key(1)));
+    var buf: [8]CacheKey = undefined;
+    const keys = try t.objectKeys(p, &buf);
+    try testing.expect(keys[0].eql(&UpdateTest.key(1)) and keys[1].eql(&UpdateTest.key(2)));
+}
+
+test "a body in fragments over a small resident body: that body is copied into the new head" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "hello", .{});
+    const p = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "0123456789", multi, try existingFrom(a, p0, 100), null, .{});
+    const u = p.update.?;
+    try testing.expect(u.rewritten and !u.moved);
+    try testing.expectEqual(4, p.pieces.len);
+    const h = UpdateTest.head(p);
+    try testing.expect(h.key.eql(&UpdateTest.key(1)));
+    try testing.expectEqual(5, h.total_len);
+    try testing.expectEqualStrings("hello", UpdateTest.headData(p));
+    try testing.expect(p.pieces[3].update.?.moved == null);
+    // At alt_rewrite_max_size or over, the entry moves instead and the new
+    // head is the vector alone.
+    const q = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "0123456789", multi, try existingFrom(a, p0, 100), null, .{ .alt_rewrite_max_size = 5 });
+    try testing.expect(q.update.?.moved and !q.update.?.rewritten);
+    try testing.expect(UpdateTest.head(q).key.eql(&UpdateTest.key(2).prev()));
+    try testing.expectEqual(10, UpdateTest.head(q).total_len);
+    try testing.expectEqual(0, UpdateTest.headData(q).len);
+}
+
+test "replacing an alternate keeps its place, and its old body is not refiled" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "hello", .{});
+    const p1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "world", .{}, try existingFrom(a, p0, 100), null, .{});
+    // Replace alternate 1, whose body is the resident one.
+    const p = try planUpdate(a, t.first, UpdateTest.key(3), testAlternate(), "again", .{}, try existingFrom(a, p1, 200), 1, .{});
+    const u = p.update.?;
+    try testing.expectEqual(1, u.index);
+    try testing.expectEqual(2, u.count);
+    try testing.expectEqual(1, u.replaced.?);
+    try testing.expect(!u.moved and !u.evicted);
+    var buf: [8]CacheKey = undefined;
+    const keys = try t.objectKeys(p, &buf);
+    try testing.expect(keys[0].eql(&UpdateTest.key(1)) and keys[1].eql(&UpdateTest.key(3)));
+    // Replacing alternate 0 (not resident) moves alternate 1's.
+    const r = try planUpdate(a, t.first, UpdateTest.key(3), testAlternate(), "again", .{}, try existingFrom(a, p1, 200), 0, .{});
+    try testing.expect(r.update.?.moved);
+    try testing.expectEqual(0, r.update.?.index);
+}
+
+test "at max_alts alternate 0 is evicted, and its resident body not refiled" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const two: UpdateOptions = .{ .max_alts = 2 };
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "hello", .{});
+    const p1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "world", .{}, try existingFrom(a, p0, 100), null, two);
+    // Resident: alternate 1 (key 2). Alternate 0 goes; 1's body moves.
+    const p = try planUpdate(a, t.first, UpdateTest.key(3), testAlternate(), "third", .{}, try existingFrom(a, p1, 200), null, two);
+    try testing.expect(p.update.?.evicted and p.update.?.moved);
+    var buf: [8]CacheKey = undefined;
+    var keys = try t.objectKeys(p, &buf);
+    try testing.expect(keys.len == 2 and keys[0].eql(&UpdateTest.key(2)) and keys[1].eql(&UpdateTest.key(3)));
+    // Resident alternate 0 (copied into a head over fragments): evicted
+    // with it, nothing moves.
+    const q1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "0123456789", multi, try existingFrom(a, p0, 100), null, two);
+    try testing.expect(q1.update.?.rewritten);
+    const q = try planUpdate(a, t.first, UpdateTest.key(3), testAlternate(), "third", .{}, try existingFrom(a, q1, 300), null, two);
+    try testing.expect(q.update.?.evicted and !q.update.?.moved);
+    keys = try t.objectKeys(q, &buf);
+    try testing.expect(keys.len == 2 and keys[0].eql(&UpdateTest.key(2)) and keys[1].eql(&UpdateTest.key(3)));
+    // max_alts 1 (or 0) evicts nothing: ATS checks max_alts > 1.
+    const n = try planUpdate(a, t.first, UpdateTest.key(3), testAlternate(), "third", .{}, try existingFrom(a, p1, 200), null, .{ .max_alts = 1 });
+    try testing.expect(!n.update.?.evicted);
+    try testing.expectEqual(3, n.update.?.count);
+}
+
+test "the stored request's Accept-Encoding is normalized as ATS normalizes it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var alt = testAlternate();
+    alt.request.?.fields = &.{ .{ .name = "Host", .value = "example.com" }, .{ .name = "Accept-Encoding", .value = "br" }, .{ .name = "Accept", .value = "*/*" } };
+    // normalize_ae 1: gzip if accepted, else no Accept-Encoding at all.
+    const n = try normalizeRequest(a, alt, .{});
+    try testing.expectEqual(2, n.request.?.fields.len);
+    try testing.expectEqualStrings("Accept", n.request.?.fields[1].name);
+    alt.request.?.fields = &.{ .{ .name = "Host", .value = "example.com" }, .{ .name = "Accept-Encoding", .value = "br, gzip" } };
+    const g = try normalizeRequest(a, alt, .{});
+    try testing.expectEqualStrings("gzip", g.request.?.fields[1].value);
 }

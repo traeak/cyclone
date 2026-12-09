@@ -657,6 +657,88 @@ assertion of the debug build used). A run of more than a lap, and inserts
 over a pinned entry (one with `--replace`), are refused and change
 nothing.
 
+### Adding an alternate to a cached object (`CacheVC::updateVector`)
+
+When ATS writes a response for a URL it has cached already, it reads the
+object's vector first (`openWriteStartDone`: the first valid entry whose
+Doc has `first_key` equal to the URL key; a Doc for another key is a
+collision and the probe goes on; a head that does not decode fails the
+write). Then, with the new alternate's data fragments written as for a
+new object:
+
+- **Which alternate.** After revalidating an alternate and getting a 200,
+  ATS replaces that alternate where it is in the vector (`f.update`,
+  `update_key`, found by object key). Otherwise the new alternate goes at
+  the end; first, if the vector holds `max_alts` already
+  (`proxy.config.cache.limits.http.max_alts`, 5, and only when over 1),
+  alternate 0 is removed (`write_vector->remove(0)`). The other alternates
+  stay as they were, their bodies where they were.
+- **The old head's body.** If the old head Doc held a body
+  (`single_fragment`, `data_len == total_len`), its alternate
+  (`single_doc_key`, the Doc's `key`) still reads it there: the new head
+  overwrites the URL key's entry, so ATS files an entry under
+  `single_doc_key` pointing at the old head, a copy of the old head's
+  entry (head flag, phase and size kept) with that key's tag
+  (`move_resident_alt`), if it is still valid then. Not when that
+  alternate was the one replaced or evicted. And not when its body is
+  under `proxy.config.cache.alt_rewrite_max_size` (4096) and the new
+  alternate's body went to data fragments: then that body is copied into
+  the new head, which takes its key and its length as `total_len`
+  (`rewrite_resident_alt`).
+- **The new head.** The whole vector, with the new body when it fits (key
+  `earliest_key`), or alone (`prev_CacheKey(earliest_key)`), or with the
+  rewritten resident body. Its entry replaces the old head's in place
+  (`Directory::overwrite`: the entry in the bucket with the key's tag and
+  the old entry's offset and phase), or is inserted if that is gone. The
+  moved entry is inserted after.
+
+cyclone stores a response for a cached URL the same way (`planStore` in
+`src/insert.zig`). The alternate replaced is the one ATS would select for
+the stored request (`SelectFromAlternates`), as when ATS revalidates it;
+with none selected, the response is added. ATS would not write at all
+while the selected alternate is fresh; a store always does. The stored
+request's Accept-Encoding is normalized first, as ATS normalizes the
+client's request before the cache sees it (`normalize_ae`, 1 by default):
+ATS stores that request, so in the fixture `/vary/1`'s `br` and
+`identity` requests share one alternate, stored without Accept-Encoding.
+The kept alternates are encoded again (see "Writing alternates"), not
+copied. Not ported: header-only updates after a 304 (`total_len` 0,
+fragment offsets kept) and alternate deletes, and the vector rewrite a
+read does when an alternate's body is missing (`openReadStartEarliest`),
+which only a reader triggers.
+
+From the source only, not reached by a check: the moved entry skipped
+when the old head is no longer valid (a wrap overwrote it during the
+run), `overwrite` falling back to an insert when the old head's entry was
+cleaned or purged meanwhile, a tag collision passed over while looking
+for the cached head, a head that does not decode (refused, as ATS fails
+the write), and an old head with `total_len` 0 (left by a 304 update),
+which counts as holding a body. One difference: `cyc-insert` reads every
+cached vector before it writes anything, so in a run of several objects,
+one whose old head an earlier object of the same run overwrites keeps
+its other alternates, where ATS, reading the vector only when it starts
+that write, would find the object gone and write it fresh. Those whose
+bodies were overwritten too fail when read, and ATS drops them from the
+vector as it does any alternate it cannot read.
+
+Verified by `tools/fixture/check-alternates.sh` (check 21) against ATS
+master: on copies of the wrapped fixture, ATS caches `/alts/N` for some
+languages, then one more on one copy, while `cyc-insert` stores the same
+response (with ATS's earliest key, times and request fields) on the other,
+after the startup recovery ATS applies. In seven cases (a small resident
+body moved, a small one rewritten into the new head, a large one moved;
+alternate 0 evicted at `max_alts` 2, resident or not; an alternate
+revalidated and replaced, resident or not) the head Doc's fields but its
+length, every alternate, where each body is read, and every directory
+entry of the object, offsets included, are ATS's; but data fragments'
+`total_len`, as for any insert. ATS on cyclone's copy serves every
+alternate kept, byte for byte, with the origin stopped, and no evicted
+one; it caches a third alternate into one of them and serves all three
+after a restart. `cyclone-d --writable` storing the same response with a
+`PUT` gives a copy ATS serves too. Negative controls: without the moved
+entry, the object differs and ATS no longer serves that alternate; with
+`--max-alts 5` against ATS's 2, the object differs.
+
 ## Alternates (`HTTPInfo`)
 
 An HTTP head Doc's header (`hlen` bytes) is a `CacheHTTPInfoVector`: one

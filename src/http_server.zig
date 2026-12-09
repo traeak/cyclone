@@ -106,17 +106,26 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
     return reuse;
 }
 
-/// PUT /v1/object?url=U with a whole HTTP/1.x response as the body.
-/// `reuse` is cleared when the body is left unread.
+/// PUT /v1/object?url=U[&req-header=NAME:VALUE...] with a whole HTTP/1.x
+/// response as the body. `reuse` is cleared when the body is left unread.
 fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const u8, request: *std.http.Server.Request, body_buffer: []u8, options: Options, reuse: *bool) !service.Response {
     const q = std.mem.indexOfScalar(u8, target, '?');
     const path = target[0 .. q orelse target.len];
     const query = if (q) |i| target[i + 1 ..] else "";
     var url: ?[]const u8 = null;
+    var fields: std.ArrayList(Field) = .empty;
     var params = std.mem.splitScalar(u8, query, '&');
     while (params.next()) |p| {
         const eq = std.mem.indexOfScalar(u8, p, '=') orelse p.len;
         if (std.mem.eql(u8, p[0..eq], "url") and eq < p.len) url = try percentDecode(arena, p[eq + 1 ..]);
+        if (std.mem.eql(u8, p[0..eq], "req-header") and eq < p.len) {
+            const text = try percentDecode(arena, p[eq + 1 ..]);
+            const colon = std.mem.indexOfScalar(u8, text, ':') orelse {
+                reuse.* = false;
+                return plain(arena, 400, "req-header: expected NAME:VALUE\n");
+            };
+            try fields.append(arena, .{ .name = std.mem.trim(u8, text[0..colon], " \t"), .value = std.mem.trim(u8, text[colon + 1 ..], " \t") });
+        }
     }
     if (!std.mem.eql(u8, path, "/v1/object") or url == null) {
         reuse.* = false;
@@ -124,7 +133,7 @@ fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const 
     }
     if (svc.store == null) {
         reuse.* = false;
-        return svc.put(arena, url.?, "", 0);
+        return svc.put(arena, url.?, "", fields.items, 0);
     }
     const n = request.head.content_length orelse {
         reuse.* = false;
@@ -136,7 +145,7 @@ fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const 
     }
     const reader = request.readerExpectContinue(body_buffer) catch return error.WriteFailed;
     const raw = try reader.readAlloc(arena, @intCast(n));
-    return svc.put(arena, url.?, raw, Io.Clock.real.now(io).toSeconds());
+    return svc.put(arena, url.?, raw, fields.items, Io.Clock.real.now(io).toSeconds());
 }
 
 const help =
@@ -148,7 +157,9 @@ const help =
     \\  GET /v1/body/KEY          or ?url=U    [&alt=N]    (Range, If-Range)
     \\  GET /v1/stripes[/S:B]     [?stats=1]
     \\  GET /v1/dir[/S:B]         [?segment=N] [&docs=1] [&heads=1] [&valid=1]   (JSON lines)
-    \\  PUT /v1/object?url=U      body: a whole HTTP/1.x response    (--writable)
+    \\  PUT /v1/object?url=U      [&req-header=NAME:VALUE]...    (--writable)
+    \\                            body: a whole HTTP/1.x response; a URL cached
+    \\                            already gets it as an alternate, as ATS adds one
     \\
     \\KEY is a cache key in hex; U a cache-key URL, percent-encoded. Without alt,
     \\the alternate is chosen as ATS would for this request's header fields.

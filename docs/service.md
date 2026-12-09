@@ -25,6 +25,8 @@ It takes the same span options as the tools (`--span`, `--seed`, `--skip`,
 | `--access-log` | one line per request on stderr: method, target, status, bytes, time |
 | `--writable` | store objects (`PUT`); see "Storing objects" |
 | `--max-put BYTES` | the longest `PUT` body taken (default 64 MiB); longer gets 413 |
+| `--max-alts N` | with `--writable`, `proxy.config.cache.limits.http.max_alts` (default 5): alternates a URL keeps before the oldest is evicted |
+| `--alt-rewrite-max-size BYTES` | with `--writable`, `proxy.config.cache.alt_rewrite_max_size` (default 4096) |
 | `--sync-interval S` | with `--writable`, write the directories changed every S seconds, as ATS's `proxy.config.cache.dir.sync_frequency` (default 60; 0: only on stopping, or when needed) |
 | `--shm-prefix P` | with `--writable`, the ATS shared-memory directories to warn about (default `ats`) |
 | `--recover` | read as ATS would after starting on the spans (its startup recovery applied in memory); not with `--writable`, which runs it for real |
@@ -165,19 +167,28 @@ recovered directory back, as ATS does before using a stripe (docs/format.md,
 directory is refused, and so is one with no usable directory.
 
 ```
-curl -X PUT --data-binary @a.js.http 'http://127.0.0.1:8090/v1/object?url=http%3A%2F%2Fexample.com%2Fa.js'
+curl -X PUT --data-binary @a.js.http \
+  'http://127.0.0.1:8090/v1/object?url=http%3A%2F%2Fexample.com%2Fa.js&req-header=Accept-Encoding%3Agzip'
 ```
 
 The body is a whole HTTP/1.x response, as `cyc-insert` takes it: status
 line, header fields, empty line, body (not chunked). It is stored as the
-cached response to a GET of U, replacing any copy cached, laid out as
-ATS's writer lays it out (`cyc-insert` in the README; docs/format.md,
-"Writing an object"). The answer is 201 with the key, the stripe, the Docs
-and bytes written, how many old head entries were removed, and whether
-the stripe was synced first; 400 for a response or URL it cannot store;
-409 for one refused without any change (a pinned object in the way, a Doc
-over 4 MB, more than a lap); 503 once a write to the stripe has failed;
-405 without `--writable`. A store is readable as soon as its `PUT` returns.
+cached response to a GET of U whose fields, after Host, are the
+`req-header` parameters (`NAME:VALUE`, percent-encoded, repeatable), laid
+out as ATS's writer lays it out (`cyc-insert` in the README;
+docs/format.md, "Writing an object"). A URL cached already gets it as an
+alternate, as ATS adds one (docs/format.md, "Adding an alternate to a
+cached object"): replacing the alternate those fields select, or added,
+alternate 0 evicted beyond `--max-alts`. The answer is 201 with the key,
+the stripe, the Docs and bytes written, the new alternate's index and how
+many the object has (`alternate`, `alternates`), the alternate it
+replaced (`replaced`, or null), whether alternate 0 was evicted, what
+became of the old head's body (`resident`: `refiled`, `rewritten` or
+null), and whether the stripe was synced first; 400 for a response or URL
+it cannot store; 409 for one refused without any change (a pinned object
+in the way, a Doc over 4 MB, more than a lap, a cached head whose vector
+does not decode); 503 once a write to the stripe has failed; 405 without
+`--writable`. A store is readable as soon as its `PUT` returns.
 
 How it writes (`src/store.zig`):
 
@@ -210,16 +221,16 @@ How it writes (`src/store.zig`):
   (those stores are in no directory on disk until the next sync); the
   sync before a lap and the one on stopping are written before anything
   goes on.
-- A full directory segment fails the stripe (it shows only once a
-  buffer's Docs are written), and a restart does not cure it: ATS would
-  purge entries there, which is not ported yet.
+- A full directory segment is purged as ATS purges it (every tenth head,
+  `freelist_clean`; docs/format.md, "Inserting an entry"); only one with
+  no head to purge fails the stripe.
 - A write that fails part way leaves its stripe failed: it takes no more
   stores and its directory is not written, so the next start recovers it
   as after a crash.
-- Not yet: stores to different stripes at once, streamed bodies, the
-  alternate vector update (a store replaces every alternate), and the
-  shared page through which readers in other processes would make the
-  same check.
+- Not yet: stores to different stripes at once, streamed bodies,
+  header-only updates (after a 304) and alternate deletes, and the shared
+  page through which readers in other processes would make the same
+  check.
 
 Verified by `tools/fixture/check-store.sh` (check 17) against ATS master on
 a copy of the wrapped fixture, and on a fresh span ATS made: there,

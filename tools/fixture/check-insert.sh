@@ -6,8 +6,10 @@
 #     make reproducible (serials, positions, a data fragment's total_len);
 #  2. new objects (one small, one of several fragments and aggregation
 #     writes) and a replaced one read back through cyclone; a second run
-#     refuses them and changes nothing; bytes change only in the directory
-#     copies and between each stripe's old and new write position;
+#     with another body replaces the alternate the request selects
+#     (check-alternates.sh checks that against ATS); bytes change only in
+#     the directory copies and between each stripe's old and new write
+#     position;
 #  3. ATS master started on the copy serves the inserted objects byte for
 #     byte and every other recorded response as recorded, logs no clearing,
 #     still caches a new object from the origin, and serves all of it again
@@ -180,14 +182,14 @@ for x in $inserted; do
   "$bin/cyc-doc" object $sp "$origin${x%%:*}" --body > "$tmp/got" 2>/dev/null || true
   cmp -s "$tmp/got" "$tmp/${x##*:}.body" || problem "cyclone reads ${x%%:*} back differently"
 done
-cp --sparse=always "$tmp/c/span1.db" "$tmp/span1.after"
-if "$bin/cyc-insert" $sp "$origin/new/small" "$tmp/r-small" > "$tmp/second.out" 2>/dev/null; then
-  problem "second insert of /new/small succeeded"
-else
-  grep -q "refused: already cached" "$tmp/second.out" || problem "second insert: $(cat "$tmp/second.out")"
-fi
-cmp -s "$tmp/c/span1.db" "$tmp/span1.after" || problem "the refused insert changed span1"
-rm "$tmp/span1.after"
+# Again with another body: the one alternate selected, and replaced.
+response "$tmp/r-small2" 4321
+"$bin/cyc-insert" $sp --request-header "Accept: */*" "$origin/new/small" "$tmp/r-small2" > "$tmp/second.out" 2> "$tmp/second.err" ||
+  problem "second insert of /new/small: $(cat "$tmp/second.out" "$tmp/second.err")"
+grep -q "alternate 0 of 1 (replacing 0)" "$tmp/second.out" || problem "second insert: $(cat "$tmp/second.out")"
+"$bin/cyc-doc" object $sp "$origin/new/small" --body > "$tmp/got" 2>/dev/null || true
+cmp -s "$tmp/got" "$tmp/r-small2.body" || problem "cyclone reads /new/small back differently after its second insert"
+inserted="/new/large:r-large /small/2:r-repl /new/single:r-single /new/small:r-small2"
 
 # Bytes changed only in directory areas and between old and new write_pos.
 "$bin/cyc-doc" stripe $sp --json > "$tmp/after.json"

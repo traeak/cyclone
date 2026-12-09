@@ -53,6 +53,8 @@ pub const Directory = struct {
     /// Head entries purged from full segments (`freelistClean`), and the
     /// purges (each one ATS's "cache directory overflow" warning).
     purged: u64 = 0,
+    /// Entries overwritten in place (`overwrite`).
+    overwritten: u64 = 0,
     purges: u64 = 0,
 
     /// Reads the copy ATS would use.
@@ -323,9 +325,56 @@ pub const Directory = struct {
     /// head: ATS would start over for ever), and a bad free list (ATS
     /// reinitializes the segment).
     pub fn insert(self: *Directory, slot: Slot, to_part: Dir) error{ CorruptChain, SegmentFull, CorruptFreelist }!void {
+        const e = try self.claim(slot);
+        self.fill(slot, e, to_part);
+        self.inserted += 1;
+    }
+
+    /// `Directory::overwrite` (CacheDir.cc): puts `to_part` in place of the
+    /// entry in `slot`'s bucket with the slot's tag and `old`'s offset and
+    /// phase, where it is in the chain; when there is none, files it as
+    /// `insert` does (`must_overwrite` false, the only use ATS makes for
+    /// HTTP heads). Returns whether an entry was overwritten.
+    pub fn overwrite(self: *Directory, slot: Slot, to_part: Dir, old: Dir) error{ CorruptChain, SegmentFull, CorruptFreelist }!bool {
         const s = slot.segment;
         const b: u16 = @intCast(slot.bucket * dir_fmt.depth);
-        const e: u16 = again: while (true) {
+        if (!self.entry(s, b).isEmpty()) {
+            var e: u16 = b;
+            var steps: u64 = 0;
+            while (true) {
+                steps += 1;
+                if (steps > self.maxBucketDepth() or e >= self.segmentEntries()) return error.CorruptChain;
+                const d = self.entry(s, e);
+                if (d.tag() == slot.tag and d.offset() == old.offset() and d.phase() == old.phase()) {
+                    self.fill(slot, e, to_part);
+                    self.overwritten += 1;
+                    return true;
+                }
+                if (d.next() == 0) break;
+                e = d.next();
+            }
+        }
+        try self.insert(slot, to_part);
+        return false;
+    }
+
+    /// `dir_assign_data` and `dir_set_tag`: `to_part` into entry `e`, which
+    /// keeps its own `next`.
+    fn fill(self: *Directory, slot: Slot, e: u16, to_part: Dir) void {
+        const s = slot.segment;
+        var d = to_part;
+        d.setNext(self.entry(s, e).next());
+        d.setTag(slot.tag);
+        self.put(s, e, d);
+        self.setDirty(1);
+    }
+
+    /// The entry `insert` fills: the bucket's head if empty, else a free
+    /// row or free list entry linked at the chain's tail.
+    fn claim(self: *Directory, slot: Slot) error{ CorruptChain, SegmentFull, CorruptFreelist }!u16 {
+        const s = slot.segment;
+        const b: u16 = @intCast(slot.bucket * dir_fmt.depth);
+        return again: while (true) {
             if (self.entry(s, b).isEmpty()) break :again b;
             const row: u16 = for (1..dir_fmt.depth) |l| {
                 const r: u16 = b + @as(u16, @intCast(l));
@@ -359,13 +408,6 @@ pub const Directory = struct {
             self.put(s, last, ld);
             break :again row;
         };
-        // `dir_assign_data` keeps the entry's own `next`.
-        var d = to_part;
-        d.setNext(self.entry(s, e).next());
-        d.setTag(slot.tag);
-        self.put(s, e, d);
-        self.inserted += 1;
-        self.setDirty(1);
     }
 
     /// `freelist_clean` (CacheDir.cc): cleans segment `s`; if its free
@@ -864,4 +906,25 @@ test "a full segment with no head to purge is refused" {
     // Another bucket's empty head still takes one.
     try d.insert(.{ .segment = 0, .bucket = 2, .tag = 1 }, entryAt(99, 0, 0));
     try testing.expectEqual(99, d.entry(0, 8).offset());
+}
+
+test "overwrite replaces the entry with the old offset and phase, in its place" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    const slot: Slot = .{ .segment = 0, .bucket = 1, .tag = 9 };
+    try d.insert(slot, headAt(100));
+    try d.insert(slot, headAt(200));
+    try d.insert(slot, headAt(300));
+    var buf: [16]u64 = undefined;
+    // The middle one, by offset and phase; another phase does not match.
+    var other = headAt(200);
+    other.setPhase(1);
+    try testing.expect(!try d.overwrite(.{ .segment = 0, .bucket = 2, .tag = 9 }, headAt(250), headAt(200)));
+    try testing.expect(try d.overwrite(slot, headAt(400), headAt(200)));
+    try testing.expectEqualSlices(u64, &.{ 100, 400, 300 }, chainOffsets(&d, 1, &buf));
+    try testing.expectEqual(1, d.overwritten);
+    // Not there (other phase): filed at the tail, as insert does.
+    try testing.expect(!try d.overwrite(slot, headAt(500), other));
+    try testing.expectEqualSlices(u64, &.{ 100, 400, 300, 500 }, chainOffsets(&d, 1, &buf));
+    try testing.expectEqual(1, d.overwritten);
 }

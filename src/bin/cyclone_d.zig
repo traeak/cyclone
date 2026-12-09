@@ -24,8 +24,11 @@ const usage =
     \\  GET /v1/body/KEY          or ?url=U    [&alt=N]    (Range, If-Range)
     \\  GET /v1/stripes[/S:B]     [?stats=1]
     \\  GET /v1/dir[/S:B]         [?segment=N] [&docs=1] [&heads=1] [&valid=1]   (JSON lines)
-    \\  PUT /v1/object?url=U      body: a whole HTTP/1.x response; stored as the
-    \\                            cached response to a GET of U   (--writable)
+    \\  PUT /v1/object?url=U      [&req-header=NAME:VALUE]...   (--writable)
+    \\                            body: a whole HTTP/1.x response; stored as the
+    \\                            cached response to a GET of U with those request
+    \\                            fields. A URL cached already gets it as a new
+    \\                            alternate, as ATS's writer adds one (see cyc-insert)
     \\
     \\KEY is a cache key in hex; U a cache-key URL, percent-encoded. Without alt,
     \\the alternate is chosen as ATS would for the request's own header fields.
@@ -57,6 +60,9 @@ const usage =
     \\                      or when recovery would clear a stripe. On SIGTERM or
     \\                      SIGINT the directories are written once requests end
     \\  --max-put BYTES     the longest PUT body taken (default 64 MiB)
+    \\  --max-alts N        proxy.config.cache.limits.http.max_alts (default 5)
+    \\  --alt-rewrite-max-size BYTES
+    \\                      proxy.config.cache.alt_rewrite_max_size (default 4096)
     \\  --sync-interval S   with --writable, write the directories changed every S
     \\                      seconds, as ATS's proxy.config.cache.dir.sync_frequency
     \\                      (default 60; 0: only on stopping, or when needed)
@@ -120,6 +126,7 @@ pub fn main(init: std.process.Init) !void {
     var tcp: std.ArrayList([]const u8) = .empty;
     var select_config: cyclone.select.Config = .{};
     var options: http_server.Options = .{};
+    var update: cyclone.insert.UpdateOptions = .{};
     var max_connections: u32 = 256;
     // Linux lowers a backlog beyond net.core.somaxconn to it.
     var backlog: u31 = std.math.maxInt(u31);
@@ -166,6 +173,12 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--sync-interval")) {
             const text = it.value(arg);
             sync_interval = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --sync-interval '{s}'", .{text});
+        } else if (std.mem.eql(u8, arg, "--max-alts")) {
+            const text = it.value(arg);
+            update.max_alts = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --max-alts '{s}'", .{text});
+        } else if (std.mem.eql(u8, arg, "--alt-rewrite-max-size")) {
+            const text = it.value(arg);
+            update.alt_rewrite_max_size = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --alt-rewrite-max-size '{s}'", .{text});
         } else if (std.mem.eql(u8, arg, "--max-put")) {
             const text = it.value(arg);
             options.max_put = std.fmt.parseInt(u64, text, 10) catch cli.fatal("bad --max-put '{s}'", .{text});
@@ -175,7 +188,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (common.spans.items.len == 0) cli.fatal("give every --span, in storage.yaml order\n\n{s}", .{usage});
     if (unix_paths.items.len == 0 and tcp.items.len == 0) cli.fatal("give at least one --unix PATH or --listen HOST:PORT", .{});
-    var store_opts: cyclone.store.Options = .{};
+    var store_opts: cyclone.store.Options = .{ .update = update };
     if (writable) {
         if (common.recover) cli.fatal("--writable runs ATS's recovery itself; drop --recover", .{});
         if (disk_directories) cli.fatal("--writable keeps the directories in memory; drop --disk-directories", .{});

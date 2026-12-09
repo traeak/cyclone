@@ -49,8 +49,8 @@ zig build -Doptimize=ReleaseFast       # what check.sh and benchmarks use
 zig build test                         # unit tests, golden replays included
 zig build dev                          # alt-encode, which tools/ats-httpinfo/build.sh runs
 zig fmt src                            # before committing
-tools/fixture/check.sh                 # 20 checks against the fixtures; needs a build first
-ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 to 18 and 20 also start ATS on what cyclone wrote (18 and 20 need it)
+tools/fixture/check.sh                 # 21 checks against the fixtures; needs a build first
+ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 to 18, 20 and 21 also start ATS on what cyclone wrote (18, 20 and 21 need it)
 ```
 
 `check.sh` needs `tests/fixtures/basic` (not committed). Making it needs an
@@ -58,12 +58,12 @@ installed ATS master:
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic
-tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 to 20
+tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 to 21
 tools/ats-httpinfo/build.sh ../trafficserver .ats-build tests/fixtures/basic   # alts_golden.txt for check 6
 ```
 
 Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is;
-without `tests/fixtures/wrapped` checks 15 to 20 are.
+without `tests/fixtures/wrapped` checks 15 to 21 are.
 
 ## Where things are
 
@@ -78,7 +78,7 @@ without `tests/fixtures/wrapped` checks 15 to 20 are.
 | `src/object.zig` | head, alternates, fragment chain, `BodyReader`, ranges |
 | `src/select.zig`, `src/conditional.zig` | ATS's alternate selection and conditional requests |
 | `src/dir_edit.zig`, `src/delete.zig`, `src/guard.zig`, `src/offline.zig` | changing directories (ATS's insert, remove and sync), deleting objects, the checks before writing and the directory write-back shared by the writing tools |
-| `src/insert.zig` | writing objects: ATS's fragment split and Doc keys, aggregation writes at `write_pos` |
+| `src/insert.zig` | writing objects: ATS's fragment split and Doc keys, aggregation writes at `write_pos`; a new alternate for a cached object (`planStore`, ATS's `updateVector`) |
 | `src/store.zig`, `src/response.zig` | `cyclone-d --writable`: recovery at start, stores (`PUT`), syncs, the stripe locks; saved responses as alternates (shared with `cyc-insert`) |
 | `src/recover.zig` | ATS's startup recovery (`handle_recover_from_data`): what it clears; `--recover` applies it in memory |
 | `src/report.zig` | the JSON reports, shared by the tools and `cyclone-d` |
@@ -87,7 +87,7 @@ without `tests/fixtures/wrapped` checks 15 to 20 are.
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `ats-lib.sh` (their shared ATS helpers) and `wrapped.py` (which objects a wrapped stripe must still serve) |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `ats-lib.sh` (their shared ATS helpers) and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 

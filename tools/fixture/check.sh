@@ -684,6 +684,21 @@ EOF
   else
     echo "skip  a full directory segment purged (needs ATS_PREFIX)"
   fi
+
+  # 21. A URL cached already, given another response (check-alternates.sh):
+  #     cyc-insert adds or replaces the alternate as ATS's writer does
+  #     (moved and rewritten resident bodies, max_alts evictions,
+  #     revalidated alternates replaced in place), leaving the object as
+  #     ATS left it, offsets included; ATS serves exactly the alternates
+  #     kept, and cyclone-d's PUT does the same. Negative controls: no
+  #     moved entry, and the wrong max_alts. Needs ATS.
+  if [ -n "${ATS_PREFIX:-}" ]; then
+    out=$("$(dirname "$0")/check-alternates.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+    echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+    check "alternates added to a cached object as ATS adds them (8 cases)" "0 problems" "$(echo "$out" | tail -1)"
+  else
+    echo "skip  alternates added to a cached object (needs ATS_PREFIX)"
+  fi
 else
   echo "skip  wrapped stripe (no $wfix; tools/fixture/make-fixture.sh ATS_PREFIX $wfix wrapped)"
 fi

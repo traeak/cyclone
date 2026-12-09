@@ -12,6 +12,10 @@ checked against body_for().
   /vary/N      Vary: Accept-Encoding, one alternate per encoding asked for
   /lang/N      Vary: Accept-Language, and Content-Language: the first
                language asked for
+  /alts/N      Vary: Accept-Language, the first language asked for picking
+               the size: s 1500 bytes (under alt_rewrite_max_size), m 6000
+               (one fragment, over it), l 3 MB and up (several fragments),
+               anything else 1200
   /query?...   same path, the query makes the key differ
 
 /small/ and /large/ responses carry an ETag: the first 16 hex digits of
@@ -26,9 +30,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 
-def body_len(path):
+def first_language(selector):
+    return selector.split(",")[0].split(";")[0].strip()
+
+
+def body_len(path, selector=""):
     kind, _, n = path.strip("/").partition("/")
     n = int(n) if n.isdigit() else 0
+    if kind == "alts":
+        return {"s": 1500, "m": 6000, "l": 3 * 1024 * 1024 + n * 4099}.get(first_language(selector), 1200)
     if kind == "small":
         return (n * 1373) % 20000 + 1
     if kind == "large":
@@ -41,7 +51,7 @@ def body_len(path):
 def body_for(path_and_query, selector=""):
     """Deterministic body: SHA-256 counter stream seeded by the request."""
     seed = (path_and_query + "|" + selector).encode()
-    length = body_len(urlsplit(path_and_query).path)
+    length = body_len(urlsplit(path_and_query).path, selector)
     out = bytearray()
     counter = 0
     while len(out) < length:
@@ -55,7 +65,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         vary = self.path.startswith("/vary/")
-        lang = self.path.startswith("/lang/")
+        lang = self.path.startswith(("/lang/", "/alts/"))
         if vary:
             selector = self.headers.get("Accept-Encoding", "")
         elif lang:

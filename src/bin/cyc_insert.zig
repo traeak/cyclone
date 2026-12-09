@@ -28,11 +28,17 @@ const usage =
     \\stripe's start at its end), then the stripe's directory to its other
     \\copy with the next sync serial, as ATS's shutdown sync does. Objects
     \\overwritten are lost, as in ATS. It refuses to write a span another
-    \\process has open, a URL already cached (unless --replace), an empty
+    \\process has open, an empty
     \\body, more than a stripe holds less 20 MB in one run, and overwriting a
     \\pinned object (ATS would evacuate it; this does not). A directory
     \\segment found full is purged as ATS purges it: every tenth head entry
     \\goes, and those objects are lost.
+    \\
+    \\A URL cached already gets a new alternate, as ATS's writer adds one:
+    \\replacing the alternate the stored request selects (as after ATS
+    \\revalidates it), or else added at the end, alternate 0 evicted first
+    \\when there are --max-alts already. The other alternates stay as they
+    \\are. --replace instead removes the cached object first.
     \\
     \\Output is one line per object:
     \\  KEY  STRIPE  inserted: DOCS docs, BYTES bytes  URL
@@ -43,10 +49,17 @@ const usage =
 ++ cli.Common.help ++
     \\  --volumes N,M,...   volumes of the host record, in order (as for cyc-lookup)
     \\  --request-header 'NAME: VALUE'
-    \\                      a field of the stored request, after Host (repeatable)
+    \\                      a field of the stored request, after Host (repeatable);
+    \\                      Accept-Encoding is normalized as ATS's normalize_ae 1
+    \\                      does (gzip if accepted, else none)
     \\  --time SECONDS      request sent and response received times, Unix seconds
     \\                      (default: now)
+    \\  --response-time SECONDS
+    \\                      the response received time, when not --time's
     \\  --replace           remove a cached object for the URL first, as cyc-delete does
+    \\  --max-alts N        proxy.config.cache.limits.http.max_alts (default 5)
+    \\  --alt-rewrite-max-size BYTES
+    \\                      proxy.config.cache.alt_rewrite_max_size (default 4096)
     \\  --checksum          write Doc checksums (proxy.config.cache.enable_checksum;
     \\                      not yet checked against an ATS that verifies them)
     \\  --target-fragment-size BYTES
@@ -69,6 +82,9 @@ const Input = struct {
     url: []const u8,
     path: []const u8,
     key: cyclone.CacheKey = undefined,
+    alt: http.Alternate = undefined,
+    body: []const u8 = undefined,
+    earliest: cyclone.CacheKey = undefined,
     plan: insert.Plan = undefined,
     refused: ?[]const u8 = null,
     /// Cached already, and to be removed first (--replace).
@@ -88,8 +104,10 @@ pub fn main(init: std.process.Init) !void {
     var replace = false;
     var shm_prefix: []const u8 = "ats";
     var when: ?i64 = null;
+    var response_time: ?i64 = null;
     var earliest: ?cyclone.CacheKey = null;
     var opts: insert.Options = .{};
+    var update: insert.UpdateOptions = .{};
     var req_fields: std.ArrayList(http.Field) = .empty;
     var targeted: std.ArrayList([]const u8) = .empty;
     var positional: std.ArrayList([]const u8) = .empty;
@@ -107,12 +125,18 @@ pub fn main(init: std.process.Init) !void {
             dry_run = true;
         } else if (std.mem.eql(u8, arg, "--replace")) {
             replace = true;
+        } else if (std.mem.eql(u8, arg, "--max-alts")) {
+            update.max_alts = std.fmt.parseInt(u32, it.value(arg), 10) catch cli.fatal("--max-alts: not a number", .{});
+        } else if (std.mem.eql(u8, arg, "--alt-rewrite-max-size")) {
+            update.alt_rewrite_max_size = std.fmt.parseInt(u32, it.value(arg), 10) catch cli.fatal("--alt-rewrite-max-size: not a number", .{});
         } else if (std.mem.eql(u8, arg, "--checksum")) {
             opts.checksum = true;
         } else if (std.mem.eql(u8, arg, "--shm-prefix")) {
             shm_prefix = it.value(arg);
         } else if (std.mem.eql(u8, arg, "--time")) {
             when = std.fmt.parseInt(i64, it.value(arg), 10) catch cli.fatal("--time: not a number", .{});
+        } else if (std.mem.eql(u8, arg, "--response-time")) {
+            response_time = std.fmt.parseInt(i64, it.value(arg), 10) catch cli.fatal("--response-time: not a number", .{});
         } else if (std.mem.eql(u8, arg, "--target-fragment-size")) {
             opts.target_fragment_size = std.fmt.parseInt(u32, it.value(arg), 10) catch cli.fatal("--target-fragment-size: not a number", .{});
             if (opts.target_fragment_size <= 72 or opts.target_fragment_size > insert.agg_size)
@@ -159,12 +183,11 @@ pub fn main(init: std.process.Init) !void {
             error.PathParams => "URLs with path parameters (;) are not supported",
             else => @errorName(err),
         } });
-        const body = alt.body;
-        const ek = earliest orelse insert.randomEarliestKey(io, in.key);
-        in.plan = insert.plan(arena, in.key, ek, alt.alt, body, opts) catch |err| cli.fatal("{s}: {s}", .{ in.path, switch (err) {
-            error.EmptyBody => "empty body: ATS does not cache an object without one",
-            else => @errorName(err),
-        } });
+        if (alt.body.len == 0) cli.fatal("{s}: empty body: ATS does not cache an object without one", .{in.path});
+        in.alt = alt.alt;
+        if (response_time) |t| in.alt.response_received_time = t;
+        in.body = alt.body;
+        in.earliest = earliest orelse insert.randomEarliestKey(io, in.key);
     }
 
     if (!dry_run) try cyclone.offline.checkSafe(arena, io, common.spans.items, shm_prefix, "inserting", "insertions");
@@ -193,11 +216,12 @@ pub fn main(init: std.process.Init) !void {
     const out = &out_file.interface;
 
     // Everything is checked before anything changes: a refused object
-    // leaves the cache as it was, an object already cached included.
+    // leaves the cache as it was.
     for (inputs) |*in| {
         const ref = cache.home(&in.key);
         in.stripe = try cache.stripe(ref.span_index, ref.block_index);
-        in.refused = prepare(arena, &cache, &deleter, &writer, in, replace) catch |err| switch (err) {
+        in.refused = prepare(arena, &cache, &deleter, &writer, in, replace, opts, .{ .update = update, .now = now }) catch |err| switch (err) {
+            error.BadVector => "the cached object's head Doc has no alternates that decode (ATS fails such a write)",
             error.RunTooLong => "more than the stripe holds less 20 MB in this run (ATS's recovery would clear the run's start)",
             error.PinnedInRange => "a pinned object is in the space this would overwrite; ATS would evacuate it, and this does not",
             error.WouldOverwriteCopyInUse => "the stripe's next sync would overwrite the directory copy in use",
@@ -234,6 +258,13 @@ pub fn main(init: std.process.Init) !void {
             var bytes: u64 = 0;
             for (in.plan.pieces) |p| bytes += p.bytes.len;
             try out.print("{s}: {d} docs, {d} bytes", .{ if (dry_run) "would insert" else "inserted", in.plan.pieces.len, bytes });
+            if (in.plan.update) |u| {
+                try out.print(", alternate {d} of {d}", .{ u.index, u.count });
+                if (u.replaced) |r| try out.print(" (replacing {d})", .{r});
+                if (u.evicted) try out.writeAll(" (alternate 0 evicted)");
+                if (u.moved) try out.writeAll(", resident body refiled");
+                if (u.rewritten) try out.writeAll(", resident body rewritten");
+            }
         }
         try out.print("\t{s}\n", .{in.url});
     }
@@ -254,7 +285,7 @@ pub fn main(init: std.process.Init) !void {
     const dirs = deleter.dirs.values();
     const stripes = deleter.dirs.keys();
     for (dirs, stripes) |d, s| {
-        if (d.deleted == 0 and d.inserted == 0 and d.cleaned == 0) continue;
+        if (d.deleted == 0 and d.inserted == 0 and d.overwritten == 0 and d.cleaned == 0) continue;
         const si = spanIndex(spans, s.span);
         const target = d.syncTarget() catch cli.fatal("stripe {d}:{d}: the next sync would overwrite the copy in use", .{ si, s.block_index });
         const old = d.header().sync_serial;
@@ -264,7 +295,7 @@ pub fn main(init: std.process.Init) !void {
             if (w.wraps != 0) try out.print(" (wrapped; phase {d}, cycle {d})", .{ d.header().phase, d.header().cycle });
             try out.writeAll("\t");
         }
-        try out.print("{d} entries inserted, {d} removed, {d} stale cleaned", .{ d.inserted, d.deleted, d.cleaned });
+        try out.print("{d} entries inserted, {d} overwritten, {d} removed, {d} stale cleaned", .{ d.inserted, d.overwritten, d.deleted, d.cleaned });
         if (d.purges != 0) try out.print(", {d} heads purged from full segments ({d} times)", .{ d.purged, d.purges });
         try out.print("\tcopy {t} (serial {d}) -> copy {t} (serial {d})", .{ d.source, old, target, old +% 1 });
         try out.flush();
@@ -288,16 +319,20 @@ const cut_short = "no directory was written: ATS starts from the old one, and it
 /// Why an object is refused, or null, changing nothing: whether its URL is
 /// cached (and so to be replaced, with `replace`), and whether its Docs fit
 /// (`Writer.reserve`, which records them when they do).
-fn prepare(arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.delete.Deleter, writer: *insert.Writer, in: *Input, replace: bool) !?[]const u8 {
+fn prepare(arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.delete.Deleter, writer: *insert.Writer, in: *Input, replace: bool, opts: insert.Options, so: insert.StoreOptions) !?[]const u8 {
     const s = in.stripe;
     if (s.chosen == null) return error.NoUsableDirectory;
     const probe = try cache.probe(arena, s, &in.key);
     if (probe.chain_error != null) return "the key's directory bucket is corrupt";
-    // Any valid head entry counts, one ATS would not read yet included.
-    for (probe.candidates) |c| if (c.valid and c.verdict == .first_key) {
-        if (!replace) return "already cached (use --replace)";
-        in.replacing = true;
-    };
+    if (replace) {
+        // Any valid head entry counts, one ATS would not read yet included.
+        for (probe.candidates) |c| if (c.valid and c.verdict == .first_key) {
+            in.replacing = true;
+        };
+        in.plan = try insert.plan(arena, in.key, in.earliest, try insert.normalizeRequest(arena, in.alt, so.select), in.body, opts);
+    } else {
+        in.plan = try insert.planStore(arena, cache, s, probe, in.key, in.earliest, in.alt, in.body, opts, so);
+    }
     try writer.reserve(s, try deleter.directory(s), in.plan.pieces);
     return null;
 }

@@ -131,9 +131,10 @@ pub const Service = struct {
     /// streamed). Answers 201 with where it went, 400 for a response or URL
     /// it cannot store, 409 for one refused without any change, 503 once
     /// the stripe has failed, 405 when read-only.
-    pub fn put(svc: *Service, arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, now: i64) !Response {
+    pub fn put(svc: *Service, arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, request: []const Field, now: i64) !Response {
         const st = svc.store orelse return jsonError(arena, 405, "read-only: start cyclone-d with --writable to store objects", .{});
-        const r = st.put(arena, url_text, raw, now) catch |err| return switch (err) {
+        const r = st.put(arena, url_text, raw, request, svc.select_config, now) catch |err| return switch (err) {
+            error.BadVector => jsonError(arena, 409, "refused: the cached object's head Doc has no alternates that decode (ATS fails such a write)", .{}),
             error.BadUrl => jsonError(arena, 400, "not a URL that parses", .{}),
             error.NoHeaderEnd => jsonError(arena, 400, "no empty line after the response's header fields", .{}),
             error.BadStatusLine => jsonError(arena, 400, "not an HTTP/1.x status line", .{}),
@@ -158,7 +159,11 @@ pub const Service = struct {
             .stripe = try std.fmt.allocPrint(arena, "{d}:{d}", .{ r.span_index, r.block_index }),
             .docs = r.docs,
             .bytes = r.bytes,
+            .alternate = r.alternate,
+            .alternates = r.alternates,
             .replaced = r.replaced,
+            .evicted = r.evicted,
+            .resident = r.resident,
             .synced_first = r.synced_first,
         });
     }
