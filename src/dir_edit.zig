@@ -30,6 +30,8 @@ const last_write_pos_offset = 24;
 const agg_pos_offset = 32;
 const sync_serial_offset = 52;
 const write_serial_offset = 56;
+const phase_offset = 44;
+const cycle_offset = 48;
 const dirty_offset = 60;
 
 pub const Directory = struct {
@@ -42,6 +44,8 @@ pub const Directory = struct {
     deleted: u64 = 0,
     /// Entries inserted so far.
     inserted: u64 = 0,
+    /// Entries ATS would no longer trust, removed by `cleanSegment`.
+    cleaned: u64 = 0,
 
     /// Reads the copy ATS would use.
     pub fn read(gpa: std.mem.Allocator, io: Io, stripe: *const Stripe) !Directory {
@@ -117,7 +121,7 @@ pub const Directory = struct {
             if (steps > self.maxBucketDepth() or e >= self.segmentEntries()) return error.CorruptChain;
             const d = self.entry(s, e);
             if (d.tag() == slot.tag and d.offset() == offset) {
-                self.deleteEntry(s, e, p);
+                _ = self.deleteEntry(s, e, p);
                 return true;
             }
             if (d.next() == 0) return false;
@@ -129,8 +133,10 @@ pub const Directory = struct {
     /// `Directory::delete_entry`: unlinks entry `e` (whose predecessor in
     /// the chain is `p`) and puts it on the segment's free list. A bucket's
     /// head cannot move, so deleting a head with a successor copies the
-    /// successor into the head and deletes the successor instead.
-    fn deleteEntry(self: *Directory, s: u64, e: u16, p: ?u16) void {
+    /// successor into the head and deletes the successor instead. Returns
+    /// the entry to look at next, as ATS's does: the successor, or the head
+    /// again after a shuffle, or null.
+    fn deleteEntry(self: *Directory, s: u64, e: u16, p: ?u16) ?u16 {
         const no = self.entry(s, e).next();
         if (p) |pi| {
             self.deleted += 1;
@@ -147,13 +153,90 @@ pub const Directory = struct {
                 self.put(s, fo, f);
             }
             self.setFreelistHead(s, e);
+            return if (no != 0) no else null;
         } else if (no != 0) {
             self.put(s, e, self.entry(s, no));
-            self.deleteEntry(s, no, e);
+            _ = self.deleteEntry(s, no, e);
+            return e;
         } else {
             self.deleted += 1;
             self.put(s, e, .empty);
+            return null;
         }
+    }
+
+    /// `Stripe::dir_valid` against this directory's header, with an empty
+    /// write buffer: an entry of the current phase must be behind
+    /// `write_pos`, one of the previous phase at or past `agg_pos`.
+    pub fn valid(self: *const Directory, d: Dir) bool {
+        if (d.isEmpty()) return false;
+        const h = self.header();
+        const start: i64 = @intCast(self.geometry.start);
+        const block: i64 = @intCast(d.offset() - 1);
+        if (d.phase() == h.phase) return block < @divFloor(h.write_pos - start, dir_fmt.cache_block_size);
+        return block >= @divFloor(h.agg_pos - start, dir_fmt.cache_block_size);
+    }
+
+    /// Every valid pinned entry whose Doc starts in `[from, to)` (span
+    /// byte offsets), or null.
+    pub fn pinnedIn(self: *const Directory, from: u64, to: u64) ?Dir {
+        for (0..self.geometry.segments) |s| {
+            for (0..self.segmentEntries()) |i| {
+                const d = self.entry(s, i);
+                if (!d.pinned() or !self.valid(d)) continue;
+                const at = self.geometry.start + (d.offset() - 1) * dir_fmt.cache_block_size;
+                if (at >= from and at < to) return d;
+            }
+        }
+        return null;
+    }
+
+    /// `Directory::clean_segment`: in every bucket of segment `s`, deletes
+    /// the entries ATS would no longer trust (`dir_clean_bucket`). ATS
+    /// repairs a looping chain here (`bucket_loop_fix`); this refuses.
+    pub fn cleanSegment(self: *Directory, s: u64) error{CorruptChain}!void {
+        // `deleteEntry` counts deletions; these are counted as cleaned,
+        // and only for entries in use (ATS's `direntries_used`).
+        const deleted = self.deleted;
+        defer self.deleted = deleted;
+        for (0..self.geometry.buckets) |bi| {
+            const b: u16 = @intCast(bi * dir_fmt.depth);
+            var e: ?u16 = b;
+            var p: ?u16 = null;
+            var steps: u64 = 0;
+            while (e) |ei| {
+                steps += 1;
+                if (steps > self.maxBucketDepth() or ei >= self.segmentEntries()) return error.CorruptChain;
+                const d = self.entry(s, ei);
+                if (!self.valid(d)) {
+                    if (!d.isEmpty()) self.cleaned += 1;
+                    e = self.deleteEntry(s, ei, p);
+                    continue;
+                }
+                p = ei;
+                e = if (d.next() != 0) d.next() else null;
+            }
+        }
+    }
+
+    /// `StripeSM::agg_wrap`: writing starts over at the start of the
+    /// content area, in the other phase, and `Directory::cleanup` drops
+    /// every entry that is no longer valid: those of the phase before the
+    /// last one that were never overwritten (the end of the stripe that the
+    /// last write did not reach). `dir_lookaside_cleanup` has nothing to do
+    /// offline, nor does the preservation table's scan.
+    /// `keep_phase` is for a negative control only: a wrap that leaves
+    /// phase and cycle alone, which ATS must not accept.
+    pub fn wrap(self: *Directory, keep_phase: bool) error{CorruptChain}!void {
+        const h = self.header();
+        const start: i64 = @intCast(self.geometry.start);
+        std.mem.writeInt(i64, self.raw[write_pos_offset..][0..8], start, .little);
+        if (!keep_phase) {
+            std.mem.writeInt(u32, self.raw[phase_offset..][0..4], h.phase ^ 1, .little);
+            std.mem.writeInt(u32, self.raw[cycle_offset..][0..4], h.cycle +% 1, .little);
+        }
+        std.mem.writeInt(i64, self.raw[agg_pos_offset..][0..8], start, .little);
+        for (0..self.geometry.segments) |s| try self.cleanSegment(s);
     }
 
     /// Records an aggregation write of `n` bytes at the header's
@@ -174,19 +257,26 @@ pub const Directory = struct {
     /// under `slot`'s tag in its bucket. The entry is the bucket's head if
     /// that is empty, else an empty row of the bucket, else one off the
     /// segment's free list, appended at the chain's tail so that a probe
-    /// resuming from a collision cannot miss it. Where ATS purges a full
-    /// segment (`freelist_clean`) or reinitializes one with a bad free list
-    /// (`freelist_pop`), this refuses.
+    /// resuming from a collision cannot miss it. When the free list is
+    /// empty, ATS cleans the segment of entries it no longer trusts and
+    /// starts over (`freelist_clean`, then `goto Lagain`); if that frees
+    /// nothing it purges every tenth head, and a bad free list makes it
+    /// reinitialize the segment (`freelist_pop`): those two this refuses.
     pub fn insert(self: *Directory, slot: Slot, to_part: Dir) error{ CorruptChain, SegmentFull, CorruptFreelist }!void {
         const s = slot.segment;
         const b: u16 = @intCast(slot.bucket * dir_fmt.depth);
-        const e: u16 = if (self.entry(s, b).isEmpty()) b else e: {
+        const e: u16 = again: while (true) {
+            if (self.entry(s, b).isEmpty()) break :again b;
             const row: u16 = for (1..dir_fmt.depth) |l| {
                 const r: u16 = b + @as(u16, @intCast(l));
                 if (self.entry(s, r).isEmpty()) {
                     self.unlinkFromFreelist(s, r);
                     break r;
                 }
+            } else if (self.freelistHead(s) == 0) {
+                try self.cleanSegment(s);
+                if (self.freelistHead(s) == 0) return error.SegmentFull;
+                continue :again;
             } else try self.freelistPop(s);
             // Append at the tail.
             var last: u16 = b;
@@ -203,7 +293,7 @@ pub const Directory = struct {
             var ld = self.entry(s, last);
             ld.setNext(row);
             self.put(s, last, ld);
-            break :e row;
+            break :again row;
         };
         // `dir_assign_data` keeps the entry's own `next`.
         var d = to_part;
@@ -282,11 +372,13 @@ pub const Directory = struct {
 const testing = std.testing;
 
 /// A directory of one segment of 4 buckets (16 entries), all free but the
-/// bucket heads, as ATS initializes one.
+/// bucket heads, as ATS initializes one. Phase 0, written up to 1 GB, so
+/// every phase-0 entry below that is valid.
 fn testDirectory(raw: []u8) Directory {
     const g: Geometry = .{ .skip = 0, .len = 0, .segments = 1, .buckets = 4, .start = 0 };
     @memset(raw, 0);
     var d: Directory = .{ .geometry = g, .source = .a, .raw = raw[0..@intCast(g.dirLen())] };
+    setPositions(&d, 1 << 30, 1 << 30);
     // Free list 1 -> 2 -> 3 -> 5 -> ... (every row but the heads).
     var prev: u16 = 0;
     for (1..16) |i| {
@@ -304,8 +396,87 @@ fn testDirectory(raw: []u8) Directory {
     return d;
 }
 
+fn setPositions(d: *Directory, write_pos: i64, agg_pos: i64) void {
+    std.mem.writeInt(i64, d.raw[write_pos_offset..][0..8], write_pos, .little);
+    std.mem.writeInt(i64, d.raw[agg_pos_offset..][0..8], agg_pos, .little);
+}
+
 fn entryAt(offset: u64, tag: u12, next: u16) Dir {
     return .{ .w = .{ @truncate(offset), @as(u16, @truncate(offset >> 16)) & 0xff, tag, next, @truncate(offset >> 24) } };
+}
+
+fn inPhase(offset: u64, tag: u12, next: u16, phase: u1) Dir {
+    var e = entryAt(offset, tag, next);
+    e.setPhase(phase);
+    return e;
+}
+
+test "cleaning a segment drops the entries ATS no longer trusts" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    // Phase 0, written up to block 1000; agg_pos there too. Valid: phase 0
+    // below 1001 (directory offsets count from 1), phase 1 at 1001 or past.
+    setPositions(&d, 1000 * 512, 1000 * 512);
+    const a = pop(&d);
+    const b = pop(&d);
+    // Bucket 0: stale head (phase 1, behind agg_pos) -> valid -> stale.
+    d.put(0, 0, inPhase(10, 7, a, 1));
+    d.put(0, a, inPhase(20, 7, b, 0));
+    d.put(0, b, inPhase(1500, 7, 0, 0)); // phase 0 past write_pos
+    // Bucket 1: a valid previous-phase entry ahead of agg_pos.
+    d.put(0, 4, inPhase(2000, 9, 0, 1));
+    try d.cleanSegment(0);
+    try testing.expectEqual(20, d.entry(0, 0).offset());
+    try testing.expectEqual(0, d.entry(0, 0).next());
+    try testing.expectEqual(2000, d.entry(0, 4).offset());
+    try testing.expectEqual(2, d.cleaned);
+    try testing.expectEqual(0, d.deleted);
+    var buf: [16]u16 = undefined;
+    try testing.expectEqual(12, (try freeList(&d, &buf)).len);
+}
+
+test "an insert into a full segment cleans it and starts over" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    const s0: Slot = .{ .segment = 0, .bucket = 0, .tag = 7 };
+    for (0..13) |i| try d.insert(s0, inPhase(100 + i, 0, 0, 0));
+    // All valid: nothing to clean, so ATS would purge; this refuses.
+    try testing.expectError(error.SegmentFull, d.insert(s0, inPhase(500, 0, 0, 0)));
+    try testing.expectEqual(0, d.cleaned);
+    // write_pos moved back behind all but the first (block 100, offset 100
+    // counting from 1): cleaning frees 12, and the insert goes to row 1.
+    setPositions(&d, 100 * 512, 100 * 512);
+    try d.insert(s0, inPhase(50, 0, 0, 0));
+    try testing.expectEqual(12, d.cleaned);
+    try testing.expectEqual(100, d.entry(0, 0).offset());
+    try testing.expectEqual(1, d.entry(0, 0).next());
+    try testing.expectEqual(50, d.entry(0, 1).offset());
+    try testing.expectEqual(0, d.entry(0, 1).next());
+}
+
+test "wrapping starts over in the other phase and drops what it leaves behind" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    // Phase 1, cycle 3, written up to block 9000 of a stripe starting at
+    // byte 8192; phase-0 entries ahead of agg_pos are the previous lap.
+    d.geometry.start = 8192;
+    std.mem.writeInt(u32, d.raw[phase_offset..][0..4], 1, .little);
+    std.mem.writeInt(u32, d.raw[cycle_offset..][0..4], 3, .little);
+    setPositions(&d, 8192 + 9000 * 512, 8192 + 9000 * 512);
+    d.put(0, 0, inPhase(100, 7, 0, 1)); // this lap
+    d.put(0, 4, inPhase(9500, 7, 0, 0)); // previous lap, never overwritten
+    d.put(0, 8, inPhase(50, 7, 0, 0)); // previous lap, overwritten: stale
+    try d.wrap(false);
+    const h = d.header();
+    try testing.expectEqual(0, h.phase);
+    try testing.expectEqual(4, h.cycle);
+    try testing.expectEqual(8192, h.write_pos);
+    try testing.expectEqual(8192, h.agg_pos);
+    // The lap just finished is now the previous one, all ahead of agg_pos.
+    try testing.expectEqual(100, d.entry(0, 0).offset());
+    try testing.expect(d.entry(0, 4).isEmpty());
+    try testing.expect(d.entry(0, 8).isEmpty());
+    try testing.expectEqual(2, d.cleaned);
 }
 
 /// Takes entries off the free list, as `freelist_pop` does.

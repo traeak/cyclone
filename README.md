@@ -125,8 +125,10 @@ laid out as ATS's writer lays it out: data fragments, the vector Doc, and
 their directory entries, written after the stripe's write position, then the
 directory to its other copy as `cyc-delete` writes it. Docs reach the device
 before any directory points at them. It refuses a URL already cached (unless
-`--replace`), an empty body, and stripes that have wrapped or would wrap:
-overwriting older data needs ATS's evacuation, which it does not do yet. The
+`--replace`), an empty body, more than a stripe holds less 20 MB in one
+run, and writing over a pinned object (ATS would evacuate it; cyclone does
+not). Like ATS, it writes over a stripe's oldest objects and wraps at its
+end; the objects overwritten are lost. The
 same rules apply as for deleting: stop ATS first, and mind shared-memory
 directories.
 
@@ -168,7 +170,8 @@ source:
 - **A live ATS.** `tools/fixture/make-fixture.sh` runs ATS master in a sandbox
   in front of a test origin, fills two small spans with known objects
   (several fragments, Vary alternates, ETags), records what ATS logged and
-  served, and stops it cleanly. `tools/fixture/check.sh` then runs 14 checks of
+  served, and stops it cleanly. A second fixture has one stripe that has
+  wrapped. `tools/fixture/check.sh` then runs 16 checks of
   the tools and `cyclone-d` against that fixture, comparing them with ATS's
   logs and responses and with the bodies the origin sent.
 - **ATS reading what cyclone wrote.** For `cyc-delete`, the real ATS is
@@ -181,6 +184,7 @@ source:
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic   # an installed ATS master
+tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped
 zig build -Doptimize=ReleaseFast && tools/fixture/check.sh
 ATS_PREFIX=/path/to/ats tools/fixture/check.sh                  # also runs ATS on cyc-delete's and cyc-insert's output
 ```

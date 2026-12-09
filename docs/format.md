@@ -230,6 +230,31 @@ startup, ATS runs recovery (`handle_recover_from_data`) and may drop
 entries near `write_pos` that were written after the last directory sync.
 cyclone reports the directory as it is on disk.
 
+An object's head and its earliest data fragment must also pass
+`Stripe::dir_agg_valid`, which ATS checks after reading them
+(`openReadStartHead`, `openReadStartEarliest`; the comment says so that an
+object can still be evacuated as it is read): an entry of the previous
+phase must be at least `AGG_SIZE` (4 MB) past `agg_pos`. Otherwise ATS
+skips it and probes on, so the object misses, though its entry is valid.
+Later fragments need only `dir_valid`. A range read needs the earliest
+fragment too, since ATS reads it before seeking. `cyc-lookup` reports such
+a head as `stale` and marks the entry `AGG-WINDOW`.
+
+Verified on the wrapped fixture (`make-fixture.sh ... wrapped`, check 15):
+ATS master, just before it stopped, served 77 of its 132 objects and missed
+55; cyclone reads the same 77, with the same bodies, and misses the same
+55. The head rule is seen directly: without it, cyclone also reads
+`/small/27`, whose head is 2.3 MB past `agg_pos`. The earliest-fragment
+rule is seen in what ATS did: `/large/28`'s earliest fragment is 2.2 MB
+past `agg_pos` and its other Docs beyond the window, and ATS removed its
+head entry, as `openReadStartEarliest` does when it cannot read the
+earliest fragment of an object's only alternate (so the fixture has no
+head left to test cyclone's rule on). The range rule is ported from the
+source: `openReadStartHead` always continues with `openReadStartEarliest`
+(`Learliest`), and only `openReadMain` then seeks (`seek_to`). After a
+restart none of this shows: recovery clears the entries of the 8 MB after
+`write_pos`, the window included.
+
 Verified against the fixture: every distinct cache key has a head entry at
 the bucket and tag its key predicts. In each stripe, the approximate
 entry sizes add up exactly to how far `write_pos` advanced.
@@ -465,12 +490,43 @@ What ATS writes for an HTTP object, checked against the fixture's objects
   `AGG_SIZE` guarantees. Docs written past `write_pos` without moving it are
   cleared by that recovery, which is also what happens to a `cyc-insert` cut
   short before its directory is written.
+- **Overwriting.** On a stripe that has wrapped, the space after
+  `write_pos` holds the previous lap's oldest objects. ATS writes over
+  them without touching their entries: once `agg_pos` passes an entry of
+  the other phase, it fails `dir_valid`, and stays in the directory until
+  something cleans it (`dir_clean_bucket`, at a wrap or when a segment's
+  free list runs out). So does cyclone.
+- **Wrapping** (`agg_wrap`). A Doc that would not fit before the stripe's
+  end is not split: the buffer is written as it is, then `write_pos` and
+  `agg_pos` go back to the content start, `phase` flips, `cycle` goes up,
+  and `Directory::cleanup` cleans every segment, which drops the entries of
+  the gap left at the end (they are now of the current phase and past
+  `write_pos`). `Directory::insert` with an empty free list cleans the
+  segment and starts over (`freelist_clean`, `goto Lagain`).
+- **Evacuation.** Before writing, ATS copies forward the Docs in its
+  preservation table that lie in the space to be written plus
+  `EVACUATION_SIZE` (`evac_range`). Offline that table is empty but for
+  pinned heads (`scan_for_pinned_documents`, with
+  `proxy.config.cache.permit.pinning`); objects being read, the other
+  source, do not exist. cyclone does not evacuate: it refuses to write
+  where a valid pinned entry lies in that space.
+- **How much at once.** A run that comes back near where it began breaks
+  recovery: an interrupted run's Docs are accepted as far as they go, and
+  entries cleared from there to `EVACUATION_SIZE` further, and if that end
+  lands less than `EVACUATION_SIZE` behind the `write_pos` on disk, ATS
+  clears the whole stripe (`Ldone`). cyclone refuses a run that covers more
+  than a lap less `2 * EVACUATION_SIZE + AGG_SIZE` (20 MB).
+- **Cut short.** Before its directory is written, a run on a wrapped
+  stripe has already overwritten old Docs that the old directory still
+  points at. ATS's recovery walks over the new Docs (their `sync_serial` is
+  the header's), around the end if they went around, and clears entries
+  from the old `write_pos` to `EVACUATION_SIZE` past the last of them. The
+  objects there are lost, as after an ATS crash; the rest are served.
 
 Not reproduced: the vector's bytes (see "Writing alternates"), random keys,
-how Docs fell into aggregation writes, and padding contents. Not supported:
-stripes past their first lap (writing over the previous lap needs ATS's
-evacuation of pinned and recently read objects) and writes that would reach
-the stripe's end (`agg_wrap`).
+how Docs fell into aggregation writes, and padding contents. Not
+supported: evacuating pinned objects (refused), and purging a full segment
+(refused).
 
 Verified by `tools/fixture/check-insert.sh`: `/small/1` and `/large/1`,
 inserted again from the responses ATS cached (with its earliest key and
@@ -483,6 +539,29 @@ caches a new object from the origin in between. After an insert cut short
 between its Docs and its directory, it serves the cache as it was. It does
 not serve an insert whose `write_pos` was not advanced, nor one whose Docs
 have a `write_serial` above the header's.
+
+Verified by `tools/fixture/check-insert-wrapped.sh` on the wrapped fixture
+(write position 81 MB into a 128 MB stripe, phase 1): 20 objects of 3 MB
+inserted wrap it (phase 0, cycle 2). Which objects must still be served is
+worked out from where their Docs start (`wrapped.py`): not in the space
+written, not a head or earliest fragment in the 4 MB after the new
+`agg_pos`, not in the range ATS's recovery logs that it clears. cyclone
+reads the 20 and exactly the 41 recorded objects that must survive. ATS
+master on an untouched copy serves exactly the 75 its recovery leaves; on
+the inserted copy, the 20 byte for byte and exactly the 37 recorded objects
+that must survive (36 were overwritten, 4 more cleared by its recovery). On
+a copy where the insert stopped before its directory, it serves exactly the
+37 its recovery leaves, and none of the 20. Cached into by ATS (300 new
+objects) and restarted, it serves those and the 20. In the directory
+cyclone leaves, every entry no longer trusted is one ATS leaves too (the
+other phase, behind `agg_pos`), and bytes change only in the directory
+copies and the space written. With 35 objects, a few MB short of the
+longest run accepted, the same holds. Negative control: after a wrap that
+keeps phase and cycle, ATS reads a Doc through an entry the wrap should
+have invalidated and fails `doc->magic == DOC_MAGIC` (CacheVC.cc, an
+assertion of the debug build used). A run of more than a lap, and inserts
+over a pinned entry (one with `--replace`), are refused and change
+nothing.
 
 ## Alternates (`HTTPInfo`)
 

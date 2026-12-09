@@ -603,4 +603,42 @@ ats=$(echo "$out" | sed -n 's/^ATS: //p' | tail -1)
 echo "$out" | grep -v -e '^ATS: ' -e '^layout ' -e '^control ' -e '^cut short: ' -e 'problems$' -e '^skip ' | sed 's/^/  /' >&2 || true
 check "cyc-insert (${ats:-ATS not run; set ATS_PREFIX})" "0 problems" "$(echo "$out" | tail -1)"
 
+# 15. A stripe that has wrapped (the wrapped fixture, next to this one): for
+#     every object, cyclone hits or misses as ATS did just before it stopped,
+#     with the same body. Entries from the previous lap within the
+#     aggregation buffer after agg_pos are not read (dir_agg_valid).
+wfix=${WRAPPED_FIXTURE:-$(dirname "$fix")/wrapped}
+if [ -f "$wfix/served.tsv" ]; then
+  wfix=$(cd "$wfix" && pwd)
+  wtmp=$(mktemp -d)
+  agree=0 differ=
+  tab=$(printf '\t')
+  while IFS=$tab read -r url hdr status _ sum; do
+    if "$bin/cyc-doc" object --span "$wfix/spans/span0.db" --body "$url" > "$wtmp/body" 2>/dev/null; then
+      got="200 $(sha256sum < "$wtmp/body" | cut -d' ' -f1)"
+    else
+      got=miss
+    fi
+    if [ "$status" = 200 ]; then want="200 $sum"; else want=miss; fi
+    if [ "$got" = "$want" ]; then agree=$((agree + 1)); else differ="$differ /${url#http://*/}"; fi
+  done <<EOF
+$(tail -n +2 "$wfix/served.tsv")
+EOF
+  rm -rf "$wtmp"
+  hits=$(awk -F'\t' 'NR > 1 && $3 == 200' "$wfix/served.tsv" | wc -l)
+  check "wrapped stripe ($agree objects as ATS served them, $hits hits)" "" "$differ"
+
+  # 16. cyc-insert on a copy of the wrapped fixture (check-insert-wrapped.sh):
+  #     the run wraps the stripe; cyclone, and with ATS_PREFIX ATS, serve
+  #     the inserted objects and exactly the recorded ones that must
+  #     survive; refusals change nothing; an insert cut short loses only what
+  #     its Docs overwrote; a wrap that keeps the phase fails the check.
+  out=$("$(dirname "$0")/check-insert-wrapped.sh" "$wfix" ${ATS_PREFIX:-} 2>&1) || true
+  ats=$(echo "$out" | sed -n 's/^ATS after the insert (\(.*\)):.*/\1/p')
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  check "cyc-insert, wrapping (${ats:-ATS not run; set ATS_PREFIX})" "0 problems" "$(echo "$out" | tail -1)"
+else
+  echo "skip  wrapped stripe (no $wfix; tools/fixture/make-fixture.sh ATS_PREFIX $wfix wrapped)"
+fi
+
 exit $fail

@@ -199,9 +199,23 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
         // entry at or before it.
         var i: usize = 0;
         while (i < frag_offsets.len and frag_offsets[i] <= want.start) i += 1;
-        if (i > 0) covered = frag_offsets[i - 1];
+        var walk = true;
+        if (i > 0) {
+            // ATS reads the earliest fragment before seeking to a range
+            // (`openReadStartHead` goes on to `openReadStartEarliest`;
+            // only `openReadMain` handles `seek_to`), so a range read
+            // needs it too.
+            var arena_probe: std.heap.ArenaAllocator = .init(cache.gpa);
+            defer arena_probe.deinit();
+            const p = try cache.probe(arena_probe.allocator(), head.stripe, &key);
+            if (p.hit(.earliest) == null) {
+                try frags.append(arena, .{ .index = 0, .key = key, .body_start = 0, .stale_only = p.anyMatch(.fragment) != null });
+                try problems.append(arena, try std.fmt.allocPrint(arena, "fragment 0 (key {f}) is missing, and ATS reads it before any range", .{key}));
+                walk = false;
+            } else covered = frag_offsets[i - 1];
+        }
         for (0..i) |_| key = key.next();
-        while (covered < want.end) : (i += 1) {
+        while (walk and covered < want.end) : (i += 1) {
             if (i == max_fragments) {
                 try problems.append(arena, "over a million fragments; giving up");
                 break;
@@ -214,7 +228,7 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
             var arena_probe: std.heap.ArenaAllocator = .init(cache.gpa);
             defer arena_probe.deinit();
             const p = try cache.probe(arena_probe.allocator(), head.stripe, &key);
-            const found = p.hit(.fragment) orelse {
+            const found = p.hit(if (i == 0) .earliest else .fragment) orelse {
                 f.stale_only = p.anyMatch(.fragment) != null;
                 try frags.append(arena, f);
                 try problems.append(arena, try std.fmt.allocPrint(arena, "fragment {d} (key {f}) is missing{s}", .{ i, key, if (f.stale_only) "; only a stale entry has it" else "" }));

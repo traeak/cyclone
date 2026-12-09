@@ -11,7 +11,7 @@ in; docs/format.md is the on-disk format with ATS source references.
   or re-reading for a live cache. Only two things write: `dir_edit.zig`
   writes directory copies, the way ATS's own sync writes them, and
   `insert.zig` writes Docs past a stripe's `write_pos`, the way ATS's
-  aggregation writes do (on a stripe's first lap only). Everything else
+  aggregation writes do, wrapping as `agg_wrap` does. Everything else
   opens spans read-only and must stay that way. A new kind of write needs
   the same standard: ATS itself started on cyclone's output must accept it
   (see `check-delete.sh`, `check-insert.sh`), with a negative control
@@ -35,8 +35,8 @@ zig build -Doptimize=ReleaseFast       # what check.sh and benchmarks use
 zig build test                         # unit tests, golden replays included
 zig build dev                          # alt-encode, which tools/ats-httpinfo/build.sh runs
 zig fmt src                            # before committing
-tools/fixture/check.sh                 # 14 checks against the fixture; needs a build first
-ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13 and 14 also start ATS on cyc-delete's and cyc-insert's output
+tools/fixture/check.sh                 # 16 checks against the fixtures; needs a build first
+ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14 and 16 also start ATS on cyc-delete's and cyc-insert's output
 ```
 
 `check.sh` needs `tests/fixtures/basic` (not committed). Making it needs an
@@ -44,10 +44,12 @@ installed ATS master:
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic
+tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 and 16
 tools/ats-httpinfo/build.sh ../trafficserver .ats-build tests/fixtures/basic   # alts_golden.txt for check 6
 ```
 
-Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is.
+Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is;
+without `tests/fixtures/wrapped` checks 15 and 16 are.
 
 ## Where things are
 
@@ -69,7 +71,7 @@ Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is.
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh` |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh` and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 

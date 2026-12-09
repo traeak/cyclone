@@ -16,8 +16,8 @@
 #     the cache as it was, for ATS too; negative controls
 #     (CYCLONE_INSERT_FAULT): write_pos not advanced, and a Doc write_serial
 #     above the header's; ATS must not serve either.
-#  Also: a refused insert (a stripe that has wrapped) changes nothing, even
-#  with --replace.
+#  (Refusals that must change nothing, --replace included, are checked on
+#  the wrapped fixture: check-insert-wrapped.sh.)
 #
 # usage: tools/fixture/check-insert.sh [FIXTURE_DIR [ATS_PREFIX]]
 #
@@ -188,31 +188,6 @@ else
 fi
 cmp -s "$tmp/c/span1.db" "$tmp/span1.after" || problem "the refused insert changed span1"
 rm "$tmp/span1.after"
-
-# A refused insert changes nothing: /small/2's stripe (1:0) marked as wrapped
-# (cycle 1 in the header of the copy in use), then --replace of /small/2.
-copy "$tmp/w"
-wsp=$(spans_of "$tmp/w")
-"$bin/cyc-doc" stripe $wsp --json > "$tmp/w.json"
-python3 -I - "$tmp/w.json" "$tmp/w/span1.db" <<'PY'
-import json, struct, sys
-s = [s for s in json.load(open(sys.argv[1])) if (s["span_index"], s["block_index"]) == (1, 0)][0]
-with open(sys.argv[2], "r+b") as f:
-    f.seek(s["copy_" + s["using"]] + 48)
-    f.write(struct.pack("<I", 1))
-PY
-cp --sparse=always "$tmp/w/span1.db" "$tmp/w/span1.marked"
-for dry in --dry-run ""; do
-  if "$bin/cyc-insert" $wsp --replace $dry "$origin/small/2" "$tmp/r-repl" > "$tmp/w.out" 2>&1; then
-    problem "insert into a wrapped stripe succeeded ($dry)"
-  else
-    grep -q "refused: the stripe has wrapped" "$tmp/w.out" || problem "insert into a wrapped stripe ($dry): $(cat "$tmp/w.out")"
-  fi
-done
-cmp -s "$tmp/w/span1.db" "$tmp/w/span1.marked" || problem "the refused --replace changed span1"
-cmp -s "$tmp/w/span0.db" "$fix/spans/span0.db" || problem "the refused --replace changed span0"
-"$bin/cyc-lookup" $wsp "$origin/small/2" | grep -q "^result *hit" || problem "the refused --replace removed /small/2"
-rm -rf "$tmp/w"
 
 # Bytes changed only in directory areas and between old and new write_pos.
 "$bin/cyc-doc" stripe $sp --json > "$tmp/after.json"

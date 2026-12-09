@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds a small, known ATS cache to test cyclone against.
 #
-# usage: tools/fixture/make-fixture.sh ATS_PREFIX OUT_DIR
+# usage: tools/fixture/make-fixture.sh ATS_PREFIX OUT_DIR [basic|wrapped]
 #
 # ATS_PREFIX is an installed ATS master (bin/traffic_server, bin/traffic_layout).
 # OUT_DIR gets:
@@ -20,10 +20,21 @@
 # Layout: two volumes (ids 1 and 2) spread over both spans. ATS runs as a
 # reverse proxy on 127.0.0.1:18080 in front of origin.py on 127.0.0.1:18081,
 # and is stopped cleanly so the stripe directories are synced to disk.
+#
+# The wrapped profile is one 160 MB span holding one stripe, filled with
+# about 1.6 times what it holds, so the stripe has wrapped (cycle 1, phase 1)
+# and its write position is in the middle. It has spans/span0.db only, and
+# instead of select.tsv and conditional.tsv:
+#   served.tsv                       what ATS served from the cache (only-if-cached)
+#                                    for each URL in manifest.tsv, just before it
+#                                    stopped: status, body length, body sha256
+# The script fails unless ATS logged that the stripe wrapped.
 set -eu
 
 prefix=$(cd "${1:?usage: $0 ATS_PREFIX OUT_DIR}" && pwd)
 out=${2:?usage: $0 ATS_PREFIX OUT_DIR}
+profile=${3:-basic}
+case $profile in basic | wrapped) ;; *) echo "unknown profile $profile" >&2; exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 proxy_port=18080
 origin_port=18081
@@ -62,6 +73,19 @@ records:
       tags: "url_cachekey|dir_sync|cache_init|cache_hosting"
 EOF
 
+if [ "$profile" = wrapped ]; then
+  cat > "$etc/storage.yaml" <<EOF
+cache:
+  spans:
+    - name: span0
+      path: $out/spans/span0.db
+      size: 160M
+  volumes:
+    - id: 1
+      size: 100%
+EOF
+  truncate -s 160M "$out/spans/span0.db"
+else
 cat > "$etc/storage.yaml" <<EOF
 cache:
   spans:
@@ -78,12 +102,12 @@ cache:
     - id: 2
       size: 50%
 EOF
-
-echo "map http://origin.test/ http://127.0.0.1:$origin_port/" > "$etc/remap.config"
-
 # File spans must exist before ATS starts; ATS writes the span header itself.
 truncate -s 512M "$out/spans/span0.db"
 truncate -s 384M "$out/spans/span1.db"
+fi
+
+echo "map http://origin.test/ http://127.0.0.1:$origin_port/" > "$etc/remap.config"
 
 python3 "$here/origin.py" $origin_port &
 origin_pid=$!
@@ -92,12 +116,17 @@ ts_pid=$!
 trap 'kill $origin_pid $ts_pid 2>/dev/null || true' EXIT
 
 for _ in $(seq 100); do
-  curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" && break
+  curl -s -o /dev/null "http://127.0.0.1:$origin_port/small/1" && curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" && break
   sleep 0.2
 done
 
 # path<TAB>request header ("-" for none)
 requests() {
+  if [ "$profile" = wrapped ]; then
+    # 66 objects of 3 MB and a small one after each: ~210 MB.
+    for n in $(seq 1 66); do printf '/large/%s\t-\n/small/%s\t-\n' "$n" "$n"; done
+    return
+  fi
   for n in $(seq 1 40); do printf '/small/%s\t-\n' "$n"; done
   for n in 1 2 3; do printf '/large/%s\t-\n' "$n"; done
   printf '/huge/1\t-\n'
@@ -179,6 +208,15 @@ requests | while IFS="$(printf '\t')" read -r path hdr; do
   printf 'http://127.0.0.1:%s%s\t%s\t%s\t%s\n' "$origin_port" "$path" "$hdr" "$len" "$sum" >> "$out/manifest.tsv"
 done
 
+if [ "$profile" = wrapped ]; then
+  grep -F "$out/spans/span0.db" "$logdir/diags.log" | grep -q 'wraps around' || { echo "the stripe did not wrap" >&2; exit 1; }
+  printf 'url\trequest_header\tstatus\tlength\tsha256\n' > "$out/served.tsv"
+  tail -n +2 "$out/manifest.tsv" | while IFS="$(printf '\t')" read -r url hdr _ _; do
+    path=/${url#http://*/}
+    fetch "$path" "$hdr" -H "Cache-Control: only-if-cached"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$url" "$hdr" "$status" "$len" "$sum" >> "$out/served.tsv"
+  done
+else
 printf 'url\trequest_header\tstatus\tlength\tsha256\n' > "$out/select.tsv"
 lookups | while IFS="$(printf '\t')" read -r path hdr; do
   fetch "$path" "$hdr" -H "Cache-Control: only-if-cached"
@@ -190,6 +228,7 @@ conditionals | while IFS="$(printf '\t')" read -r path hdr; do
   fetch "$path" "$hdr" -H "Cache-Control: only-if-cached"
   printf 'http://127.0.0.1:%s%s\t%s\t%s\t%s\t%s\n' "$origin_port" "$path" "$hdr" "$status" "$len" "$sum" >> "$out/conditional.tsv"
 done
+fi
 rm -f "$out/body.tmp"
 
 # Let a periodic directory sync run, then stop cleanly (which syncs again).

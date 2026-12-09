@@ -190,8 +190,8 @@ fn printDetail(out: *Io.Writer, r: Result) !void {
         try out.print("candidates  {d}\n", .{r.candidates.len});
         for (r.candidates) |c| {
             try out.print("  offset {d}  ~{Bi:.1}  index {d}  phase {d}{s}{s}{s}\n", .{
-                c.offset,                     c.approx_size,                    c.index,                        c.phase,
-                if (c.head) "  head" else "", if (c.pinned) "  pinned" else "", if (c.valid) "" else "  STALE",
+                c.offset,                     c.approx_size,                    c.index,                                                               c.phase,
+                if (c.head) "  head" else "", if (c.pinned) "  pinned" else "", if (!c.valid) "  STALE" else if (!c.agg_valid) "  AGG-WINDOW" else "",
             });
             if (c.read_error) |e| {
                 try out.print("    read error: {s}\n", .{e});

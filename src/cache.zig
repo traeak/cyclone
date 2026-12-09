@@ -39,6 +39,9 @@ pub const Candidate = struct {
     offset: u64,
     /// Whether ATS would trust the entry (`dir_valid`).
     valid: bool,
+    /// Whether ATS would read it as a head or earliest fragment
+    /// (`dir_agg_valid`).
+    agg_valid: bool,
     /// Null when the Doc could not be read.
     verdict: ?doc.Verdict = null,
     doc: ?doc.Doc = null,
@@ -57,7 +60,7 @@ pub const Probe = struct {
     /// the one ATS would read (`Directory::probe` order).
     pub fn hit(p: Probe, want: Want) ?Candidate {
         for (p.candidates) |c| {
-            if (c.valid and c.verdict == want.verdict()) return c;
+            if (c.valid and c.verdict == want.verdict() and (c.agg_valid or want == .fragment)) return c;
         }
         return null;
     }
@@ -75,11 +78,15 @@ pub const Want = enum {
     head,
     /// A data fragment: the key is the Doc's own `key`.
     fragment,
+    /// An alternate's earliest fragment, which ATS reads first
+    /// (`openReadStartEarliest`): as `fragment`, but it must also pass
+    /// `dir_agg_valid`, as a head must.
+    earliest,
 
     fn verdict(w: Want) doc.Verdict {
         return switch (w) {
             .head => .first_key,
-            .fragment => .key,
+            .fragment, .earliest => .key,
         };
     }
 };
@@ -211,6 +218,7 @@ pub const Cache = struct {
                 .dir = d,
                 .offset = dir.contentOffset(s, d),
                 .valid = dir.entryValid(s, d),
+                .agg_valid = dir.entryAggValid(s, d),
             };
             if (doc.readHeader(self.io, s.span.file, self.config.hash_type, c.offset)) |h| {
                 c.doc = h;

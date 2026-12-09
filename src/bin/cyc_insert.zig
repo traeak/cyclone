@@ -23,12 +23,14 @@ const usage =
     \\request is "GET URL HTTP/1.1" with a Host field from the URL, then the
     \\--request-header fields.
     \\
-    \\ATS MUST NOT BE RUNNING. This writes to the spans: Docs after each
-    \\stripe's write position, then the stripe's directory to its other copy
-    \\with the next sync serial, as ATS's shutdown sync does. It refuses to
-    \\write a span another process has open, a URL already cached (unless
-    \\--replace), an empty body, and a stripe that has wrapped or would wrap:
-    \\overwriting earlier data needs ATS's evacuation, which this does not do.
+    \\ATS MUST NOT BE RUNNING. This writes to the spans: Docs at each stripe's
+    \\write position, over the oldest objects as ATS does (wrapping to the
+    \\stripe's start at its end), then the stripe's directory to its other
+    \\copy with the next sync serial, as ATS's shutdown sync does. Objects
+    \\overwritten are lost, as in ATS. It refuses to write a span another
+    \\process has open, a URL already cached (unless --replace), an empty
+    \\body, more than a stripe holds less 20 MB in one run, and overwriting a
+    \\pinned object (ATS would evacuate it; this does not).
     \\
     \\Output is one line per object:
     \\  KEY  STRIPE  inserted: DOCS docs, BYTES bytes  URL
@@ -67,6 +69,9 @@ const Input = struct {
     key: cyclone.CacheKey = undefined,
     plan: insert.Plan = undefined,
     refused: ?[]const u8 = null,
+    /// Cached already, and to be removed first (--replace).
+    replacing: bool = false,
+    stripe: *cyclone.Stripe = undefined,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -182,35 +187,41 @@ pub fn main(init: std.process.Init) !void {
     var out_file: Io.File.Writer = .init(.stdout(), io, &out_buf);
     const out = &out_file.interface;
 
-    var failed = false;
+    // Everything is checked before anything changes: a refused object
+    // leaves the cache as it was, an object already cached included.
     for (inputs) |*in| {
         const ref = cache.home(&in.key);
-        const s = try cache.stripe(ref.span_index, ref.block_index);
-        // Everything is checked before anything changes: a refused object
-        // leaves the cache as it was, an object already cached included.
-        var replacing = false;
-        in.refused = prepare(arena, &cache, &deleter, &writer, s, in, replace, &replacing) catch |err| switch (err) {
-            error.StripeWrapped => "the stripe has wrapped; overwriting the previous lap is not supported",
-            error.StripeFull => "not enough room before the stripe's end, and wrapping is not supported",
+        in.stripe = try cache.stripe(ref.span_index, ref.block_index);
+        in.refused = prepare(arena, &cache, &deleter, &writer, in, replace) catch |err| switch (err) {
+            error.RunTooLong => "more than the stripe holds less 20 MB in this run (ATS's recovery would clear the run's start)",
+            error.PinnedInRange => "a pinned object is in the space this would overwrite; ATS would evacuate it, and this does not",
             error.WouldOverwriteCopyInUse => "the stripe's next sync would overwrite the directory copy in use",
             error.FragmentTooLarge => "a Doc would not fit an aggregation write (4 MB)",
             error.NoUsableDirectory => "the stripe has no usable directory",
             else => return err,
         };
-        if (in.refused == null and !dry_run) {
-            // From here on a failure is fatal: Docs may be written, but no
-            // directory points at them until the end.
-            if (replacing) {
-                const r = deleter.delete(arena, &in.key) catch |err| cli.fatal("{s}: removing the cached object: {s}; no directory was written", .{ in.url, @errorName(err) });
-                if (r.removed.len == 0) cli.fatal("{s}: the cached object could not be removed; no directory was written", .{in.url});
-            }
-            add(&writer, &deleter, s, in) catch |err| cli.fatal("{s}: {s}; no directory was written, so the cache is as before but for Docs past write_pos, which ATS's recovery clears", .{ in.url, switch (err) {
+    }
+    // From here on a failure is fatal. The removals first, while every Doc
+    // they read is still on disk; then the Docs, which no directory points
+    // at until the end.
+    if (!dry_run) {
+        for (inputs) |*in| if (in.refused == null and in.replacing) {
+            const r = deleter.delete(arena, &in.key) catch |err| cli.fatal("{s}: removing the cached object: {s}; nothing was written", .{ in.url, @errorName(err) });
+            if (r.removed.len == 0) cli.fatal("{s}: the cached object could not be removed; nothing was written", .{in.url});
+        };
+        for (inputs) |*in| if (in.refused == null) {
+            add(&writer, &deleter, in.stripe, in) catch |err| cli.fatal("{s}: {s}; {s}", .{ in.url, switch (err) {
                 error.SegmentFull => "the directory segment is full (ATS would purge entries)",
                 error.CorruptChain, error.CorruptFreelist => "the directory segment is corrupt",
                 else => @errorName(err),
-            } });
-        }
-        try out.print("{f}\t{d}:{d}\t", .{ in.key, ref.span_index, ref.block_index });
+            }, cut_short });
+        };
+    }
+
+    var failed = false;
+    for (inputs) |*in| {
+        const si = spanIndex(spans, in.stripe.span);
+        try out.print("{f}\t{d}:{d}\t", .{ in.key, si, in.stripe.block_index });
         if (in.refused) |why| {
             failed = true;
             try out.print("refused: {s}", .{why});
@@ -228,7 +239,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Docs on the device first, then the directories that point at them.
-    writer.finish() catch |err| cli.fatal("writing Docs: {s}; no directory was written, so the cache is as before but for Docs past write_pos, which ATS's recovery clears", .{@errorName(err)});
+    writer.finish() catch |err| cli.fatal("writing Docs: {s}; {s}", .{ @errorName(err), cut_short });
 
     if (opts.fault == .no_directory) {
         try out.flush();
@@ -238,15 +249,18 @@ pub fn main(init: std.process.Init) !void {
     const dirs = deleter.dirs.values();
     const stripes = deleter.dirs.keys();
     for (dirs, stripes) |d, s| {
-        if (d.deleted == 0 and d.inserted == 0) continue;
+        if (d.deleted == 0 and d.inserted == 0 and d.cleaned == 0) continue;
         const si = spanIndex(spans, s.span);
         const target = d.syncTarget() catch cli.fatal("stripe {d}:{d}: the next sync would overwrite the copy in use", .{ si, s.block_index });
         const old = d.header().sync_serial;
         try out.print("stripe {d}:{d}\t", .{ si, s.block_index });
-        if (writer.stripes.get(s)) |w|
-            try out.print("{d} docs in {d} writes, write_pos {d} -> {d}\t", .{ w.docs, w.flushes, w.first_write_pos, w.first_write_pos + w.written });
-        try out.print("{d} entries inserted, {d} removed\tcopy {t} (serial {d}) -> copy {t} (serial {d})", .{
-            d.inserted, d.deleted, d.source, old, target, old +% 1,
+        if (writer.stripes.get(s)) |w| {
+            try out.print("{d} docs in {d} writes, write_pos {d} -> {d}", .{ w.docs, w.flushes, w.first_write_pos, d.header().write_pos });
+            if (w.wraps != 0) try out.print(" (wrapped; phase {d}, cycle {d})", .{ d.header().phase, d.header().cycle });
+            try out.writeAll("\t");
+        }
+        try out.print("{d} entries inserted, {d} removed, {d} stale cleaned\tcopy {t} (serial {d}) -> copy {t} (serial {d})", .{
+            d.inserted, d.deleted, d.cleaned, d.source, old, target, old +% 1,
         });
         try out.flush();
         d.prepareSync();
@@ -260,17 +274,25 @@ pub fn main(init: std.process.Init) !void {
     if (failed) std.process.exit(1);
 }
 
+/// What a failure after the Docs began to be written leaves: no directory
+/// was written, so ATS starts from the old one, and its recovery clears the
+/// entries in the space the Docs took (`handle_recover_from_data`), as after
+/// an ATS crash. Objects whose Docs were overwritten there are lost.
+const cut_short = "no directory was written: ATS starts from the old one, and its recovery drops the entries in the space the Docs took, so objects overwritten there are lost, as after an ATS crash";
+
 /// Why an object is refused, or null, changing nothing: whether its URL is
-/// cached (and so `replacing`, with `replace`), and whether its Docs fit
+/// cached (and so to be replaced, with `replace`), and whether its Docs fit
 /// (`Writer.reserve`, which records them when they do).
-fn prepare(arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.delete.Deleter, writer: *insert.Writer, s: *cyclone.Stripe, in: *const Input, replace: bool, replacing: *bool) !?[]const u8 {
+fn prepare(arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.delete.Deleter, writer: *insert.Writer, in: *Input, replace: bool) !?[]const u8 {
+    const s = in.stripe;
     if (s.chosen == null) return error.NoUsableDirectory;
     const probe = try cache.probe(arena, s, &in.key);
     if (probe.chain_error != null) return "the key's directory bucket is corrupt";
-    if (probe.hit(.head) != null) {
+    // Any valid head entry counts, one ATS would not read yet included.
+    for (probe.candidates) |c| if (c.valid and c.verdict == .first_key) {
         if (!replace) return "already cached (use --replace)";
-        replacing.* = true;
-    }
+        in.replacing = true;
+    };
     try writer.reserve(s, try deleter.directory(s), in.plan.pieces);
     return null;
 }

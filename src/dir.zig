@@ -31,6 +31,24 @@ pub fn entryValid(stripe: *const Stripe, d: Dir) bool {
     return block >= @divFloor(h.agg_pos - start, fmt.cache_block_size);
 }
 
+/// `AGG_SIZE` (StripeSM.h): the aggregation buffer.
+pub const agg_size: i64 = 4 * 1024 * 1024;
+
+/// Whether ATS would read the Doc this entry points at as an object's head
+/// or earliest fragment (`Stripe::dir_agg_valid`, checked after the read in
+/// `openReadStartHead` and `openReadStartEarliest`): as `entryValid`, but an
+/// entry from the previous phase must also be past the aggregation buffer
+/// that follows `agg_pos` (`vol_out_of_phase_agg_valid`), so that it can
+/// still be evacuated as it is read. Otherwise ATS skips it and probes on.
+pub fn entryAggValid(stripe: *const Stripe, d: Dir) bool {
+    const h = stripe.header() orelse return false;
+    if (d.isEmpty()) return false;
+    if (d.phase() == h.phase) return entryValid(stripe, d);
+    const start: i64 = @intCast(stripe.geometry.start);
+    const block: i64 = @intCast(d.offset() - 1);
+    return block >= @divFloor(h.agg_pos - start + agg_size, fmt.cache_block_size);
+}
+
 pub const Link = struct {
     /// Entry index within the segment.
     index: u16,
@@ -419,4 +437,27 @@ test "broken chains are reported, not followed forever" {
     var it = seg.chain(1);
     while (it.next()) |_| {}
     try testing.expectEqual(ChainError.loop, it.err.?);
+}
+
+test "dir_agg_valid: the previous lap is read only past the aggregation buffer" {
+    var s = testStripe();
+    // Phase 1, agg_pos 2 MB into a stripe whose content starts at 1 MB.
+    s.copies[0].header.?.phase = 1;
+    const agg_block: u64 = (2 * 1024 * 1024 - 1024 * 1024) / fmt.cache_block_size;
+    const window: u64 = @intCast(@divExact(agg_size, fmt.cache_block_size));
+    var d: Dir = .empty;
+    // Directory offsets count from 1.
+    d.setOffset(agg_block + 1); // at agg_pos: valid, not readable as a head
+    try testing.expect(entryValid(&s, d));
+    try testing.expect(!entryAggValid(&s, d));
+    d.setOffset(agg_block + window); // the window's last block
+    try testing.expect(entryValid(&s, d));
+    try testing.expect(!entryAggValid(&s, d));
+    d.setOffset(agg_block + window + 1); // just past it
+    try testing.expect(entryAggValid(&s, d));
+    // This lap's entries behind write_pos are unaffected.
+    d.setPhase(1);
+    d.setOffset(agg_block);
+    try testing.expect(entryValid(&s, d));
+    try testing.expect(entryAggValid(&s, d));
 }

@@ -60,9 +60,23 @@ pub const Fault = enum {
     /// Docs with a `write_serial` above the header's.
     write_serial,
     /// Docs written and synced, then no directory: an insert cut short.
-    /// The cache must be as before.
+    /// The cache must be as before, but for what the Docs overwrote.
     no_directory,
+    /// A wrap that keeps phase and cycle.
+    wrap_keeping_phase,
 };
+
+/// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a
+/// write, and what its recovery clears past the last Doc it accepts.
+pub const evacuation_size: u64 = 2 * agg_size;
+
+/// How far short of a whole lap a run must stop. ATS's recovery clears
+/// entries up to `EVACUATION_SIZE` past the last Doc of an interrupted run,
+/// and clears the whole stripe when that end lands within another
+/// `EVACUATION_SIZE` behind the `write_pos` on disk
+/// (`handle_recover_from_data`, `Ldone`); one more buffer for the last
+/// write.
+pub const run_margin: u64 = 2 * evacuation_size + agg_size;
 
 /// One Doc to write and the entry it is filed under.
 pub const Piece = struct {
@@ -196,8 +210,10 @@ const Pending = struct {
 };
 
 /// Where the next Doc would go if everything reserved so far were written:
-/// the stripe's `write_pos` and the bytes in its current buffer.
-const Cursor = struct { write_pos: u64, pos: u64 };
+/// the stripe's `write_pos`, the bytes in its current buffer, how far the
+/// run has come from where it began (the gap left at the stripe's end by a
+/// wrap included), and the wraps.
+const Cursor = struct { write_pos: u64, pos: u64, covered: u64 = 0, wraps: u32 = 0 };
 
 pub const StripeWrite = struct {
     stripe: *Stripe,
@@ -211,6 +227,7 @@ pub const StripeWrite = struct {
     written: u64 = 0,
     docs: u64 = 0,
     flushes: u64 = 0,
+    wraps: u32 = 0,
 };
 
 pub const Writer = struct {
@@ -235,27 +252,42 @@ pub const Writer = struct {
     }
 
     /// Checks, before anything is changed, that all of `pieces` can be
-    /// written to `s` after everything reserved before them: the stripe is
-    /// on its first lap (nothing but zeros past `write_pos`), its next sync
-    /// would not overwrite the directory copy in use, and every Doc fits an
-    /// aggregation buffer and lands before the stripe's end, packed as
-    /// `add` packs them. Records them only when all fit.
+    /// written to `s` after everything reserved before them, packed and
+    /// wrapped as `add` does: the stripe's next sync would not overwrite the
+    /// directory copy in use, every Doc fits an aggregation buffer, the run
+    /// stays `run_margin` short of a whole lap, and no valid pinned entry
+    /// lies in what it overwrites or the `EVACUATION_SIZE` after (ATS would
+    /// evacuate those; this does not). Records them only when all hold.
     pub fn reserve(self: *Writer, s: *Stripe, dir: *const Directory, pieces: []const Piece) !void {
         const h = dir.header();
-        if (h.cycle != 0 or h.phase != 0) return error.StripeWrapped;
         _ = try dir.syncTarget();
-        var c = self.cursors.get(s) orelse Cursor{ .write_pos = @intCast(h.write_pos), .pos = 0 };
         const g = s.geometry;
+        const end = g.skip + g.len;
+        const lap = end - g.start;
+        const from: u64 = @intCast(h.write_pos);
+        var c = self.cursors.get(s) orelse Cursor{ .write_pos = from, .pos = 0 };
         for (pieces) |p| {
             const approx = dir_fmt.roundToApproxSize(p.bytes.len, h.sector_size);
             if (approx > agg_size) return error.FragmentTooLarge;
             if (c.pos + approx > agg_size) {
                 c.write_pos += c.pos;
+                c.covered += c.pos;
                 c.pos = 0;
             }
-            if (c.write_pos + c.pos + approx > g.skip + g.len) return error.StripeFull;
+            if (c.write_pos + c.pos + approx > end) {
+                c.covered += end - c.write_pos;
+                c.write_pos = g.start;
+                c.pos = 0;
+                c.wraps += 1;
+            }
             c.pos += approx;
+            if (c.covered + c.pos + run_margin > lap) return error.RunTooLong;
         }
+        // What the run overwrites, and the evacuation window after it.
+        const reach = c.covered + c.pos + evacuation_size;
+        const first_end = @min(end, from + reach);
+        if (dir.pinnedIn(from, first_end) != null) return error.PinnedInRange;
+        if (from + reach > end and dir.pinnedIn(g.start, g.start + (from + reach - end)) != null) return error.PinnedInRange;
         try self.cursors.put(self.gpa, s, c);
     }
 
@@ -263,7 +295,6 @@ pub const Writer = struct {
     pub fn begin(self: *Writer, s: *Stripe, dir: *Directory) !*StripeWrite {
         if (self.stripes.get(s)) |w| return w;
         const h = dir.header();
-        if (h.cycle != 0 or h.phase != 0) return error.StripeWrapped;
         const file = try Io.Dir.cwd().openFile(self.io, s.span.path, .{ .mode = .read_write });
         errdefer file.close(self.io);
         const buf = try self.gpa.alloc(u8, agg_size);
@@ -276,19 +307,27 @@ pub const Writer = struct {
         return w;
     }
 
-    /// Copies a Doc into the stripe's buffer (`_copy_writer_to_aggregation`),
-    /// writing the buffer first if it would not fit.
+    /// Copies a Doc into the stripe's buffer (`_copy_writer_to_aggregation`).
+    /// As `aggregate_pending_writes` and `aggWrite` do, the buffer is written
+    /// first if the Doc would not fit it, or would not fit before the
+    /// stripe's end; in that case writing then starts over at the stripe's
+    /// start (`agg_wrap`).
     pub fn add(self: *Writer, w: *StripeWrite, piece: Piece) !void {
         var h = w.dir.header();
         const len = piece.bytes.len;
         const approx = dir_fmt.roundToApproxSize(len, h.sector_size);
         if (approx > agg_size) return error.FragmentTooLarge;
+        const g = w.stripe.geometry;
         if (w.pos + approx > agg_size) {
             try self.flush(w);
             h = w.dir.header();
         }
-        const g = w.stripe.geometry;
-        if (@as(u64, @intCast(h.write_pos)) + w.pos + approx > g.skip + g.len) return error.StripeFull;
+        if (@as(u64, @intCast(h.write_pos)) + w.pos + approx > g.skip + g.len) {
+            try self.flush(w);
+            try w.dir.wrap(self.opts.fault == .wrap_keeping_phase);
+            w.wraps += 1;
+            h = w.dir.header();
+        }
 
         const out = w.buf[@intCast(w.pos)..][0..len];
         @memcpy(out, piece.bytes);

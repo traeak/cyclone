@@ -291,7 +291,9 @@ pub fn objectSize(head: *const object.Head, alt: usize) u64 {
 pub const LookupStatus = enum {
     /// A valid entry whose Doc confirms the key.
     hit,
-    /// Only stale entries confirm the key.
+    /// Only stale entries confirm the key, or (for an object's head) entries
+    /// ATS would not read yet because they are within the aggregation buffer
+    /// after `agg_pos` (`dir_agg_valid`).
     stale,
     miss,
 };
@@ -343,6 +345,9 @@ pub const LookupCandidate = struct {
     pinned: bool,
     phase: u1,
     valid: bool,
+    /// Whether ATS would read it as a head or earliest fragment
+    /// (`dir_agg_valid`).
+    agg_valid: bool,
     verdict: ?doc_mod.Verdict = null,
     /// Set when the Doc has the right magic.
     doc: ?LookupDoc = null,
@@ -406,6 +411,7 @@ pub fn lookup(arena: std.mem.Allocator, cache: *Cache, key: *const CacheKey, inp
             .pinned = d.pinned(),
             .phase = d.phase(),
             .valid = c.valid,
+            .agg_valid = c.agg_valid,
             .verdict = c.verdict,
             .read_error = if (c.read_error) |e| @errorName(e) else null,
         };
@@ -413,7 +419,7 @@ pub fn lookup(arena: std.mem.Allocator, cache: *Cache, key: *const CacheKey, inp
             out.doc = try .init(arena, h);
         };
         if (c.verdict) |v| if (v.found()) {
-            if (c.valid) r.status = .hit else if (r.status == .miss) r.status = .stale;
+            if (c.valid and (c.agg_valid or v == .key)) r.status = .hit else if (r.status == .miss) r.status = .stale;
         };
     }
     if (p.chain_error) |e| r.error_message = switch (e) {
