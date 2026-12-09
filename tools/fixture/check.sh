@@ -649,6 +649,18 @@ EOF
   ats=$(echo "$out" | sed -n 's/^ATS after the stores (\(.*\)):.*/\1/p')
   echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
   check "cyclone-d --writable (${ats:-ATS not run; set ATS_PREFIX})" "0 problems" "$(echo "$out" | tail -1)"
+
+  # 18. cyclone-d --writable killed without its shutdown sync
+  #     (check-crash.sh): before any sync, after a periodic one, and inside
+  #     one; ATS and a restarted cyclone-d then serve the same, and exactly
+  #     the stored objects that were synced. Needs ATS.
+  if [ -n "${ATS_PREFIX:-}" ]; then
+    out=$("$(dirname "$0")/check-crash.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+    echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+    check "cyclone-d crashes (before a sync, after one, inside one)" "0 problems" "$(echo "$out" | tail -1)"
+  else
+    echo "skip  cyclone-d crashes (needs ATS_PREFIX)"
+  fi
 else
   echo "skip  wrapped stripe (no $wfix; tools/fixture/make-fixture.sh ATS_PREFIX $wfix wrapped)"
 fi

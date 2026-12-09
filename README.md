@@ -163,7 +163,7 @@ pass its client's Accept-Encoding and the like through. It stops gracefully on
 SIGTERM. With `--writable` it also stores objects: `PUT /v1/object?url=U`
 with a whole HTTP/1.x response as the body, written as `cyc-insert` writes
 it, readable as soon as the `PUT` returns, and the directories written back
-on SIGTERM. See [docs/service.md](docs/service.md) for the options, every route,
+every 60 seconds and on SIGTERM. See [docs/service.md](docs/service.md) for the options, every route,
 and its limits.
 
 ## How it is checked
@@ -182,7 +182,7 @@ source:
   in front of a test origin, fills two small spans with known objects
   (several fragments, Vary alternates, ETags), records what ATS logged and
   served, and stops it cleanly. A second fixture has one stripe that has
-  wrapped. `tools/fixture/check.sh` then runs 17 checks of
+  wrapped. `tools/fixture/check.sh` then runs 18 checks of
   the tools and `cyclone-d` against that fixture, comparing them with ATS's
   logs and responses and with the bodies the origin sent.
 - **ATS reading what cyclone wrote.** For `cyc-delete`, the real ATS is
@@ -201,7 +201,9 @@ source:
   HTTP while other clients read, enough to wrap the stripe and force a
   sync, must each read back at once; after a stop, ATS must serve them all
   and exactly the recorded objects that must survive, and none when the
-  directories are not written.
+  directories are not written. Killed before a sync, after one, or in
+  the middle of writing a directory, ATS and a restarted cyclone-d must
+  serve the same, and exactly the stored objects that were synced.
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic   # an installed ATS master

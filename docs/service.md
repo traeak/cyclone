@@ -25,6 +25,7 @@ It takes the same span options as the tools (`--span`, `--seed`, `--skip`,
 | `--access-log` | one line per request on stderr: method, target, status, bytes, time |
 | `--writable` | store objects (`PUT`); see "Storing objects" |
 | `--max-put BYTES` | the longest `PUT` body taken (default 64 MiB); longer gets 413 |
+| `--sync-interval S` | with `--writable`, write the directories changed every S seconds, as ATS's `proxy.config.cache.dir.sync_frequency` (default 60; 0: only on stopping, or when needed) |
 | `--shm-prefix P` | with `--writable`, the ATS shared-memory directories to warn about (default `ats`) |
 | `--recover` | read as ATS would after starting on the spans (its startup recovery applied in memory); not with `--writable`, which runs it for real |
 
@@ -190,18 +191,19 @@ How it writes (`src/store.zig`):
   writing at most).
 - The directory is written to disk (after the Docs are synced, to the copy
   not in use, as ATS's sync does) when something changed since it was last
-  written (`dirty`), on SIGTERM or SIGINT once requests have ended, and
-  before a store would take the space written since the last
+  written (`dirty`): every `--sync-interval` seconds (with `dirty`
+  cleared, as ATS's periodic `CacheSync` writes it), on SIGTERM or SIGINT
+  once requests have ended, and before a store would take the space written since the last
   write past a lap less 20 MB, beyond which ATS's recovery could no longer
-  account for it. There is no periodic sync yet: after a crash, recovery
-  drops what was stored since the last one.
+  account for it. After a crash, recovery drops what was stored since the
+  last sync. Stores wait while a directory is written.
 - A full directory segment fails the stripe (it shows only once a
   buffer's Docs are written), and a restart does not cure it: ATS would
   purge entries there, which is not ported yet.
 - A write that fails part way leaves its stripe failed: it takes no more
   stores and its directory is not written, so the next start recovers it
   as after a crash.
-- Not yet: periodic syncs, stores to different stripes at once, streamed
+- Not yet: stores to different stripes at once, streamed
   bodies, readers checking that a Doc was not overwritten while they read
   it, the alternate vector update (a store replaces every alternate).
 
@@ -222,6 +224,19 @@ predicts the range ATS's recovery logs, reads with `--recover` exactly what
 ATS serves, and ATS serves all 40 and exactly the 3 recorded objects that
 must survive. Negative control: with the directories not written on
 shutdown (fault `no_directory`), ATS serves none of five stored.
+
+Crashes are checked by `tools/fixture/check-crash.sh` (check 18): cyclone-d
+killed after ten stores with no sync, after a periodic sync and five more
+stores, and inside a sync once the copy's header and entries are written
+but not its footer (fault `crash_in_sync`). Each time, cyclone predicts
+the range ATS's recovery logs and reads with `--recover` what ATS serves;
+ATS serves exactly the stored objects that were synced (none, the first
+five, none: the half-written copy is not used); and cyclone-d restarted on
+another copy of the crashed span serves exactly what ATS serves. Negative
+control: after the first crash, cyclone reading without `--recover` serves
+objects ATS's recovery dropped. A crash here ends the process; what the
+kernel had not yet written to the device survives it, so power loss is
+not covered.
 
 ## Design
 

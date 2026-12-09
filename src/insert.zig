@@ -68,6 +68,10 @@ pub const Fault = enum {
     /// crash after most of a lap written without a sync, for which ATS's
     /// recovery clears the stripe or more than the run.
     long_run_no_directory,
+    /// cyclone-d: the process ends in its first directory sync, after the
+    /// header and entries are written and before the footer, as a crash
+    /// there would leave the copy (`store.zig`).
+    crash_in_sync,
 };
 
 /// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a

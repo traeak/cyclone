@@ -57,6 +57,9 @@ const usage =
     \\                      or when recovery would clear a stripe. On SIGTERM or
     \\                      SIGINT the directories are written once requests end
     \\  --max-put BYTES     the longest PUT body taken (default 64 MiB)
+    \\  --sync-interval S   with --writable, write the directories changed every S
+    \\                      seconds, as ATS's proxy.config.cache.dir.sync_frequency
+    \\                      (default 60; 0: only on stopping, or when needed)
     \\  --shm-prefix P      ATS shared-memory directory prefix to warn about
     \\                      (default ats)
     \\
@@ -123,6 +126,7 @@ pub fn main(init: std.process.Init) !void {
     var disk_directories = false;
     var shutdown_timeout: u32 = 10;
     var writable = false;
+    var sync_interval: u32 = 60;
     var shm_prefix: []const u8 = "ats";
 
     var it: cli.ArgIterator = .init(args);
@@ -159,6 +163,9 @@ pub fn main(init: std.process.Init) !void {
             writable = true;
         } else if (std.mem.eql(u8, arg, "--shm-prefix")) {
             shm_prefix = it.value(arg);
+        } else if (std.mem.eql(u8, arg, "--sync-interval")) {
+            const text = it.value(arg);
+            sync_interval = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --sync-interval '{s}'", .{text});
         } else if (std.mem.eql(u8, arg, "--max-put")) {
             const text = it.value(arg);
             options.max_put = std.fmt.parseInt(u64, text, 10) catch cli.fatal("bad --max-put '{s}'", .{text});
@@ -240,6 +247,11 @@ pub fn main(init: std.process.Init) !void {
             cli.fatal("cannot run {d} listeners at once", .{listeners.items.len});
     }
 
+    if (store != null and sync_interval != 0) {
+        group.concurrent(io, syncLoop, .{ &shared, io, &store.?, sync_interval }) catch
+            cli.fatal("cannot run the directory sync task", .{});
+    }
+
     var info: linux.signalfd_siginfo = undefined;
     const signal_file: Io.File = .{ .handle = signal_fd, .flags = .{ .nonblocking = false } };
     _ = signal_file.readStreaming(io, &.{std.mem.asBytes(&info)}) catch |err|
@@ -288,6 +300,24 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("cyclone-d: directories written\n", .{});
     }
     std.debug.print("cyclone-d: stopped\n", .{});
+}
+
+/// The periodic directory sync, until the server stops (`store.close`
+/// then writes what is left).
+fn syncLoop(shared: *Shared, io: Io, store: *cyclone.store.Store, interval: u32) void {
+    while (true) {
+        // Wake often enough to stop promptly.
+        var waited: u64 = 0;
+        while (waited < @as(u64, interval) * 1000) : (waited += 100) {
+            if (shared.stopping.load(.acquire)) return;
+            io.sleep(.fromMilliseconds(100), .awake) catch return;
+        }
+        const n = store.syncDirty() catch |err| {
+            std.debug.print("cyclone-d: periodic directory sync: {s}; that stripe takes no more writes\n", .{@errorName(err)});
+            continue;
+        };
+        if (n != 0) std.debug.print("cyclone-d: periodic sync: {d} directory(ies) written\n", .{n});
+    }
 }
 
 fn acceptLoop(shared: *Shared, io: Io, l: *Listener) void {

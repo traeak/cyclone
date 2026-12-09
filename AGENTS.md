@@ -43,8 +43,8 @@ zig build -Doptimize=ReleaseFast       # what check.sh and benchmarks use
 zig build test                         # unit tests, golden replays included
 zig build dev                          # alt-encode, which tools/ats-httpinfo/build.sh runs
 zig fmt src                            # before committing
-tools/fixture/check.sh                 # 17 checks against the fixtures; needs a build first
-ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 and 17 also start ATS on what cyclone wrote
+tools/fixture/check.sh                 # 18 checks against the fixtures; needs a build first
+ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 to 18 also start ATS on what cyclone wrote (18 needs it)
 ```
 
 `check.sh` needs `tests/fixtures/basic` (not committed). Making it needs an
@@ -52,12 +52,12 @@ installed ATS master:
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic
-tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 to 17
+tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 to 18
 tools/ats-httpinfo/build.sh ../trafficserver .ats-build tests/fixtures/basic   # alts_golden.txt for check 6
 ```
 
 Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is;
-without `tests/fixtures/wrapped` checks 15 to 17 are.
+without `tests/fixtures/wrapped` checks 15 to 18 are.
 
 ## Where things are
 
@@ -81,7 +81,7 @@ without `tests/fixtures/wrapped` checks 15 to 17 are.
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `ats-lib.sh` (their shared ATS helpers) and `wrapped.py` (which objects a wrapped stripe must still serve) |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `ats-lib.sh` (their shared ATS helpers) and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 

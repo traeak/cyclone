@@ -27,8 +27,14 @@
 //!   one synced and the next start's recovery deals with the rest, as after
 //!   a crash.
 //!
-//! Not yet: periodic syncs, a buffer shared by concurrent stores, streamed
-//! bodies, ATS's alternate vector update (a store replaces the object).
+//! - **Periodic syncs** (`syncDirty`, every `proxy.config.cache.dir.
+//!   sync_frequency` seconds in ATS, 60 by default) write each directory
+//!   changed since it was last written, `dirty` cleared as `CacheSync`
+//!   writes it.
+//!
+//! Not yet: a buffer shared by concurrent stores, streamed bodies, ATS's
+//! alternate vector update (a store replaces the object), writing the
+//! directory outside the store lock (stores wait while it is written).
 
 const std = @import("std");
 const Io = std.Io;
@@ -199,6 +205,21 @@ pub const Store = struct {
         return .{ .bytes = bytes, .replaced = replaced };
     }
 
+    /// The periodic sync (`CacheSync`): every stripe whose directory
+    /// changed since it was last written. Returns how many were written.
+    pub fn syncDirty(self: *Store) !usize {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        if (self.opts.insert.fault == .no_directory) return 0;
+        var n: usize = 0;
+        for (self.owned.values()) |o| {
+            if (o.failed != null or o.live.dir.header().dirty == 0) continue;
+            try self.syncLocked(o, .periodic);
+            n += 1;
+        }
+        return n;
+    }
+
     /// Bytes from the `write_pos` last synced to the one now, the gap at
     /// the stripe's end included.
     fn sinceSync(self: *Store, o: *Owned) u64 {
@@ -258,6 +279,16 @@ pub const Store = struct {
             }
         }
         // Only the store changes the directory, and it holds `lock`.
+        if (self.opts.insert.fault == .crash_in_sync) {
+            // Header and entries on the device, the footer not.
+            const file = try Io.Dir.cwd().openFile(self.io, s.span.path, .{ .mode = .read_write });
+            const off = d.geometry.copyOffset(target);
+            const split: usize = @intCast(d.geometry.dirLen() - d.geometry.footerLen());
+            try file.writePositionalAll(self.io, d.raw[0..split], off);
+            try file.sync(self.io);
+            std.debug.print("cyclone-d: CYCLONE_INSERT_FAULT=crash_in_sync: ending before the footer of copy {t}\n", .{target});
+            std.process.exit(137);
+        }
         try writeDirectory(self.io, s, d, target);
         o.synced_pos = @intCast(d.header().write_pos);
         o.syncs += 1;
