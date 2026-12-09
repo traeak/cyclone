@@ -187,6 +187,21 @@ pub fn main(init: std.process.Init) !void {
         }
         try cyclone.offline.checkSafe(arena, io, common.spans.items, shm_prefix, "starting --writable", "writes");
     }
+    // For check 19 only: the writer waits after writing each buffer while
+    // this file exists (insert.write_pause).
+    if (init.environ_map.get("CYCLONE_WRITE_PAUSE")) |p| {
+        cyclone.insert.write_pause = p;
+        std.debug.print("cyclone-d: warning: CYCLONE_WRITE_PAUSE={s}: a test hook\n", .{p});
+    }
+    // For check 19 only: pause:PATH or unchecked:PATH (object.read_fault).
+    if (init.environ_map.get("CYCLONE_READ_FAULT")) |f| {
+        const colon = std.mem.indexOfScalar(u8, f, ':') orelse cli.fatal("CYCLONE_READ_FAULT: want pause:PATH or unchecked:PATH", .{});
+        const kind = f[0..colon];
+        if (!std.mem.eql(u8, kind, "pause") and !std.mem.eql(u8, kind, "unchecked"))
+            cli.fatal("CYCLONE_READ_FAULT: unknown fault '{s}'", .{kind});
+        cyclone.object.read_fault = .{ .pause = f[colon + 1 ..], .unchecked = std.mem.eql(u8, kind, "unchecked") };
+        std.debug.print("cyclone-d: warning: CYCLONE_READ_FAULT={s}: a test hook\n", .{f});
+    }
 
     const spans = try arena.alloc(Span, common.spans.items.len);
     for (common.spans.items, spans) |a, *sp| {

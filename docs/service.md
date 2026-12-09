@@ -186,9 +186,18 @@ How it writes (`src/store.zig`):
   buffer is written before the `PUT` returns. Directory entries are filed
   only once their buffer is written: unlike ATS, nothing is read from the
   buffer.
-- Readers walk a bucket under the stripe's lock and read Docs after;
-  writing a buffer and filing its entries hold the lock (a few MB of
-  writing at most).
+- Readers walk a bucket under the stripe's lock and read Docs after. The
+  writer takes the lock only to change the directory: before writing a
+  buffer it moves `agg_pos` past it (ATS's "set write limit",
+  `flush_aggregate_write_buffer`), writes it without the lock, then
+  advances `write_pos` and files the buffer's entries.
+- Readers check again after every read, as ATS's `handleReadDone` checks
+  `dir_valid` once a read is done: the entry, against the header now
+  (`dir.stillValid`). A Doc the writer reached in between fails: a head
+  read becomes a miss; a body read already answered is cut short and the
+  connection closed, so a client never gets other bytes than the object's.
+  Unlike ATS, the check also counts laps (`cycle`): the phase bit repeats
+  every two, and a slow client can hold a body read that long.
 - The directory is written to disk (after the Docs are synced, to the copy
   not in use, as ATS's sync does) when something changed since it was last
   written (`dirty`): every `--sync-interval` seconds (with `dirty`
@@ -203,9 +212,10 @@ How it writes (`src/store.zig`):
 - A write that fails part way leaves its stripe failed: it takes no more
   stores and its directory is not written, so the next start recovers it
   as after a crash.
-- Not yet: stores to different stripes at once, streamed
-  bodies, readers checking that a Doc was not overwritten while they read
-  it, the alternate vector update (a store replaces every alternate).
+- Not yet: stores to different stripes at once, streamed bodies, the
+  alternate vector update (a store replaces every alternate), and the
+  shared page through which readers in other processes would make the
+  same check.
 
 Verified by `tools/fixture/check-store.sh` (check 17) against ATS master on
 a copy of the wrapped fixture, and on a fresh span ATS made: there,
@@ -224,6 +234,24 @@ predicts the range ATS's recovery logs, reads with `--recover` exactly what
 ATS serves, and ATS serves all 40 and exactly the 3 recorded objects that
 must survive. Negative control: with the directories not written on
 shutdown (fault `no_directory`), ATS serves none of five stored.
+
+Overwritten reads are checked by `tools/fixture/check-overwrite.sh` (check
+19, no ATS): on a copy of the wrapped fixture, a body read of the recorded
+object nearest ahead of `write_pos` pauses (test hook
+`CYCLONE_READ_FAULT=pause:PATH`) after its fragment's Doc header is
+checked and before its data is read, while stores pass it. The read is
+cut short with none of the overwritten bytes sent; a fresh GET is then a
+miss, and the stores read back as stored. Then the read resumes while a
+store over the fragment is held after writing its buffer and before
+`write_pos` moves (`CYCLONE_WRITE_PAUSE=PATH`), so only `agg_pos`, moved
+first, tells the reader: cut short again. Negative controls: with the
+check after reading skipped (`unchecked:PATH`), and with `agg_pos` not
+moved first (`CYCLONE_INSERT_FAULT=no_write_limit`), the client is sent
+bytes other than the object's. Only the body path is checked this way;
+the same check in the probe and after the head fragment's read has no
+test of its own. Check 17's reads alongside its stores also compare every
+200 body with the recorded one, and every read cut short with the
+recorded body's first bytes.
 
 Crashes are checked by `tools/fixture/check-crash.sh` (check 18): cyclone-d
 killed after ten stores with no sync, after a periodic sync and five more

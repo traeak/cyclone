@@ -41,8 +41,11 @@ pub const Candidate = struct {
     dir: dir.Dir,
     /// Byte offset of the fragment in the span.
     offset: u64,
-    /// Whether ATS would trust the entry (`dir_valid`).
+    /// Whether ATS would trust the entry (`dir_valid`): when the entry was
+    /// taken and, with a writer, again after the Doc header was read.
     valid: bool,
+    /// The header's lap when the entry was taken (`dir.stillValid`).
+    mark: dir.Mark,
     /// Whether ATS would read it as a head or earliest fragment
     /// (`dir_agg_valid`).
     agg_valid: bool,
@@ -230,6 +233,7 @@ pub const Cache = struct {
                     .dir = d,
                     .offset = dir.contentOffset(s, d),
                     .valid = dir.entryValidUnder(h, s.geometry, d),
+                    .mark = .of(h),
                     .agg_valid = dir.entryAggValidUnder(h, s.geometry, d),
                 });
             }
@@ -241,6 +245,17 @@ pub const Cache = struct {
                 c.verdict = doc.check(h, c.dir, key);
             } else |err| {
                 c.read_error = err;
+            }
+        }
+        if (s.live) |l| {
+            // Doc headers read while the writer may have reached them.
+            l.lock.lockUncancelable(l.io);
+            defer l.lock.unlock(l.io);
+            const h = l.dir.header();
+            for (candidates.items) |*c| {
+                const still = dir.stillValidUnder(h, s.geometry, c.dir, c.mark);
+                c.valid = c.valid and still;
+                c.agg_valid = c.agg_valid and still;
             }
         }
         p.candidates = candidates.items;

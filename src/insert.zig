@@ -72,6 +72,9 @@ pub const Fault = enum {
     /// header and entries are written and before the footer, as a crash
     /// there would leave the copy (`store.zig`).
     crash_in_sync,
+    /// cyclone-d: `agg_pos` not moved before a buffer is written, so a
+    /// reader overlapping the write passes its check (check 19's control).
+    no_write_limit,
 };
 
 /// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a
@@ -223,6 +226,22 @@ const Pending = struct {
 /// wrap included), and the wraps.
 const Cursor = struct { write_pos: u64, pos: u64, covered: u64 = 0, wraps: u32 = 0 };
 
+/// Test hook for `cyclone-d` (`CYCLONE_WRITE_PAUSE`, check 19): each
+/// buffer, once written and before `write_pos` moves past it and its
+/// entries are filed, waits while this file exists.
+pub var write_pause: ?[]const u8 = null;
+
+/// Waits while `path` exists (at most a minute), logging it.
+pub fn pauseWhile(io: Io, path: []const u8, what: []const u8) void {
+    Io.Dir.cwd().access(io, path, .{}) catch return;
+    std.debug.print("cyclone-d: {s} paused while {s} exists\n", .{ what, path });
+    for (0..600) |_| {
+        Io.Dir.cwd().access(io, path, .{}) catch break;
+        io.sleep(.fromMilliseconds(100), .awake) catch break;
+    }
+    std.debug.print("cyclone-d: {s} resumed\n", .{what});
+}
+
 pub const StripeWrite = struct {
     stripe: *Stripe,
     dir: *Directory,
@@ -347,6 +366,8 @@ pub const Writer = struct {
         }
         if (@as(u64, @intCast(h.write_pos)) + w.pos + approx > g.skip + g.len) {
             try self.flush(w);
+            lockLive(w);
+            defer unlockLive(w);
             try w.dir.wrap(self.opts.fault == .wrap_keeping_phase);
             w.wraps += 1;
             h = w.dir.header();
@@ -370,11 +391,22 @@ pub const Writer = struct {
 
     /// Writes the buffer at `write_pos` (`flush_aggregate_write_buffer`),
     /// advances the header, and inserts the entries of the Docs in it.
+    /// On a stripe cyclone-d serves, readers see `agg_pos` moved past the
+    /// buffer before it is written (`setWriteLimit`), and the entries once
+    /// it is; the write itself is outside the stripe's lock.
     pub fn flush(self: *Writer, w: *StripeWrite) !void {
         if (w.pos == 0) return;
         const h = w.dir.header();
         const at: u64 = @intCast(h.write_pos);
+        if (self.opts.fault != .no_advance and self.opts.fault != .no_write_limit) {
+            lockLive(w);
+            defer unlockLive(w);
+            w.dir.setWriteLimit(w.pos);
+        }
         try w.file.writePositionalAll(self.io, w.buf[0..@intCast(w.pos)], at);
+        if (write_pause) |p| pauseWhile(self.io, p, "write");
+        lockLive(w);
+        defer unlockLive(w);
         if (self.opts.fault != .no_advance) w.dir.advance(w.pos);
         const g = w.stripe.geometry;
         for (w.pending.items) |p| {
@@ -393,6 +425,17 @@ pub const Writer = struct {
         w.flushes += 1;
         @memset(w.buf[0..@intCast(w.pos)], 0);
         w.pos = 0;
+    }
+
+    /// The stripe's reader lock when cyclone-d serves it: readers take
+    /// the header and walk buckets under it. The writer alone changes the
+    /// directory, so it reads it without the lock.
+    fn lockLive(w: *StripeWrite) void {
+        if (w.stripe.live) |l| l.lock.lockUncancelable(l.io);
+    }
+
+    fn unlockLive(w: *StripeWrite) void {
+        if (w.stripe.live) |l| l.lock.unlock(l.io);
     }
 
     /// Writes every buffer and syncs the spans written, so the Docs are on

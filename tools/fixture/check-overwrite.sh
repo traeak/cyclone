@@ -1,0 +1,263 @@
+#!/bin/sh
+# A reader of cyclone-d --writable whose fragment is overwritten while it
+# reads (check 19). No ATS: the writer racing a reader is cyclone's own.
+#
+# usage: tools/fixture/check-overwrite.sh WRAPPED_FIXTURE
+#
+# On a copy of the wrapped fixture, cyclone-d picks the recorded object
+# whose body starts nearest ahead of write_pos. A GET of its body pauses
+# (CYCLONE_READ_FAULT=pause) after the fragment's Doc header is checked and
+# before its data is read; stores then go on until write_pos is past the
+# fragment, and the read resumes. The read is checked again after it
+# (object.zig, dir.stillValid): the connection is closed with the body cut
+# short, and every byte sent is the recorded body's (read from the
+# untouched fixture). A fresh GET is then a miss, and the stored objects
+# read back as stored.
+#
+# Negative control: the same with the check after reading skipped
+# (CYCLONE_READ_FAULT=unchecked) sends bytes other than the recorded
+# body's. (It too is cut short, at the next fragment, whose Doc header
+# was overwritten as well.)
+#
+# Then during the write: the read paused again, a store over the fragment
+# held after its buffer is written and before write_pos moves past it
+# (CYCLONE_WRITE_PAUSE), and the read resumed while it is held. Only
+# agg_pos, moved before the write ("set write limit"), tells the reader:
+# it is cut short with only the recorded body's bytes sent. Negative
+# control: with agg_pos not moved first (CYCLONE_INSERT_FAULT=
+# no_write_limit), other bytes are sent.
+#
+# Ends with "N problems".
+set -eu
+
+fix=$(cd "${1:?usage: $0 WRAPPED_FIXTURE}" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+bin=$(cd "$here/../.." && pwd)/zig-out/bin
+origin=http://127.0.0.1:18081
+dport=18097
+tmp=$(mktemp -d)
+d_pid=
+get_pid=
+cleanup() {
+  [ -n "$get_pid" ] && kill "$get_pid" 2>/dev/null || true
+  [ -n "$d_pid" ] && kill "$d_pid" 2>/dev/null || true
+  rm -rf "${tmp:?}"
+}
+trap cleanup EXIT
+problems=0
+. "$here/ats-lib.sh"
+
+enc() { echo "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's|/|%2F|g' -e 's/?/%3F/g' -e 's/&/%26/g'; }
+api() { curl -s "http://127.0.0.1:$dport$1"; }
+write_pos() { api /v1/stripes | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[0]["header"]["write_pos"])'; }
+
+for n in $(seq 1 30); do
+  len=$((3000000 + n * 17))
+  head -c "$len" /dev/urandom > "$tmp/r$n.body"
+  { printf 'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nCache-Control: max-age=86400\r\n\r\n' "$len"; cat "$tmp/r$n.body"; } > "$tmp/r$n"
+done
+head -c 3500000 /dev/urandom > "$tmp/big.body"
+{ printf 'HTTP/1.1 200 OK\r\nContent-Length: 3500000\r\nCache-Control: max-age=86400\r\n\r\n'; cat "$tmp/big.body"; } > "$tmp/big"
+awk -F'\t' 'NR > 1 { print $1 "\t" $4 }' "$fix/manifest.tsv" > "$tmp/recorded.sha"
+
+hdr() { api /v1/stripes | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[0]["header"][sys.argv[1]])' "$1"; }
+
+# start NAME [VAR=VALUE...]: cyclone-d on a fresh copy of the fixture,
+# with these test hooks in its environment.
+start() {
+  name=$1
+  shift
+  copy "$tmp/$name"
+  env "$@" "$bin/cyclone-d" $(spans_of "$tmp/$name") --writable --sync-interval 0 \
+    --listen "127.0.0.1:$dport" > "$tmp/$name.log" 2>&1 &
+  d_pid=$!
+  for _ in $(seq 100); do
+    api /v1/stripes > /dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  problem "$name: cyclone-d did not start: $(tail -2 "$tmp/$name.log")"
+}
+# pick NAME: the recorded object served whose first data fragment starts
+# nearest ahead of write_pos (the object reports read no body), into
+# $tmp/NAME.target as FROM TO URL SHA; and sets those.
+pick() {
+  wp=$(write_pos)
+  while IFS="$(printf '\t')" read -r u sha; do
+    api "/v1/object?url=$(enc "$u")" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+f = [x for x in d.get("fragments") or [] if not x.get("in_head") and x.get("offset") is not None]
+if d.get("found") and d.get("covered") == d.get("object_size") and f:
+    print(f[0]["offset"], f[0]["offset"] + f[0]["data_len"] + 72, sys.argv[1], sys.argv[2], sep="\t")
+' "$u" "$sha"
+  done < "$tmp/recorded.sha" | awk -F'\t' -v wp="$wp" '$1 >= wp' | sort -n | head -1 > "$tmp/$1.target"
+  if [ ! -s "$tmp/$1.target" ]; then
+    problem "$1: no recorded object ahead of write_pos $wp"
+    return 1
+  fi
+  IFS="$(printf '\t')" read -r from to url sha < "$tmp/$1.target"
+}
+# get NAME: GET the target's body in the background, until its read pauses.
+get() {
+  curl -s -o "$tmp/$1.body" -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$url")" > "$tmp/$1.code" 2>/dev/null &
+  get_pid=$!
+  for _ in $(seq 100); do
+    grep -q "read paused" "$tmp/$1.log" && break
+    sleep 0.1
+  done
+  grep -q "read paused" "$tmp/$1.log" || problem "$1: the read did not pause: $(tail -2 "$tmp/$1.log")"
+}
+# got NAME: the GET's end, its curl exit status into $tmp/NAME.rc.
+got() {
+  if wait "$get_pid"; then echo 0 > "$tmp/$1.rc"; else echo $? > "$tmp/$1.rc"; fi
+  get_pid=
+}
+put() { # N: stores /over/N, which must answer 201
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @"$tmp/r$1" \
+    "http://127.0.0.1:$dport/v1/object?url=$(enc "$origin/over/$1")" || echo 000)
+  [ "$code" = 201 ] || problem "PUT /over/$1: $code"
+}
+stop() {
+  kill -TERM "$d_pid"
+  wait "$d_pid" || true
+  d_pid=
+}
+
+# race FAULT NAME: the read paused, then stores until write_pos is past
+# the fragment, then the read resumed.
+race() {
+  : > "$tmp/hold"
+  start "$2" CYCLONE_READ_FAULT="$1:$tmp/hold"
+  pick "$2" || return 0
+  get "$2"
+  stored=0
+  for n in $(seq 1 30); do
+    put "$n"
+    stored=$n
+    now=$(write_pos)
+    [ "$now" -ge "$to" ] && break
+  done
+  [ "$now" -ge "$to" ] || problem "$2: $stored stores did not reach the fragment ($from to $to; write_pos $now)"
+  rm -f "$tmp/hold"
+  got "$2"
+  echo "$stored" > "$tmp/$2.stored"
+}
+
+# mid INSERT_FAULT NAME: the read paused; stores up to just before the
+# fragment; then a store whose buffer covers the fragment's start, held
+# after its write and before write_pos moves (CYCLONE_WRITE_PAUSE); the
+# read resumed while it is held. Only "set write limit" (agg_pos moved
+# before the write) tells the reader.
+mid() {
+  : > "$tmp/hold"
+  start "$2" CYCLONE_READ_FAULT="pause:$tmp/hold" CYCLONE_WRITE_PAUSE="$tmp/whold" CYCLONE_INSERT_FAULT="$1"
+  pick "$2" || return 0
+  get "$2"
+  # Stores of 3 MB while they cannot reach the fragment, then one of
+  # 3.5 MB (one buffer) that must.
+  n=0
+  while [ $((from - $(write_pos))) -ge 3100000 ] && [ "$n" -lt 25 ]; do
+    n=$((n + 1))
+    put "$n"
+  done
+  wp=$(write_pos)
+  [ "$wp" -le "$from" ] && [ $((from - wp)) -lt 3100000 ] || problem "$2: write_pos $wp is not within a store before the fragment at $from"
+  : > "$tmp/whold"
+  curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @"$tmp/big" \
+    "http://127.0.0.1:$dport/v1/object?url=$(enc "$origin/over/big")" > "$tmp/$2.bigput" &
+  big=$!
+  for _ in $(seq 100); do
+    grep -q "write paused" "$tmp/$2.log" && break
+    sleep 0.1
+  done
+  grep -q "write paused" "$tmp/$2.log" || problem "$2: the store did not pause: $(tail -2 "$tmp/$2.log")"
+  # Held: the buffer is on the device, write_pos not yet past it.
+  echo "$(write_pos) $(hdr agg_pos)" > "$tmp/$2.held"
+  rm -f "$tmp/hold"
+  got "$2"
+  rm -f "$tmp/whold"
+  wait "$big" || true
+  [ "$(cat "$tmp/$2.bigput")" = 201 ] || problem "$2: the held store answered $(cat "$tmp/$2.bigput")"
+}
+got_sha() { sha256sum < "$1" | cut -d' ' -f1; }
+# against FILE NAME: how the bytes received in FILE compare with the
+# recorded body of the target, read from the untouched fixture: "same N"
+# when they are its first N bytes, else "other N" (N bytes received).
+against() {
+  [ -f "$1" ] || : > "$1"
+  "$bin/cyc-doc" object --span "$fix/spans/span0.db" "$url" --body > "$tmp/$2.orig"
+  python3 -I -c '
+import sys
+got, orig = (open(p, "rb").read() for p in sys.argv[1:])
+print("same" if orig.startswith(got) else "other", len(got))
+' "$1" "$tmp/$2.orig"
+}
+
+# The race, checked.
+race pause race
+if [ -s "$tmp/race.target" ]; then
+  IFS="$(printf '\t')" read -r from to url sha < "$tmp/race.target"
+  code=$(cat "$tmp/race.code" 2>/dev/null || true)
+  rc=$(cat "$tmp/race.rc")
+  set -- $(against "$tmp/race.body" race)
+  if [ "$1" != same ]; then
+    problem "race: ${url##*/}: $2 bytes received, not the recorded body's (status $code, curl exit $rc)"
+  elif [ "$rc" = 0 ]; then
+    problem "race: ${url##*/} served whole with its recorded body; the stores did not reach it (the check shows nothing)"
+  else
+    echo "race: ${url##*/} (fragment at $from), overwritten by $(cat "$tmp/race.stored") stores while its read was paused: cut short (curl exit $rc), $2 body bytes, all the recorded body's"
+  fi
+  grep -q "connection closed: FragmentChanged" "$tmp/race.log" || problem "race: cyclone-d did not log FragmentChanged: $(grep 'connection closed' "$tmp/race.log" | head -1)"
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$url")" || echo 000)
+  [ "$code" = 404 ] || problem "race: a fresh GET of ${url##*/} after the overwrite: $code, not a miss (404)"
+  bad=0
+  for n in $(seq 1 "$(cat "$tmp/race.stored")"); do
+    curl -s -o "$tmp/back" "http://127.0.0.1:$dport/v1/body?url=$(enc "$origin/over/$n")" || true
+    [ "$(got_sha "$tmp/back")" = "$(got_sha "$tmp/r$n.body")" ] || bad=$((bad + 1))
+  done
+  if [ "$bad" = 0 ]; then echo "race: then a miss for ${url##*/}, and the $(cat "$tmp/race.stored") stored objects read back as stored"; else problem "race: $bad stored objects not read back as stored"; fi
+fi
+stop
+rm -rf "$tmp/race"
+
+# Negative control: the check after reading skipped.
+race unchecked control
+if [ -s "$tmp/control.target" ]; then
+  IFS="$(printf '\t')" read -r from to url sha < "$tmp/control.target"
+  code=$(cat "$tmp/control.code" 2>/dev/null || true)
+  set -- $(against "$tmp/control.body" control)
+  if [ "$1" = other ]; then
+    echo "control: without the check after reading, ${url##*/} is sent with other bytes than the recorded body's ($2 bytes, status $code, curl exit $(cat "$tmp/control.rc"))"
+  else
+    problem "control: without the check after reading, ${url##*/} was sent only with the recorded body's bytes ($2, status $code, curl exit $(cat "$tmp/control.rc")); the check shows nothing"
+  fi
+fi
+stop
+rm -rf "$tmp/control"
+
+# During the write: the store held after writing over the fragment.
+for f in none no_write_limit; do
+  mid "$f" "mid-$f"
+  [ -s "$tmp/mid-$f.target" ] || { stop; continue; }
+  IFS="$(printf '\t')" read -r from to url sha < "$tmp/mid-$f.target"
+  read -r hwp hagg < "$tmp/mid-$f.held"
+  rc=$(cat "$tmp/mid-$f.rc")
+  set -- $(against "$tmp/mid-$f.body" "mid-$f")
+  if [ "$f" = none ]; then
+    [ "$hagg" -gt "$from" ] && [ "$hwp" -le "$from" ] || problem "mid: while the store was held, write_pos $hwp and agg_pos $hagg do not straddle the fragment at $from"
+    if [ "$1" = same ] && [ "$rc" != 0 ]; then
+      echo "mid: ${url##*/} read while the store over it was held (write_pos $hwp, agg_pos $hagg): cut short (curl exit $rc), $2 body bytes, all the recorded body's"
+    else
+      problem "mid: ${url##*/} read while the store over it was held: $1 $2 bytes, curl exit $rc"
+    fi
+  elif [ "$1" = other ]; then
+    echo "control: with agg_pos not moved before the write (fault no_write_limit), ${url##*/} is sent with other bytes ($2 bytes, curl exit $rc)"
+  else
+    problem "control: with agg_pos not moved before the write, ${url##*/} was sent only the recorded body's bytes ($2, curl exit $rc); the check shows nothing"
+  fi
+  stop
+  rm -rf "${tmp:?}/mid-$f"
+done
+
+echo "$problems problems"
+[ "$problems" = 0 ]

@@ -13,6 +13,7 @@ const Io = std.Io;
 const CacheKey = @import("key.zig").CacheKey;
 const Stripe = @import("stripe.zig").Stripe;
 const cache_mod = @import("cache.zig");
+const dir_mod = @import("dir.zig");
 const Cache = cache_mod.Cache;
 const doc_mod = @import("doc.zig");
 const fmt_doc = @import("format/doc.zig");
@@ -43,7 +44,12 @@ pub fn openHead(arena: std.mem.Allocator, cache: *Cache, key: *const CacheKey) !
     if (s.chosen == null) return error.NoUsableDirectory;
     const entry = (try cache.find(s, key, .head)) orelse return null;
     const d = entry.doc.?;
-    const frag = try doc_mod.readFragmentWithin(arena, cache.io, s.span.file, cache.config.hash_type, entry.offset, @min(entry.dir.approxSize(), max_fragment_len));
+    const frag = doc_mod.readFragmentWithin(arena, cache.io, s.span.file, cache.config.hash_type, entry.offset, @min(entry.dir.approxSize(), max_fragment_len)) catch |err| {
+        if (!dir_mod.stillValid(s, entry.dir, entry.mark)) return null;
+        return err;
+    };
+    // Overwritten since the probe: a miss, as `handleReadDone` makes it.
+    if (!dir_mod.stillValid(s, entry.dir, entry.mark)) return null;
     var alts: []const http.Alternate = &.{};
     if (d.doc_type == .http) {
         if (d.hlen == 0) return error.HttpHeadWithoutHeader;
@@ -64,6 +70,9 @@ pub const Fragment = struct {
     /// missing.
     offset: ?u64 = null,
     approx_size: u64 = 0,
+    /// The directory entry and when it was taken, to check after reads.
+    dir: ?dir_mod.Dir = null,
+    mark: dir_mod.Mark = .{ .cycle = 0 },
     doc: ?Doc = null,
     /// The data is in the head Doc (a single-fragment object).
     in_head: bool = false,
@@ -189,6 +198,8 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
             .data_len = n,
             .offset = head.entry.offset,
             .approx_size = head.entry.dir.approxSize(),
+            .dir = head.entry.dir,
+            .mark = head.entry.mark,
             .doc = head.doc,
             .in_head = true,
         });
@@ -237,6 +248,8 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
             const d = found.doc.?;
             f.offset = found.offset;
             f.approx_size = found.dir.approxSize();
+            f.dir = found.dir;
+            f.mark = found.mark;
             f.doc = d;
             f.data_len = d.dataLen();
             if (!d.first_key.eql(&head.key))
@@ -266,6 +279,27 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
         .complete = covered >= want.end and problems.items.len == 0,
         .problems = problems.items,
     };
+}
+
+/// Test hooks for `cyclone-d` (`CYCLONE_READ_FAULT`, check 19): the first
+/// fragment read of the process waits, after its Doc header is checked and
+/// before its data is read, while the file `pause` exists; `unchecked`
+/// skips the check after reading (a negative control).
+pub const ReadFault = struct {
+    pause: ?[]const u8 = null,
+    unchecked: bool = false,
+};
+pub var read_fault: ReadFault = .{};
+var paused: std.atomic.Value(bool) = .init(false);
+
+fn pauseOnce(io: Io, path: []const u8) void {
+    if (paused.swap(true, .acq_rel)) return;
+    std.debug.print("cyclone-d: CYCLONE_READ_FAULT: read paused while {s} exists\n", .{path});
+    for (0..600) |_| {
+        Io.Dir.cwd().access(io, path, .{}) catch break;
+        io.sleep(.fromMilliseconds(100), .awake) catch break;
+    }
+    std.debug.print("cyclone-d: CYCLONE_READ_FAULT: read resumed\n", .{});
 }
 
 /// A pull source for the chain's range of the body: each `read` fills the
@@ -328,7 +362,12 @@ pub const BodyReader = struct {
                     r.checked = true;
                 }
                 const at = off + f.doc.?.prefixLen() + within;
-                if (try file.readPositionalAll(io, dest[0..n], at) != n) return error.Truncated;
+                if (read_fault.pause) |p| pauseOnce(io, p);
+                const got = try file.readPositionalAll(io, dest[0..n], at);
+                // Each read, as `handleReadDone` checks each: the writer
+                // may have reached the fragment since it was found.
+                if (!read_fault.unchecked and !dir_mod.stillValid(r.head.stripe, f.dir.?, f.mark)) return error.FragmentChanged;
+                if (got != n) return error.Truncated;
             }
             r.pos += n;
             return n;

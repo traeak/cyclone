@@ -182,17 +182,19 @@ pub const Store = struct {
         };
     }
 
-    /// Removes the old head entries and writes the Docs, under the
-    /// stripe's lock.
+    /// Removes the old head entries (under the stripe's lock) and writes
+    /// the Docs (`Writer` takes the lock to change the directory).
     fn write(self: *Store, o: *Owned, probe: @import("cache.zig").Probe, pieces: []const insert.Piece) !struct { bytes: u64, replaced: usize } {
         const s = o.stripe;
         const d = &o.live.dir;
         var replaced: usize = 0;
-        o.live.lock.lockUncancelable(self.io);
-        defer o.live.lock.unlock(self.io);
-        for (probe.candidates) |c| {
-            if (!c.valid or c.verdict != .first_key) continue;
-            if (try d.remove(probe.slot, c.dir.offset())) replaced += 1;
+        {
+            o.live.lock.lockUncancelable(self.io);
+            defer o.live.lock.unlock(self.io);
+            for (probe.candidates) |c| {
+                if (!c.valid or c.verdict != .first_key) continue;
+                if (try d.remove(probe.slot, c.dir.offset())) replaced += 1;
+            }
         }
         const w = try self.writer.begin(s, d);
         var bytes: u64 = 0;

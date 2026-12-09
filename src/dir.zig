@@ -35,6 +35,72 @@ pub fn entryValidUnder(h: stripe_fmt.HeaderFooter, g: stripe_fmt.Geometry, d: Di
     return block >= @divFloor(h.agg_pos - start, fmt.cache_block_size);
 }
 
+/// The header's lap (`cycle`) when a reader took an entry, to check the
+/// entry again after reading the Doc (`stillValid`).
+pub const Mark = struct {
+    cycle: u32,
+
+    pub fn of(h: stripe_fmt.HeaderFooter) Mark {
+        return .{ .cycle = h.cycle };
+    }
+};
+
+/// Whether the Doc entry `d` points at can still be trusted after reading
+/// it, `d` having been valid at `m`. With no writer (every tool but
+/// `cyclone-d --writable`) nothing moves and it is. Otherwise, as
+/// `CacheVC::handleReadDone` (CacheVC.cc) checks `dir_valid` again once a
+/// read is done, under the stripe's lock: the writer moves `agg_pos` past
+/// a buffer before writing it, so bytes read while it was written fail.
+pub fn stillValid(s: *const Stripe, d: Dir, m: Mark) bool {
+    const l = s.live orelse return true;
+    l.lock.lockUncancelable(l.io);
+    defer l.lock.unlock(l.io);
+    return stillValidUnder(l.dir.header(), s.geometry, d, m);
+}
+
+/// `stillValid` against header `h`. Unlike ATS, the lap counts too: the
+/// phase bit alone repeats every two laps, and a body reader held by a
+/// slow client can outlast them. After one wrap only an entry of the lap
+/// then current can be intact (now out of phase); an entry of the lap
+/// before was overwritten by it whatever the phase bit now says; after two
+/// wraps nothing is.
+pub fn stillValidUnder(h: stripe_fmt.HeaderFooter, g: stripe_fmt.Geometry, d: Dir, m: Mark) bool {
+    return switch (h.cycle -% m.cycle) {
+        0 => entryValidUnder(h, g, d),
+        1 => d.phase() != h.phase and entryValidUnder(h, g, d),
+        else => false,
+    };
+}
+
+test "an entry read across the writer's laps" {
+    const g: stripe_fmt.Geometry = std.mem.zeroInit(stripe_fmt.Geometry, .{ .start = 0 });
+    var h: stripe_fmt.HeaderFooter = std.mem.zeroInit(stripe_fmt.HeaderFooter, .{ .phase = 1, .cycle = 7, .write_pos = 100 * 512, .agg_pos = 100 * 512 });
+    var mine = Dir.empty; // this lap's, at block 50
+    mine.setOffset(51);
+    mine.setPhase(1);
+    var old = Dir.empty; // the lap before's, at block 150
+    old.setOffset(151);
+    old.setPhase(0);
+    const m: Mark = .of(h);
+    try std.testing.expect(stillValidUnder(h, g, mine, m) and stillValidUnder(h, g, old, m));
+    // The writer reaches block 150 ("set write limit" first).
+    h.agg_pos = 160 * 512;
+    try std.testing.expect(!stillValidUnder(h, g, old, m));
+    // One wrap, then writing up to block 30: this lap's entry survives.
+    h = std.mem.zeroInit(stripe_fmt.HeaderFooter, .{ .phase = 0, .cycle = 8, .write_pos = 30 * 512, .agg_pos = 30 * 512 });
+    try std.testing.expect(stillValidUnder(h, g, mine, m));
+    // Up to block 160: the old entry's phase bit now looks current, and
+    // `dir_valid` takes it, overwritten twice.
+    h.write_pos = 160 * 512;
+    h.agg_pos = 160 * 512;
+    try std.testing.expect(entryValidUnder(h, g, old) and !stillValidUnder(h, g, old, m));
+    try std.testing.expect(!stillValidUnder(h, g, mine, m));
+    // A second wrap.
+    try std.testing.expect(!stillValidUnder(h, g, mine, m));
+    h = std.mem.zeroInit(stripe_fmt.HeaderFooter, .{ .phase = 1, .cycle = 9, .write_pos = 200 * 512, .agg_pos = 200 * 512 });
+    try std.testing.expect(entryValidUnder(h, g, mine) and !stillValidUnder(h, g, mine, m));
+}
+
 /// `AGG_SIZE` (StripeSM.h): the aggregation buffer.
 pub const agg_size: i64 = 4 * 1024 * 1024;
 

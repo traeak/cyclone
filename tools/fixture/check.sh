@@ -661,6 +661,14 @@ EOF
   else
     echo "skip  cyclone-d crashes (needs ATS_PREFIX)"
   fi
+
+  # 19. A read whose fragment cyclone-d --writable overwrites while it
+  #     reads (check-overwrite.sh): cut short with none of the new bytes
+  #     sent, then a miss; without the check after reading, other bytes
+  #     are sent.
+  out=$("$(dirname "$0")/check-overwrite.sh" "$wfix" 2>&1) || true
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  check "a read overwritten while it reads (cut short, then a miss)" "0 problems" "$(echo "$out" | tail -1)"
 else
   echo "skip  wrapped stripe (no $wfix; tools/fixture/make-fixture.sh ATS_PREFIX $wfix wrapped)"
 fi

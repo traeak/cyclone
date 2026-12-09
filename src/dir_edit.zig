@@ -279,6 +279,16 @@ pub const Directory = struct {
         return self.raw[at..][0..@intCast(self.geometry.entryCount() * dir_fmt.entry_len)];
     }
 
+    /// "set write limit" (`flush_aggregate_write_buffer`, Stripe.cc):
+    /// before `n` bytes are written at `write_pos`, `agg_pos` moves past
+    /// them, so that an entry of the previous phase there is no longer
+    /// valid (`vol_out_of_phase_valid`) to a reader checking after its
+    /// read while the write is under way.
+    pub fn setWriteLimit(self: *Directory, n: u64) void {
+        const from: u64 = @intCast(self.header().write_pos);
+        std.mem.writeInt(i64, self.raw[agg_pos_offset..][0..8], @intCast(from + n), .little);
+    }
+
     /// Records an aggregation write of `n` bytes at the header's
     /// `write_pos`, as `flush_aggregate_write_buffer` (Stripe.cc) does:
     /// `agg_pos` and `write_pos` move past it, `last_write_pos` is where it

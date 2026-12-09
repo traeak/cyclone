@@ -21,7 +21,11 @@ in; docs/format.md is the on-disk format with ATS source references.
   a stripe's directory while connections read it: readers hold the
   stripe's `Live.lock` while they walk a bucket or read the header
   (`Stripe.readLock`, `headerLocked`; `header()` takes it itself, so never
-  call it under the lock), and read Docs after. Stores are one at a time
+  call it under the lock), read Docs after, and check the entry again
+  after every read (`dir.stillValid`, ATS's check in `handleReadDone`): a
+  Doc read without that check may be the writer's new bytes. The writer
+  takes the lock only to change the directory (`Writer.flush` moves
+  `agg_pos` before writing, as ATS does). Stores are one at a time
   (`Store.lock`). The offline tools take no locks: with no writer, the
   lock is never used.
 - **ATS master is the reference.** The source is at `../trafficserver`. When
@@ -43,7 +47,7 @@ zig build -Doptimize=ReleaseFast       # what check.sh and benchmarks use
 zig build test                         # unit tests, golden replays included
 zig build dev                          # alt-encode, which tools/ats-httpinfo/build.sh runs
 zig fmt src                            # before committing
-tools/fixture/check.sh                 # 18 checks against the fixtures; needs a build first
+tools/fixture/check.sh                 # 19 checks against the fixtures; needs a build first
 ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 to 18 also start ATS on what cyclone wrote (18 needs it)
 ```
 
@@ -52,12 +56,12 @@ installed ATS master:
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic
-tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 to 18
+tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 to 19
 tools/ats-httpinfo/build.sh ../trafficserver .ats-build tests/fixtures/basic   # alts_golden.txt for check 6
 ```
 
 Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is;
-without `tests/fixtures/wrapped` checks 15 to 18 are.
+without `tests/fixtures/wrapped` checks 15 to 19 are.
 
 ## Where things are
 
@@ -81,7 +85,7 @@ without `tests/fixtures/wrapped` checks 15 to 18 are.
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `ats-lib.sh` (their shared ATS helpers) and `wrapped.py` (which objects a wrapped stripe must still serve) |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `ats-lib.sh` (their shared ATS helpers) and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 

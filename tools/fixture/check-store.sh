@@ -15,10 +15,14 @@
 #     (it runs ATS's recovery and writes the directory back): ATS then
 #     serves exactly what it serves on the untouched copy.
 #  2. Refused, changing nothing: a start where ATS's recovery would clear
-#     the whole directory. Then the objects stored, four PUTs at a time while other clients read
-#     recorded objects: each is read back from cyclone-d, body included,
-#     as soon as its PUT returns; at least one store synced first; no read
-#     fails. A second --writable cyclone-d on the same span is refused.
+#     the whole directory. Then the objects stored, four PUTs at a time
+#     while other clients read recorded objects: each is read back from
+#     cyclone-d, body included, as soon as its PUT returns; at least one
+#     store synced first; every read alongside is a 200 with the recorded
+#     body, a miss, or cut short (overwritten while it was sent: a
+#     connection cyclone-d closed for that, and only the recorded body's
+#     first bytes received), never other bytes. A second --writable cyclone-d on the same span is
+#     refused.
 #  3. With ATS, after cyclone-d stopped (writing its directories): ATS's
 #     recovery clears what cyclone predicts (check-insert-wrapped.sh's
 #     `predict`/`recovered`), cyclone with --recover serves what ATS serves,
@@ -70,6 +74,7 @@ stop_d() { # LOG
 enc() { echo "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's|/|%2F|g' -e 's/?/%3F/g' -e 's/&/%26/g'; }
 
 awk -F'\t' 'NR > 1 { print $1 }' "$fix/manifest.tsv" > "$tmp/recorded"
+awk -F'\t' 'NR > 1 { print $1 "\t" $4 }' "$fix/manifest.tsv" > "$tmp/recorded.sha"
 w snapshot "$bin" "$(spans_of "$fix/spans")" "$tmp/recorded" > "$tmp/snap.json"
 w header "$bin" "$(spans_of "$fix/spans")" > "$tmp/before.json"
 
@@ -178,11 +183,36 @@ elif grep -q "is open in process" "$tmp/second.log"; then
 else
   problem "a second --writable cyclone-d failed, but not for the span in use: $(tail -1 "$tmp/second.log")"
 fi
+# Each read: 200 with the recorded body, a miss (404), or cut short
+# (a fragment overwritten while it was sent); never other bytes.
 (
   for _ in 1 2 3; do
-    while read -r u; do
-      curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:$dport/v1/body?url=$(enc "$u")" || echo 000
-    done < "$tmp/recorded"
+    while IFS="$(printf '\t')" read -r u sha; do
+      rm -f "$tmp/side.body"
+      if code=$(curl -s -o "$tmp/side.body" -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$u")"); then
+        if [ "$code" != 200 ]; then
+          echo "$code"
+        elif [ "$(sha256sum < "$tmp/side.body" | cut -d' ' -f1)" = "$sha" ]; then
+          echo 200
+        else
+          echo "200-other-bytes"
+        fi
+      else
+        # Cut short (18: short body; 52: nothing after the head): only
+        # the recorded body's first bytes may have been sent.
+        rc=$?
+        [ -f "$tmp/side.body" ] || : > "$tmp/side.body"
+        if [ "$rc" != 18 ] && [ "$rc" != 52 ]; then
+          echo "curl-exit-$rc"
+        elif "$bin/cyc-doc" object --span "$fix/spans/span0.db" "$u" --body > "$tmp/side.orig" &&
+          python3 -I -c 'import sys; g, o = (open(p, "rb").read() for p in sys.argv[1:]); sys.exit(0 if o.startswith(g) else 1)' \
+            "$tmp/side.body" "$tmp/side.orig"; then
+          echo cut-short
+        else
+          echo "cut-short-other-bytes"
+        fi
+      fi
+    done < "$tmp/recorded.sha"
   done
 ) > "$tmp/reads" &
 reader=$!
@@ -203,9 +233,12 @@ if [ -n "$bad" ]; then problem "stored objects not read back as stored: $bad"; e
 synced=$(cat "$tmp"/put*.json | grep -c '"synced_first": true' || true)
 [ "$synced" -ge 1 ] || problem "no store synced first; the run never came near a lap"
 reads=$(wc -l < "$tmp/reads")
-failed=$(grep -cv -e '^200$' -e '^404$' "$tmp/reads" || true)
-[ "$failed" = 0 ] || problem "$failed of $reads reads alongside the stores failed: $(grep -v -e '^200$' -e '^404$' "$tmp/reads" | sort | uniq -c | tr '\n' ' ')"
-echo "$reads reads of recorded objects alongside the stores; $synced store(s) synced first"
+failed=$(grep -cv -e '^200$' -e '^404$' -e '^cut-short$' "$tmp/reads" || true)
+[ "$failed" = 0 ] || problem "$failed of $reads reads alongside the stores failed: $(grep -v -e '^200$' -e '^404$' -e '^cut-short$' "$tmp/reads" | sort | uniq -c | tr '\n' ' ')"
+cut=$(grep -c '^cut-short$' "$tmp/reads" || true)
+closed=$(grep -c 'connection closed: FragmentChanged' "$tmp/a.log" || true)
+[ "$cut" = "$closed" ] || problem "$cut reads alongside were cut short, but cyclone-d closed $closed connections for an overwritten fragment"
+echo "$reads reads of recorded objects alongside the stores ($(sort "$tmp/reads" | uniq -c | awk '{printf "%s%s %s", s, $1, $2; s=", "}'), every 200 with the recorded body); $synced store(s) synced first"
 stop_d "$tmp/a.log"
 grep -q "directories written" "$tmp/a.log" || problem "cyclone-d did not write its directories: $(tail -2 "$tmp/a.log")"
 w header "$bin" "$(spans_of "$tmp/a")" > "$tmp/a.json"
