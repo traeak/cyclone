@@ -29,12 +29,20 @@
 //!
 //! - **Periodic syncs** (`syncDirty`, every `proxy.config.cache.dir.
 //!   sync_frequency` seconds in ATS, 60 by default) write each directory
-//!   changed since it was last written, `dirty` cleared as `CacheSync`
-//!   writes it.
+//!   changed since it was last written, `dirty` cleared, as `CacheSync`
+//!   (CacheDir.cc) does: the directory is copied under the store lock,
+//!   and the copy written while stores go on. Stores after the copy are
+//!   in no directory on disk until the next sync, as in ATS; recovery
+//!   finds them after a crash (or drops them). The sync before a store
+//!   passes a lap, and the one on closing, are written before anything
+//!   goes on: what follows depends on them.
+//!
+//! Locks: `lock` (one store, or the start of a sync, at a time), then
+//! `sync_lock` (one directory written at a time; never waits for `lock`),
+//! then `Owned.state` (a few fields, held for no I/O).
 //!
 //! Not yet: a buffer shared by concurrent stores, streamed bodies, ATS's
-//! alternate vector update (a store replaces the object), writing the
-//! directory outside the store lock (stores wait while it is written).
+//! alternate vector update (a store replaces the object).
 
 const std = @import("std");
 const Io = std.Io;
@@ -49,6 +57,10 @@ const url_mod = @import("url.zig");
 const http = @import("format/http.zig");
 const stripe_fmt = @import("format/stripe.zig");
 
+/// Test hook for `cyclone-d` (`CYCLONE_SYNC_PAUSE`, check 18): a sync's
+/// directory write waits, once the copy is taken, while this file exists.
+pub var sync_pause: ?[]const u8 = null;
+
 pub const Options = struct {
     insert: insert.Options = .{},
 };
@@ -57,11 +69,37 @@ pub const Options = struct {
 const Owned = struct {
     stripe: *Stripe,
     live: *Stripe.Live,
+    /// Guards the fields below; a sync in progress sets them without the
+    /// store lock.
+    state: Io.Mutex = .init,
     /// `write_pos` of the directory last written to disk: recovery starts
     /// from there.
     synced_pos: u64,
     syncs: u64 = 0,
     failed: ?anyerror = null,
+
+    fn get(o: *Owned, io: Io) struct { synced_pos: u64, syncs: u64, failed: ?anyerror } {
+        o.state.lockUncancelable(io);
+        defer o.state.unlock(io);
+        return .{ .synced_pos = o.synced_pos, .syncs = o.syncs, .failed = o.failed };
+    }
+
+    fn fail(o: *Owned, io: Io, err: anyerror) void {
+        o.state.lockUncancelable(io);
+        defer o.state.unlock(io);
+        if (o.failed == null) o.failed = err;
+    }
+
+    fn synced(o: *Owned, io: Io, pos: u64) void {
+        o.state.lockUncancelable(io);
+        defer o.state.unlock(io);
+        o.synced_pos = pos;
+        o.syncs += 1;
+    }
+
+    pub fn failure(o: *Owned, io: Io) ?anyerror {
+        return o.get(io).failed;
+    }
 };
 
 pub const Stored = struct {
@@ -84,15 +122,21 @@ pub const Store = struct {
     opts: Options,
     writer: insert.Writer,
     owned: std.AutoArrayHashMapUnmanaged(*Stripe, *Owned) = .empty,
-    /// One store or sync at a time.
+    /// One store, or the start of a sync, at a time.
     lock: Io.Mutex = .init,
+    /// One directory written at a time; taken after `lock`, if at all.
+    sync_lock: Io.Mutex = .init,
+    /// The copy a sync writes, taken under `lock` and written under
+    /// `sync_lock` (one, as ATS's `CacheSync` has; as long as the largest
+    /// directory).
+    snap: []u8 = &.{},
 
     /// Recovers every stripe of `cache` (all opened) as ATS would on
     /// start, writes the recovered directories back, and takes the stripes
     /// over. Fails, changing nothing further, on a stripe with no usable
     /// directory or one recovery would clear.
     pub fn open(gpa: std.mem.Allocator, io: Io, cache: *Cache, opts: Options) !Store {
-        var self: Store = .{ .gpa = gpa, .io = io, .cache = cache, .opts = opts, .writer = .{ .gpa = gpa, .io = io, .opts = opts.insert } };
+        var self: Store = .{ .gpa = gpa, .io = io, .cache = cache, .opts = opts, .writer = .{ .gpa = gpa, .io = io, .opts = opts.insert, .check_sync_target = false } };
         errdefer self.deinit();
         if (try cache.openAll() != 0) return error.NoUsableDirectory;
         var it = cache.open.valueIterator();
@@ -116,6 +160,7 @@ pub const Store = struct {
                 const target: stripe_fmt.Copy = if (c.next_sync_serial & 1 == 1) .b else .a;
                 try writeDirectory(io, s, &live.dir, target);
             }
+            if (live.dir.raw.len > self.snap.len) self.snap = try gpa.realloc(self.snap, live.dir.raw.len);
             o.* = .{ .stripe = s, .live = live, .synced_pos = @intCast(live.dir.header().write_pos) };
             try self.owned.put(gpa, s, o);
             s.goLive(gpa, live);
@@ -133,6 +178,7 @@ pub const Store = struct {
             self.gpa.destroy(o);
         }
         self.owned.deinit(self.gpa);
+        self.gpa.free(self.snap);
     }
 
     /// Stores `raw`, a whole HTTP/1.x response, as the cached response to
@@ -148,7 +194,7 @@ pub const Store = struct {
         const ref = self.cache.home(&key);
         const s = try self.cache.stripe(ref.span_index, ref.block_index);
         const o = self.owned.get(s) orelse return error.NotOwned;
-        if (o.failed != null) return error.StripeFailed;
+        if (o.failure(self.io) != null) return error.StripeFailed;
         const d = &o.live.dir;
 
         // Checks first, changing nothing.
@@ -161,14 +207,14 @@ pub const Store = struct {
         const lap = g.skip + g.len - g.start;
         if (self.sinceSync(o) + self.writer.reach(s) + insert.run_margin > lap) {
             self.writer.forget(s);
-            try self.syncLocked(o, .periodic);
+            try self.syncNow(o, .periodic);
             synced_first = true;
             try self.writer.reserve(s, d, plan.pieces);
         }
 
         // From here a failure leaves the stripe to recovery.
         const done = self.write(o, probe, plan.pieces) catch |err| {
-            o.failed = err;
+            o.fail(self.io, err);
             return err;
         };
         return .{
@@ -208,28 +254,52 @@ pub const Store = struct {
     }
 
     /// The periodic sync (`CacheSync`): every stripe whose directory
-    /// changed since it was last written. Returns how many were written.
+    /// changed since it was last written, each copied under the store
+    /// lock and written without it. Returns how many were written.
     pub fn syncDirty(self: *Store) !usize {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
         if (self.opts.insert.fault == .no_directory) return 0;
         var n: usize = 0;
         for (self.owned.values()) |o| {
-            if (o.failed != null or o.live.dir.header().dirty == 0) continue;
-            try self.syncLocked(o, .periodic);
-            n += 1;
+            if (try self.syncPeriodic(o)) n += 1;
         }
         return n;
+    }
+
+    fn syncPeriodic(self: *Store, o: *Owned) !bool {
+        var target: stripe_fmt.Copy = undefined;
+        var pos: u64 = undefined;
+        {
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
+            if (o.failure(self.io) != null) return false;
+            self.sync_lock.lockUncancelable(self.io);
+            errdefer self.sync_lock.unlock(self.io);
+            pos = (self.take(o, .periodic) catch |err| {
+                o.fail(self.io, err);
+                return err;
+            }) orelse {
+                self.sync_lock.unlock(self.io);
+                return false;
+            };
+            target = self.snapTarget(o);
+        }
+        // Stores go on while the copy is written.
+        defer self.sync_lock.unlock(self.io);
+        self.writeCopy(o, target, pos) catch |err| {
+            o.fail(self.io, err);
+            return err;
+        };
+        return true;
     }
 
     /// Bytes from the `write_pos` last synced to the one now, the gap at
     /// the stripe's end included.
     fn sinceSync(self: *Store, o: *Owned) u64 {
-        _ = self;
         const g = o.stripe.geometry;
+        const synced = o.get(self.io).synced_pos;
         const now: u64 = @intCast(o.live.dir.header().write_pos);
-        if (now >= o.synced_pos) return now - o.synced_pos;
-        return (g.skip + g.len - o.synced_pos) + (now - g.start);
+        if (now >= synced) return now - synced;
+        return (g.skip + g.len - synced) + (now - g.start);
     }
 
     /// Writes every stripe's directory, as ATS's shutdown does. Stripes
@@ -239,8 +309,8 @@ pub const Store = struct {
         defer self.lock.unlock(self.io);
         if (self.opts.insert.fault == .no_directory) return;
         for (self.owned.values()) |o| {
-            if (o.failed != null) continue;
-            try self.syncLocked(o, .shutdown);
+            if (o.failure(self.io) != null) continue;
+            try self.syncNow(o, .shutdown);
         }
     }
 
@@ -253,52 +323,83 @@ pub const Store = struct {
         shutdown,
     };
 
-    fn syncLocked(self: *Store, o: *Owned, kind: SyncKind) !void {
-        self.syncInner(o, kind) catch |err| {
-            o.failed = err;
+    /// A sync written before the caller goes on, under the store lock.
+    fn syncNow(self: *Store, o: *Owned, kind: SyncKind) !void {
+        self.sync_lock.lockUncancelable(self.io);
+        defer self.sync_lock.unlock(self.io);
+        const pos = (self.take(o, kind) catch |err| {
+            o.fail(self.io, err);
+            return err;
+        }) orelse return;
+        self.writeCopy(o, self.snapTarget(o), pos) catch |err| {
+            o.fail(self.io, err);
             return err;
         };
     }
 
-    fn syncInner(self: *Store, o: *Owned, kind: SyncKind) !void {
-        const s = o.stripe;
-        // Both of ATS's syncs skip a directory nothing changed since it
-        // was last written; a sync would only raise its serial (and, on a
-        // stripe never written, leave one recovery cannot read).
-        if (o.live.dir.header().dirty == 0) return;
-        if (self.writer.stripes.get(s)) |w| {
-            try self.writer.flush(w);
-            try w.file.sync(self.io);
-        }
+    /// Under the store lock and `sync_lock`: the directory prepared for a
+    /// sync and copied into `snap`, as `CacheSync` copies it. Returns its
+    /// `write_pos`, or null when nothing changed since the last sync: both
+    /// of ATS's syncs skip such a directory (a sync would only raise its
+    /// serial and, on a stripe never written, leave one recovery cannot
+    /// read).
+    fn take(self: *Store, o: *Owned, kind: SyncKind) !?u64 {
         const d = &o.live.dir;
-        const target = try d.syncTarget();
-        {
-            o.live.lock.lockUncancelable(self.io);
-            defer o.live.lock.unlock(self.io);
-            switch (kind) {
-                .periodic => d.preparePeriodicSync(),
-                .shutdown => d.prepareSync(),
-            }
+        if (d.header().dirty == 0) return null;
+        if (self.writer.stripes.get(o.stripe)) |w| try self.writer.flush(w);
+        _ = try d.syncTarget();
+        o.live.lock.lockUncancelable(self.io);
+        defer o.live.lock.unlock(self.io);
+        switch (kind) {
+            .periodic => d.preparePeriodicSync(),
+            .shutdown => d.prepareSync(),
         }
-        // Only the store changes the directory, and it holds `lock`.
+        @memcpy(self.snap[0..d.raw.len], d.raw);
+        return @intCast(d.header().write_pos);
+    }
+
+    /// The copy `snap` goes to, by its serial (`sync_serial & 1`).
+    fn snapTarget(self: *Store, o: *Owned) stripe_fmt.Copy {
+        _ = o;
+        const h = stripe_fmt.HeaderFooter.decode(self.snap[0..stripe_fmt.header_footer_len]);
+        return if (h.sync_serial & 1 == 1) .b else .a;
+    }
+
+    /// Under `sync_lock`: the Docs on the device (all of them up to the
+    /// copy's `write_pos`, and any since), then the copy taken.
+    fn writeCopy(self: *Store, o: *Owned, target: stripe_fmt.Copy, pos: u64) !void {
+        const s = o.stripe;
+        const d = &o.live.dir;
+        const file = try Io.Dir.cwd().openFile(self.io, s.span.path, .{ .mode = .read_write });
+        defer file.close(self.io);
+        try file.sync(self.io);
         if (self.opts.insert.fault == .crash_in_sync) {
             // Header and entries on the device, the footer not.
-            const file = try Io.Dir.cwd().openFile(self.io, s.span.path, .{ .mode = .read_write });
             const off = d.geometry.copyOffset(target);
             const split: usize = @intCast(d.geometry.dirLen() - d.geometry.footerLen());
-            try file.writePositionalAll(self.io, d.raw[0..split], off);
+            try file.writePositionalAll(self.io, self.snap[0..split], off);
             try file.sync(self.io);
             std.debug.print("cyclone-d: CYCLONE_INSERT_FAULT=crash_in_sync: ending before the footer of copy {t}\n", .{target});
             std.process.exit(137);
         }
-        try writeDirectory(self.io, s, d, target);
-        o.synced_pos = @intCast(d.header().write_pos);
-        o.syncs += 1;
+        if (sync_pause) |p| insert.pauseWhile(self.io, p, "directory write");
+        const snap = self.snap[0..d.raw.len];
+        if (self.opts.insert.fault == .sync_live_directory) {
+            // The control: what the stores since the copy changed, too.
+            o.live.lock.lockUncancelable(self.io);
+            @memcpy(snap, d.raw);
+            o.live.lock.unlock(self.io);
+        }
+        try Directory.writeRaw(d.geometry, snap, self.io, file, target);
+        // `source` is read only by syncs, under `sync_lock`.
+        d.source = target;
+        o.synced(self.io, pos);
     }
 
     pub fn stats(self: *Store, s: *Stripe) ?struct { syncs: u64, failed: ?anyerror } {
         const o = self.owned.get(s) orelse return null;
-        return .{ .syncs = o.syncs, .failed = o.failed };
+        const st = o.get(self.io);
+        return .{ .syncs = st.syncs, .failed = st.failed };
     }
 };
 

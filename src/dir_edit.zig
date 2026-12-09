@@ -425,11 +425,17 @@ pub const Directory = struct {
     /// are on the device) the footer, so a copy with a matching footer is
     /// whole. `file` must be the span, open for writing.
     pub fn write(self: *const Directory, io: Io, file: Io.File, target: Copy) !void {
-        const off = self.geometry.copyOffset(target);
-        const split = self.footerStart();
-        try file.writePositionalAll(io, self.raw[0..split], off);
+        try writeRaw(self.geometry, self.raw, io, file, target);
+    }
+
+    /// `write` for a copy of a directory's bytes (`raw`, `dirLen` long),
+    /// as ATS's `CacheSync` writes the copy it took.
+    pub fn writeRaw(g: Geometry, raw: []const u8, io: Io, file: Io.File, target: Copy) !void {
+        const off = g.copyOffset(target);
+        const split: usize = @intCast(g.dirLen() - g.footerLen());
+        try file.writePositionalAll(io, raw[0..split], off);
         try file.sync(io);
-        try file.writePositionalAll(io, self.raw[split..], off + split);
+        try file.writePositionalAll(io, raw[split..], off + split);
         try file.sync(io);
     }
 };

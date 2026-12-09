@@ -75,6 +75,9 @@ pub const Fault = enum {
     /// cyclone-d: `agg_pos` not moved before a buffer is written, so a
     /// reader overlapping the write passes its check (check 19's control).
     no_write_limit,
+    /// cyclone-d: a periodic sync writes the directory as it is when the
+    /// write starts, not the copy it took (check 18's control).
+    sync_live_directory,
 };
 
 /// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a
@@ -261,6 +264,9 @@ pub const Writer = struct {
     gpa: std.mem.Allocator,
     io: Io,
     opts: Options,
+    /// Whether `reserve` checks the next sync's copy. cyclone-d's store
+    /// checks that as it syncs, where a sync may be under way.
+    check_sync_target: bool = true,
     /// Each allocated on its own, so pointers to it stay valid.
     stripes: std.AutoArrayHashMapUnmanaged(*Stripe, *StripeWrite) = .empty,
     /// What `reserve` has accepted so far, by stripe.
@@ -287,7 +293,7 @@ pub const Writer = struct {
     /// evacuate those; this does not). Records them only when all hold.
     pub fn reserve(self: *Writer, s: *Stripe, dir: *const Directory, pieces: []const Piece) !void {
         const h = dir.header();
-        _ = try dir.syncTarget();
+        if (self.check_sync_target) _ = try dir.syncTarget();
         const g = s.geometry;
         const end = g.skip + g.len;
         const lap = end - g.start;

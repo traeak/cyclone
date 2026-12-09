@@ -657,7 +657,7 @@ EOF
   if [ -n "${ATS_PREFIX:-}" ]; then
     out=$("$(dirname "$0")/check-crash.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
     echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
-    check "cyclone-d crashes (before a sync, after one, inside one)" "0 problems" "$(echo "$out" | tail -1)"
+    check "cyclone-d crashes (before a sync, after one, inside one, during one)" "0 problems" "$(echo "$out" | tail -1)"
   else
     echo "skip  cyclone-d crashes (needs ATS_PREFIX)"
   fi

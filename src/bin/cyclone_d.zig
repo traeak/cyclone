@@ -193,6 +193,12 @@ pub fn main(init: std.process.Init) !void {
         cyclone.insert.write_pause = p;
         std.debug.print("cyclone-d: warning: CYCLONE_WRITE_PAUSE={s}: a test hook\n", .{p});
     }
+    // For check 18 only: a sync waits, before writing its copy, while this
+    // file exists (store.sync_pause).
+    if (init.environ_map.get("CYCLONE_SYNC_PAUSE")) |p| {
+        cyclone.store.sync_pause = p;
+        std.debug.print("cyclone-d: warning: CYCLONE_SYNC_PAUSE={s}: a test hook\n", .{p});
+    }
     // For check 19 only: pause:PATH or unchecked:PATH (object.read_fault).
     if (init.environ_map.get("CYCLONE_READ_FAULT")) |f| {
         const colon = std.mem.indexOfScalar(u8, f, ':') orelse cli.fatal("CYCLONE_READ_FAULT: want pause:PATH or unchecked:PATH", .{});

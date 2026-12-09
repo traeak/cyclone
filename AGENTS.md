@@ -26,7 +26,9 @@ in; docs/format.md is the on-disk format with ATS source references.
   Doc read without that check may be the writer's new bytes. The writer
   takes the lock only to change the directory (`Writer.flush` moves
   `agg_pos` before writing, as ATS does). Stores are one at a time
-  (`Store.lock`). The offline tools take no locks: with no writer, the
+  (`Store.lock`); a sync copies the directory under that lock and writes
+  the copy under `Store.sync_lock`, taken after it and never waiting for
+  it. The offline tools take no locks: with no writer, the
   lock is never used.
 - **ATS master is the reference.** The source is at `../trafficserver`. When
   porting behaviour, port what ATS actually does, quirks included, and name

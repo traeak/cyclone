@@ -205,7 +205,11 @@ How it writes (`src/store.zig`):
   once requests have ended, and before a store would take the space written since the last
   write past a lap less 20 MB, beyond which ATS's recovery could no longer
   account for it. After a crash, recovery drops what was stored since the
-  last sync. Stores wait while a directory is written.
+  last sync. A periodic sync copies the directory under the store lock
+  and writes the copy while stores go on, as ATS's `CacheSync` does
+  (those stores are in no directory on disk until the next sync); the
+  sync before a lap and the one on stopping are written before anything
+  goes on.
 - A full directory segment fails the stripe (it shows only once a
   buffer's Docs are written), and a restart does not cure it: ATS would
   purge entries there, which is not ported yet.
@@ -260,9 +264,17 @@ but not its footer (fault `crash_in_sync`). Each time, cyclone predicts
 the range ATS's recovery logs and reads with `--recover` what ATS serves;
 ATS serves exactly the stored objects that were synced (none, the first
 five, none: the half-written copy is not used); and cyclone-d restarted on
-another copy of the crashed span serves exactly what ATS serves. Negative
-control: after the first crash, cyclone reading without `--recover` serves
-objects ATS's recovery dropped. A crash here ends the process; what the
+another copy of the crashed span serves exactly what ATS serves. A fourth
+case holds a periodic sync after it took its copy (test hook
+`CYCLONE_SYNC_PAUSE=PATH`) while five more stores go through, lets it
+write, and kills cyclone-d: the five stored before the copy survive and
+the five during it do not. A fifth kills it while the sync is still held,
+its Docs carrying the raised `sync_serial` past a directory on disk with
+the old one: none survives. Negative controls: after the first crash,
+cyclone reading without `--recover` serves objects ATS's recovery
+dropped; with the sync writing the live directory instead of the copy
+taken (`CYCLONE_INSERT_FAULT=sync_live_directory`), ATS serves the five
+stored during the sync. A crash here ends the process; what the
 kernel had not yet written to the device survives it, so power loss is
 not covered.
 
