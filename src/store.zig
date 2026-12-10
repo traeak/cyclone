@@ -195,11 +195,17 @@ pub const Store = struct {
     /// a GET of `url_text` with fields `request` after Host. A URL cached
     /// already gets it as an alternate, as ATS's writer adds one
     /// (`insert.planStore`). `now` is the request and response time
-    /// recorded, and the time selection ages alternates at.
-    pub fn put(self: *Store, arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, request: []const http.Field, sel: @import("select.zig").Config, now: i64) !Stored {
+    /// recorded, and the time selection ages alternates at. With
+    /// `headers_only`, `raw` is a response head alone: new headers for the
+    /// cached alternate the request selects, as ATS writes them after a
+    /// 304 (`insert.planHeaders`).
+    pub fn put(self: *Store, arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, request: []const http.Field, sel: @import("select.zig").Config, now: i64, headers_only: bool) !Stored {
         const key = url_mod.cacheKey(url_text, .md5, .{}) catch return error.BadUrl;
-        const built = try response.alternateFor(arena, url_text, raw, request, now);
-        if (built.body.len == 0) return error.EmptyBody;
+        const built = if (headers_only)
+            try response.alternateForHead(arena, url_text, raw, request, now)
+        else
+            try response.alternateFor(arena, url_text, raw, request, now);
+        if (!headers_only and built.body.len == 0) return error.EmptyBody;
         const earliest = insert.randomEarliestKey(self.io, key);
 
         self.lock.lockUncancelable(self.io);
@@ -213,7 +219,11 @@ pub const Store = struct {
         // Checks first, changing nothing.
         const probe = try self.cache.probe(arena, s, &key);
         if (probe.chain_error != null) return error.CorruptChain;
-        const plan = try insert.planStore(arena, self.cache, s, probe, key, earliest, built.alt, built.body, self.opts.insert, .{ .update = self.opts.update, .select = sel, .now = now });
+        const so: insert.StoreOptions = .{ .update = self.opts.update, .select = sel, .now = now };
+        const plan = if (headers_only)
+            try insert.planHeaders(arena, self.cache, s, probe, key, earliest, built.alt, self.opts.insert, so)
+        else
+            try insert.planStore(arena, self.cache, s, probe, key, earliest, built.alt, built.body, self.opts.insert, so);
         var synced_first = false;
         self.writer.forget(s);
         try self.writer.reserve(s, d, plan.pieces);

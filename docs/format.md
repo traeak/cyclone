@@ -702,18 +702,17 @@ client's request before the cache sees it (`normalize_ae`, 1 by default):
 ATS stores that request, so in the fixture `/vary/1`'s `br` and
 `identity` requests share one alternate, stored without Accept-Encoding.
 The kept alternates are encoded again (see "Writing alternates"), not
-copied. Not ported: header-only updates after a 304 (`total_len` 0,
-fragment offsets kept) and alternate deletes, and the vector rewrite a
-read does when an alternate's body is missing (`openReadStartEarliest`),
-which only a reader triggers.
+copied. Header-only updates after a 304 are below. Not ported: alternate
+deletes, and the vector rewrite a read does when an alternate's body is
+missing (`openReadStartEarliest`), which only a reader triggers.
 
 From the source only, not reached by a check: the moved entry skipped
 when the old head is no longer valid (a wrap overwrote it during the
 run), `overwrite` falling back to an insert when the old head's entry was
 cleaned or purged meanwhile, a tag collision passed over while looking
 for the cached head, a head that does not decode (refused, as ATS fails
-the write), and an old head with `total_len` 0 (left by a 304 update),
-which counts as holding a body. One difference: `cyc-insert` reads every
+the write). (An old head with `total_len` 0, left by a 304 update, counts
+as holding a body; check 22 reaches it.) One difference: `cyc-insert` reads every
 cached vector before it writes anything, so in a run of several objects,
 one whose old head an earlier object of the same run overwrites keeps
 its other alternates, where ATS, reading the vector only when it starts
@@ -738,6 +737,77 @@ after a restart. `cyclone-d --writable` storing the same response with a
 `PUT` gives a copy ATS serves too. Negative controls: without the moved
 entry, the object differs and ATS no longer serves that alternate; with
 `--max-alts 5` against ATS's 2, the object differs.
+
+### New headers after a 304 (header-only update)
+
+When ATS revalidates an alternate and the origin answers 304, the
+transaction merges the 304's fields into the cached response
+(`HttpTransact::merge_and_update_headers_for_cache_update`: the stored
+request becomes the one sent to the origin, Age, ETag and Expires are
+dropped unless the 304 has them, the 304's fields replace or join the
+cached ones but Content-Length, Transfer-Encoding, Set-Cookie,
+Content-Type, Warning, hop-by-hop fields and those its Connection field
+names, and a 304 without a Date gets the request time). Then `HttpSM::issue_cache_update` hands the
+cache the merged alternate (`set_http_info`) and closes the write with no
+data: `updateVector` with `f.update` set and `total_len` 0.
+
+- **The alternate.** It takes the place of the one the client's request
+  read (`update_key`, found by object key, so nothing is evicted at
+  `max_alts`), with the new headers and times, the old object key and
+  size (`set_http_info`) and the old fragment offsets
+  (`copy_frag_offsets_from`). No data is written.
+- **A resident body.** `move_resident_alt` is not cleared, even when the
+  updated alternate is the one whose body the old head holds (`total_len`
+  is 0). That body is copied into the new head when under
+  `alt_rewrite_max_size` (`rewrite_resident_alt`, allowed for a
+  header-only update as for a body in fragments), else its entry moves to
+  its own key, as above.
+- **The new head.** The whole vector, with the rewritten body, or alone:
+  keyed `prev_CacheKey(earliest_key)`, with `total_len` 0. Such a head
+  satisfies `single_fragment`, so the next update treats it as holding an
+  empty body: copied (it is under 4096), or, when the next write is a new
+  alternate small enough to ride in its own head, its entry moved.
+- **Empty objects.** New headers saying the body is empty (Content-Length
+  0, or not a number, or a 204) make ATS write an empty Doc
+  (`f.allow_empty_doc`) instead; cyclone refuses them.
+
+cyclone takes the merged head, not the 304: the merge is the
+transaction's, and a proxy in front of `cyclone-d` does it (PLAN.md,
+Phase 4). `cyc-insert --headers-only` and `cyclone-d`'s `PATCH
+/v1/object` take a response head alone and update the alternate the
+stored request selects (`planHeaders` in `src/insert.zig`); a URL not
+cached, or no alternate selected, is refused, as ATS would not have
+opened the update.
+
+ATS's vector after the update is longer than cyclone's encoding of the
+same headers: 272 bytes in check 22's first case, with every field of
+both alternates decoding the same. `HdrHeap::marshal` copies a heap as it
+is, dead objects included (see "Writing alternates"), and the merge
+leaves some (replaced values, the request set anew); which ones make up
+those bytes was not traced. When the difference crosses a size unit,
+ATS's head entry records a larger approximate size than cyclone's; each
+is right for its own Doc. If it ever moved a later Doc in a multi-step
+case, offsets would differ from there on: not a fault of either side.
+
+Verified by `tools/fixture/check-revalidate.sh` (check 22) against ATS
+master: on copies of the wrapped fixture, ATS caches `/rev/N` (as `/alts/N`,
+with an ETag the origin answers 304 to and an `X-Rev` field it counts
+up), then revalidates on one copy while `cyc-insert --headers-only` stores
+ATS's merged head (with its times, request fields and head key) on the
+other, step after step. In four cases (a small resident body rewritten; a
+large one moved, then updated again over the vector-only head; a body in
+fragments, then a new alternate over that head; another alternate's
+resident body kept at `max_alts` 2) the object is ATS's after every step,
+as check 21 compares it, but a head entry's approximate size, compared
+with its own Doc's. ATS's own copy shows a header-only update each time
+(the head moved; the alternate's key, size and offsets kept; a new
+`X-Rev`), `cyc-doc` reads every alternate of it whole, and ATS serves
+cyclone's copy as its own (status, body, `X-Rev`) with the origin
+stopped. `cyclone-d`'s `PATCH` gives a copy ATS serves too. A URL not
+cached, a request selecting no alternate, empty headers and bytes after
+the head are refused, by `PATCH` (404, 404, 409, 400) and by `cyc-insert`
+(the span unchanged byte for byte). Negative controls: without the moved entry, and with the 304 stored as a whole
+response (its fragments written again), the object differs.
 
 ## Alternates (`HTTPInfo`)
 

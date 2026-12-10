@@ -40,6 +40,15 @@ const usage =
     \\when there are --max-alts already. The other alternates stay as they
     \\are. --replace instead removes the cached object first.
     \\
+    \\With --headers-only, each RESPONSE_FILE is a response head alone (status
+    \\line, fields, empty line): new headers for the alternate of a cached URL
+    \\the stored request selects, as ATS writes them after a revalidation
+    \\answered 304. Its body stays as cached; only a new head Doc is written.
+    \\The head given is stored as is: merging the 304's fields into the cached
+    \\response, as ATS's HttpTransact does, is the caller's. Refused: a URL not
+    \\cached, a request that selects no alternate, and headers saying the body
+    \\is empty (Content-Length 0, or 204), which ATS writes another way.
+    \\
     \\Output is one line per object:
     \\  KEY  STRIPE  inserted: DOCS docs, BYTES bytes  URL
     \\then one line per stripe written.
@@ -57,6 +66,7 @@ const usage =
     \\  --response-time SECONDS
     \\                      the response received time, when not --time's
     \\  --replace           remove a cached object for the URL first, as cyc-delete does
+    \\  --headers-only      new headers for a cached alternate (see above)
     \\  --max-alts N        proxy.config.cache.limits.http.max_alts (default 5)
     \\  --alt-rewrite-max-size BYTES
     \\                      proxy.config.cache.alt_rewrite_max_size (default 4096)
@@ -68,6 +78,9 @@ const usage =
     \\                      proxy.config.http.cache.targeted_cache_control_headers,
     \\                      in order (repeatable)
     \\  --earliest-key HEX  the first data fragment's key (default: random); only
+    \\                      with one object, for comparing layouts with ATS's
+    \\  --head-key HEX      with --headers-only: the key of a head Doc written as the
+    \\                      vector alone (the earliest key is the one after it); only
     \\                      with one object, for comparing layouts with ATS's
     \\  --dry-run           show what would be written; write nothing
     \\  --shm-prefix NAME   proxy.config.cache.shm.name_prefix, to look for ATS's
@@ -102,6 +115,7 @@ pub fn main(init: std.process.Init) !void {
     var volumes: ?[]const i32 = null;
     var dry_run = false;
     var replace = false;
+    var headers_only = false;
     var shm_prefix: []const u8 = "ats";
     var when: ?i64 = null;
     var response_time: ?i64 = null;
@@ -125,6 +139,8 @@ pub fn main(init: std.process.Init) !void {
             dry_run = true;
         } else if (std.mem.eql(u8, arg, "--replace")) {
             replace = true;
+        } else if (std.mem.eql(u8, arg, "--headers-only")) {
+            headers_only = true;
         } else if (std.mem.eql(u8, arg, "--max-alts")) {
             update.max_alts = std.fmt.parseInt(u32, it.value(arg), 10) catch cli.fatal("--max-alts: not a number", .{});
         } else if (std.mem.eql(u8, arg, "--alt-rewrite-max-size")) {
@@ -144,7 +160,14 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--targeted-cache-control")) {
             try targeted.append(arena, it.value(arg));
         } else if (std.mem.eql(u8, arg, "--earliest-key")) {
+            if (earliest != null) cli.fatal("--earliest-key and --head-key: one or the other", .{});
             earliest = cyclone.CacheKey.parseHex(.md5, it.value(arg)) catch cli.fatal("--earliest-key: not a 32-digit hex key", .{});
+        } else if (std.mem.eql(u8, arg, "--head-key")) {
+            if (earliest != null) cli.fatal("--earliest-key and --head-key: one or the other", .{});
+            const k = cyclone.CacheKey.parseHex(.md5, it.value(arg)) catch cli.fatal("--head-key: not a 32-digit hex key", .{});
+            // `update_document_key`: a vector written alone is keyed with
+            // the key before the write's earliest key.
+            earliest = k.next();
         } else if (std.mem.eql(u8, arg, "--request-header")) {
             const text = it.value(arg);
             const colon = std.mem.indexOfScalar(u8, text, ':') orelse cli.fatal("--request-header: expected 'NAME: VALUE'", .{});
@@ -158,7 +181,8 @@ pub fn main(init: std.process.Init) !void {
     if (common.spans.items.len == 0) cli.fatal("no --span given\n\n{s}", .{usage});
     if (positional.items.len == 0 or positional.items.len % 2 != 0) cli.fatal("expected URL RESPONSE_FILE pairs\n\n{s}", .{usage});
     if (common.hash_type != .md5) cli.fatal("only MD5 cache keys are supported: the alternate layout of FIPS builds is unverified", .{});
-    if (earliest != null and positional.items.len != 2) cli.fatal("--earliest-key needs exactly one object", .{});
+    if (earliest != null and positional.items.len != 2) cli.fatal("--earliest-key and --head-key need exactly one object", .{});
+    if (headers_only and replace) cli.fatal("--headers-only and --replace: an update needs the cached object", .{});
     opts.marshal.targeted_cache_control = targeted.items;
     // Only for the negative controls of tools/fixture/check-insert.sh.
     if (init.environ_map.get("CYCLONE_INSERT_FAULT")) |f| {
@@ -174,16 +198,21 @@ pub fn main(init: std.process.Init) !void {
         in.key = cyclone.url.cacheKey(in.url, .md5, .{}) catch cli.fatal("{s}: not a URL that parses", .{in.url});
         for (inputs[0..i]) |*prev| if (prev.key.eql(&in.key)) cli.fatal("{s}: the same cache key as {s}", .{ in.url, prev.url });
         const raw = Io.Dir.cwd().readFileAlloc(io, in.path, arena, .unlimited) catch |err| cli.fatal("{s}: {s}", .{ in.path, @errorName(err) });
-        const alt = cyclone.response.alternateFor(arena, in.url, raw, req_fields.items, now) catch |err| cli.fatal("{s}: {s}", .{ in.path, switch (err) {
+        const parsed = if (headers_only)
+            cyclone.response.alternateForHead(arena, in.url, raw, req_fields.items, now)
+        else
+            cyclone.response.alternateFor(arena, in.url, raw, req_fields.items, now);
+        const alt = parsed catch |err| cli.fatal("{s}: {s}", .{ in.path, switch (err) {
             error.NoHeaderEnd => "no empty line after the header fields",
             error.BadStatusLine => "not an HTTP/1.x status line",
             error.BadField => "a header field without a colon, or folded",
             error.Chunked => "chunked bodies are not supported; give the body as is",
             error.LengthMismatch => "Content-Length does not match the body",
             error.PathParams => "URLs with path parameters (;) are not supported",
+            error.BodyGiven => "--headers-only: bytes after the response head",
             else => @errorName(err),
         } });
-        if (alt.body.len == 0) cli.fatal("{s}: empty body: ATS does not cache an object without one", .{in.path});
+        if (!headers_only and alt.body.len == 0) cli.fatal("{s}: empty body: ATS does not cache an object without one", .{in.path});
         in.alt = alt.alt;
         if (response_time) |t| in.alt.response_received_time = t;
         in.body = alt.body;
@@ -220,8 +249,11 @@ pub fn main(init: std.process.Init) !void {
     for (inputs) |*in| {
         const ref = cache.home(&in.key);
         in.stripe = try cache.stripe(ref.span_index, ref.block_index);
-        in.refused = prepare(arena, &cache, &deleter, &writer, in, replace, opts, .{ .update = update, .now = now }) catch |err| switch (err) {
+        in.refused = prepare(arena, &cache, &deleter, &writer, in, replace, headers_only, opts, .{ .update = update, .now = now }) catch |err| switch (err) {
             error.BadVector => "the cached object's head Doc has no alternates that decode (ATS fails such a write)",
+            error.NotCached => "not cached: new headers need the cached object (ATS fails such an update)",
+            error.NoAlternate => "the stored request selects none of the cached alternates",
+            error.EmptyObject => "the headers say the body is empty (Content-Length 0, or 204): ATS writes that as an empty Doc, which is not ported",
             error.RunTooLong => "more than the stripe holds less 20 MB in this run (ATS's recovery would clear the run's start)",
             error.PinnedInRange => "a pinned object is in the space this would overwrite; ATS would evacuate it, and this does not",
             error.WouldOverwriteCopyInUse => "the stripe's next sync would overwrite the directory copy in use",
@@ -257,7 +289,10 @@ pub fn main(init: std.process.Init) !void {
         } else {
             var bytes: u64 = 0;
             for (in.plan.pieces) |p| bytes += p.bytes.len;
-            try out.print("{s}: {d} docs, {d} bytes", .{ if (dry_run) "would insert" else "inserted", in.plan.pieces.len, bytes });
+            const verb = if (headers_only)
+                (if (dry_run) "would update headers" else "headers updated")
+            else if (dry_run) "would insert" else "inserted";
+            try out.print("{s}: {d} docs, {d} bytes", .{ verb, in.plan.pieces.len, bytes });
             if (in.plan.update) |u| {
                 try out.print(", alternate {d} of {d}", .{ u.index, u.count });
                 if (u.replaced) |r| try out.print(" (replacing {d})", .{r});
@@ -319,7 +354,7 @@ const cut_short = "no directory was written: ATS starts from the old one, and it
 /// Why an object is refused, or null, changing nothing: whether its URL is
 /// cached (and so to be replaced, with `replace`), and whether its Docs fit
 /// (`Writer.reserve`, which records them when they do).
-fn prepare(arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.delete.Deleter, writer: *insert.Writer, in: *Input, replace: bool, opts: insert.Options, so: insert.StoreOptions) !?[]const u8 {
+fn prepare(arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.delete.Deleter, writer: *insert.Writer, in: *Input, replace: bool, headers_only: bool, opts: insert.Options, so: insert.StoreOptions) !?[]const u8 {
     const s = in.stripe;
     if (s.chosen == null) return error.NoUsableDirectory;
     const probe = try cache.probe(arena, s, &in.key);
@@ -330,6 +365,8 @@ fn prepare(arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.de
             in.replacing = true;
         };
         in.plan = try insert.plan(arena, in.key, in.earliest, try insert.normalizeRequest(arena, in.alt, so.select), in.body, opts);
+    } else if (headers_only) {
+        in.plan = try insert.planHeaders(arena, cache, s, probe, in.key, in.earliest, in.alt, opts, so);
     } else {
         in.plan = try insert.planStore(arena, cache, s, probe, in.key, in.earliest, in.alt, in.body, opts, so);
     }

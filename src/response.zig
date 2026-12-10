@@ -12,8 +12,18 @@ pub const Built = struct { alt: http.Alternate, body: []const u8 };
 /// response's body. `extra` are request fields after Host; `now` is both
 /// request and response time.
 pub fn alternateFor(arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, extra: []const http.Field, now: i64) !Built {
-    const resp = try parseResponse(arena, raw);
+    return build(arena, url_text, try parseResponse(arena, raw, false), extra, now);
+}
 
+/// As `alternateFor`, for `raw` a response head alone (status line, fields,
+/// empty line): the new headers of a header-only update, whose
+/// Content-Length describes the body cached already. Anything after the
+/// head is refused (`error.BodyGiven`).
+pub fn alternateForHead(arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, extra: []const http.Field, now: i64) !Built {
+    return build(arena, url_text, try parseResponse(arena, raw, true), extra, now);
+}
+
+fn build(arena: std.mem.Allocator, url_text: []const u8, resp: Response, extra: []const http.Field, now: i64) !Built {
     const u = url.Url.parse(url_text) catch return error.BadUrl;
     if (u.hasPathParams()) return error.PathParams;
     const hu = try requestUrl(arena, url_text, u);
@@ -74,7 +84,7 @@ fn requestUrl(arena: std.mem.Allocator, text: []const u8, u: url.Url) !http.Url 
 const Response = struct { header: http.Header, body: []const u8 };
 
 /// A raw HTTP/1.x response: status line, fields, empty line, body.
-fn parseResponse(arena: std.mem.Allocator, raw: []const u8) !Response {
+fn parseResponse(arena: std.mem.Allocator, raw: []const u8, head_only: bool) !Response {
     const crlf = std.mem.indexOf(u8, raw, "\r\n\r\n");
     const lf = std.mem.indexOf(u8, raw, "\n\n");
     const head_end, const body_at = if (crlf != null and (lf == null or crlf.? < lf.?))
@@ -106,7 +116,9 @@ fn parseResponse(arena: std.mem.Allocator, raw: []const u8) !Response {
         try fields.append(arena, .{ .name = name, .value = value });
     }
     const body = raw[body_at..];
-    if (content_length) |n| if (n != body.len) return error.LengthMismatch;
+    if (head_only) {
+        if (body.len != 0) return error.BodyGiven;
+    } else if (content_length) |n| if (n != body.len) return error.LengthMismatch;
     return .{
         .header = .{
             .polarity = .response,

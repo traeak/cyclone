@@ -145,10 +145,17 @@ pub const Service = struct {
     /// a GET of `url_text` (provisional: the body comes whole, not
     /// streamed). Answers 201 with where it went, 400 for a response or URL
     /// it cannot store, 409 for one refused without any change, 503 once
-    /// the stripe has failed, 405 when read-only.
-    pub fn put(svc: *Service, arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, request: []const Field, now: i64) !Response {
+    /// the stripe has failed, 405 when read-only. With `headers_only`,
+    /// `raw` is a response head alone: new headers for the cached
+    /// alternate the request selects (`Store.put`); 200, or 404 when the
+    /// URL is not cached or no alternate is selected.
+    pub fn put(svc: *Service, arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, request: []const Field, now: i64, headers_only: bool) !Response {
         const st = svc.store orelse return jsonError(arena, 405, "read-only: start cyclone-d with --writable to store objects", .{});
-        const r = st.put(arena, url_text, raw, request, svc.select_config, now) catch |err| return switch (err) {
+        const r = st.put(arena, url_text, raw, request, svc.select_config, now, headers_only) catch |err| return switch (err) {
+            error.NotCached => jsonError(arena, 404, "not cached: new headers need the cached object (ATS fails such an update)", .{}),
+            error.NoAlternate => jsonError(arena, 404, "the request selects none of the cached alternates", .{}),
+            error.EmptyObject => jsonError(arena, 409, "refused: the headers say the body is empty (Content-Length 0, or 204); ATS writes that as an empty Doc, which is not ported", .{}),
+            error.BodyGiven => jsonError(arena, 400, "a PATCH takes a response head alone: bytes after it", .{}),
             error.BadVector => jsonError(arena, 409, "refused: the cached object's head Doc has no alternates that decode (ATS fails such a write)", .{}),
             error.BadUrl => jsonError(arena, 400, "not a URL that parses", .{}),
             error.NoHeaderEnd => jsonError(arena, 400, "no empty line after the response's header fields", .{}),
@@ -169,7 +176,7 @@ pub const Service = struct {
         };
         var key_buf: [64]u8 = undefined;
         const key_hex = try std.fmt.bufPrint(&key_buf, "{f}", .{r.key});
-        return json(arena, 201, .{
+        return json(arena, if (headers_only) 200 else 201, .{
             .key = key_hex,
             .stripe = try std.fmt.allocPrint(arena, "{d}:{d}", .{ r.span_index, r.block_index }),
             .docs = r.docs,

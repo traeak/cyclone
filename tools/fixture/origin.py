@@ -16,15 +16,20 @@ checked against body_for().
                the size: s 1500 bytes (under alt_rewrite_max_size), m 6000
                (one fragment, over it), l 3 MB and up (several fragments),
                anything else 1200
+  /rev/N       as /alts/N, with an ETag and an X-Rev field counting the
+               origin's responses; a request whose If-None-Match names the
+               ETag gets a 304 (with Date, ETag, Cache-Control, Vary and
+               X-Rev), which ATS turns into a header-only update
   /query?...   same path, the query makes the key differ
 
-/small/ and /large/ responses carry an ETag: the first 16 hex digits of
+/small/, /large/ and /rev/ responses carry an ETag: the first 16 hex digits of
 the body's SHA-256, quoted.
 
 usage: origin.py PORT
 """
 
 import hashlib
+import itertools
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -37,7 +42,7 @@ def first_language(selector):
 def body_len(path, selector=""):
     kind, _, n = path.strip("/").partition("/")
     n = int(n) if n.isdigit() else 0
-    if kind == "alts":
+    if kind in ("alts", "rev"):
         return {"s": 1500, "m": 6000, "l": 3 * 1024 * 1024 + n * 4099}.get(first_language(selector), 1200)
     if kind == "small":
         return (n * 1373) % 20000 + 1
@@ -60,12 +65,17 @@ def body_for(path_and_query, selector=""):
     return bytes(out[:length])
 
 
+# X-Rev values for /rev/: each response a new one.
+revisions = itertools.count(1)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
         vary = self.path.startswith("/vary/")
-        lang = self.path.startswith(("/lang/", "/alts/"))
+        lang = self.path.startswith(("/lang/", "/alts/", "/rev/"))
+        rev = self.path.startswith("/rev/")
         if vary:
             selector = self.headers.get("Accept-Encoding", "")
         elif lang:
@@ -73,13 +83,24 @@ class Handler(BaseHTTPRequestHandler):
         else:
             selector = ""
         body = body_for(self.path, selector)
+        etag = '"%s"' % hashlib.sha256(body).hexdigest()[:16]
+        if rev and self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Vary", "Accept-Language")
+            self.send_header("X-Rev", str(next(revisions)))
+            self.end_headers()
+            return
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "public, max-age=86400")
         self.send_header("Last-Modified", "Mon, 05 Oct 2026 12:00:00 GMT")
-        if self.path.startswith(("/small/", "/large/")):
-            self.send_header("ETag", '"%s"' % hashlib.sha256(body).hexdigest()[:16])
+        if self.path.startswith(("/small/", "/large/", "/rev/")):
+            self.send_header("ETag", etag)
+        if rev:
+            self.send_header("X-Rev", str(next(revisions)))
         if vary:
             self.send_header("Vary", "Accept-Encoding")
             self.send_header("X-Encoding", selector or "none")

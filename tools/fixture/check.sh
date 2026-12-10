@@ -699,6 +699,21 @@ EOF
   else
     echo "skip  alternates added to a cached object (needs ATS_PREFIX)"
   fi
+
+  # 22. New headers for a cached alternate after a revalidation answered
+  #     304 (check-revalidate.sh): cyc-insert --headers-only writes the
+  #     head ATS's header-only update writes (resident bodies rewritten or
+  #     moved, fragment offsets kept, nothing evicted), step after step,
+  #     and ATS serves cyclone's copy as its own, X-Rev included;
+  #     cyclone-d's PATCH does the same. Negative controls: no moved
+  #     entry, and the 304 stored as a whole response. Needs ATS.
+  if [ -n "${ATS_PREFIX:-}" ]; then
+    out=$("$(dirname "$0")/check-revalidate.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+    echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+    check "new headers for a cached alternate as ATS writes them after a 304 (4 cases)" "0 problems" "$(echo "$out" | tail -1)"
+  else
+    echo "skip  new headers after a 304 (needs ATS_PREFIX)"
+  fi
 else
   echo "skip  wrapped stripe (no $wfix; tools/fixture/make-fixture.sh ATS_PREFIX $wfix wrapped)"
 fi

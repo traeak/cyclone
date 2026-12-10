@@ -23,7 +23,7 @@ It takes the same span options as the tools (`--span`, `--seed`, `--skip`,
 | `--disk-directories` | read directories from the spans for each lookup instead of loading them at startup |
 | `--shutdown-timeout S` | on SIGTERM or SIGINT, how long requests in flight may take to finish (default 10) |
 | `--access-log` | one line per request on stderr: method, target, status, bytes, time |
-| `--writable` | store objects (`PUT`); see "Storing objects" |
+| `--writable` | store objects (`PUT`) and new headers (`PATCH`); see "Storing objects" |
 | `--max-put BYTES` | the longest `PUT` body taken (default 64 MiB); longer gets 413 |
 | `--max-alts N` | with `--writable`, `proxy.config.cache.limits.http.max_alts` (default 5): alternates a URL keeps before the oldest is evicted |
 | `--alt-rewrite-max-size BYTES` | with `--writable`, `proxy.config.cache.alt_rewrite_max_size` (default 4096) |
@@ -198,6 +198,19 @@ it cannot store; 409 for one refused without any change (a pinned object
 in the way, a Doc over 4 MB, more than a lap, a cached head whose vector
 does not decode); 503 once a write to the stripe has failed; 405 without
 `--writable`. A store is readable as soon as its `PUT` returns.
+
+`PATCH /v1/object` with the same parameters takes a response head alone
+(status line, fields, empty line; bytes after it are refused, 400): new
+headers for the cached alternate the `req-header` fields select, written
+as ATS writes them after a revalidation answered 304 (docs/format.md, "New
+headers after a 304"): the body stays where it is, a small one riding in
+the old head is copied into the new head, a larger one keeps its entry
+under its own key. The head given is the merged one; merging the 304 into
+the cached response is the caller's, as it is ATS's transaction's. The
+answer is 200 with the same fields as a `PUT`'s; 404 when the URL is not
+cached or no alternate is selected; 409 for headers that say the body is
+empty (Content-Length 0, or a 204), which ATS writes as an empty Doc
+instead.
 
 How it writes (`src/store.zig`):
 

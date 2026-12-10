@@ -135,7 +135,11 @@ directory to its other copy as `cyc-delete` writes it. Docs reach the device
 before any directory points at them. A URL cached already gets a new
 alternate, as ATS adds one: replacing the alternate the stored request
 selects, or added at the end, the oldest evicted beyond `--max-alts`
-(`--replace` removes the cached object first instead). It refuses an empty
+(`--replace` removes the cached object first instead). With
+`--headers-only`, the file is a response head alone: new headers for the
+cached alternate the request selects, as ATS writes them after a
+revalidation answered 304 (the body stays; merging the 304 into the cached
+response is the caller's). It refuses an empty
 body, more than a stripe holds less 20 MB in one run, and writing over a
 pinned object (ATS would evacuate it; cyclone does not). Like ATS, it writes over a stripe's oldest objects and wraps at its
 end; the objects overwritten are lost. The
@@ -164,7 +168,7 @@ The alternate is chosen from the request's own header fields, so a proxy can
 pass its client's Accept-Encoding and the like through. It stops gracefully on
 SIGTERM. With `--writable` it also stores objects: `PUT /v1/object?url=U`
 with a whole HTTP/1.x response as the body (and `&req-header=NAME:VALUE`
-for the stored request's fields), written as `cyc-insert` writes it, readable as soon as the `PUT` returns, and the directories written back
+for the stored request's fields), written as `cyc-insert` writes it, readable as soon as the `PUT` returns; `PATCH` with a response head alone writes new headers for a cached alternate (`cyc-insert --headers-only`); and the directories written back
 every 60 seconds and on SIGTERM. See [docs/service.md](docs/service.md) for the options, every route,
 and its limits.
 
@@ -184,7 +188,7 @@ source:
   in front of a test origin, fills two small spans with known objects
   (several fragments, Vary alternates, ETags), records what ATS logged and
   served, and stops it cleanly. A second fixture has one stripe that has
-  wrapped. `tools/fixture/check.sh` then runs 21 checks of
+  wrapped. `tools/fixture/check.sh` then runs 22 checks of
   the tools and `cyclone-d` against that fixture, comparing them with ATS's
   logs and responses and with the bodies the origin sent.
 - **ATS reading what cyclone wrote.** For `cyc-delete`, the real ATS is

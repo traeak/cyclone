@@ -86,11 +86,11 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
 
     var resp: service.Response = undefined;
     var reuse = keep_alive;
-    if (method == .PUT) {
-        resp = try put(svc, io, arena, target, request, body_buffer, options, &reuse);
+    if (method == .PUT or method == .PATCH) {
+        resp = try put(svc, io, arena, target, request, body_buffer, options, method == .PATCH, &reuse);
     } else if (method != .GET and method != .HEAD) {
-        resp = try plain(arena, 405, "only GET, HEAD and PUT\n");
-        resp.fields = &.{.{ .name = "Allow", .value = "GET, HEAD, PUT" }};
+        resp = try plain(arena, 405, "only GET, HEAD, PUT and PATCH\n");
+        resp.fields = &.{.{ .name = "Allow", .value = "GET, HEAD, PUT, PATCH" }};
         // The body, if any, is not read.
         reuse = false;
     } else switch (try route(arena, target, request)) {
@@ -109,8 +109,10 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
 }
 
 /// PUT /v1/object?url=U[&req-header=NAME:VALUE...] with a whole HTTP/1.x
-/// response as the body. `reuse` is cleared when the body is left unread.
-fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const u8, request: *std.http.Server.Request, body_buffer: []u8, options: Options, reuse: *bool) !service.Response {
+/// response as the body; PATCH (`headers_only`) the same with a response
+/// head alone, new headers for a cached alternate. `reuse` is cleared when
+/// the body is left unread.
+fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const u8, request: *std.http.Server.Request, body_buffer: []u8, options: Options, headers_only: bool, reuse: *bool) !service.Response {
     const q = std.mem.indexOfScalar(u8, target, '?');
     const path = target[0 .. q orelse target.len];
     const query = if (q) |i| target[i + 1 ..] else "";
@@ -135,11 +137,11 @@ fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const 
     }
     if (svc.store == null) {
         reuse.* = false;
-        return svc.put(arena, url.?, "", fields.items, 0);
+        return svc.put(arena, url.?, "", fields.items, 0, headers_only);
     }
     const n = request.head.content_length orelse {
         reuse.* = false;
-        return plain(arena, 411, "a PUT needs a Content-Length\n");
+        return plain(arena, 411, "a PUT or PATCH needs a Content-Length\n");
     };
     if (n > options.max_put) {
         reuse.* = false;
@@ -147,7 +149,7 @@ fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const 
     }
     const reader = request.readerExpectContinue(body_buffer) catch return error.WriteFailed;
     const raw = try reader.readAlloc(arena, @intCast(n));
-    return svc.put(arena, url.?, raw, fields.items, Io.Clock.real.now(io).toSeconds());
+    return svc.put(arena, url.?, raw, fields.items, Io.Clock.real.now(io).toSeconds(), headers_only);
 }
 
 const help =
@@ -162,6 +164,10 @@ const help =
     \\  PUT /v1/object?url=U      [&req-header=NAME:VALUE]...    (--writable)
     \\                            body: a whole HTTP/1.x response; a URL cached
     \\                            already gets it as an alternate, as ATS adds one
+    \\  PATCH /v1/object?url=U    [&req-header=NAME:VALUE]...    (--writable)
+    \\                            body: a response head alone: new headers for the
+    \\                            cached alternate the request selects, as ATS
+    \\                            writes them after a 304 (the merge is the caller's)
     \\
     \\KEY is a cache key in hex; U a cache-key URL, percent-encoded. Without alt,
     \\the alternate is chosen as ATS would for this request's header fields.
