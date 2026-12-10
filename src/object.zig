@@ -53,16 +53,20 @@ pub fn openHead(arena: std.mem.Allocator, cache: *Cache, key: *const CacheKey) !
     // is sent, so a connection holds no copy of it. Whole when the checksum
     // is on, which covers the data (`docReport` checks it).
     const prefix_only = d.len > head_body_in_memory_max and d.checksum == fmt_doc.no_checksum;
+    const fault = cache_mod.read_fault;
+    fault.at(cache.io, .head);
     const read = if (prefix_only)
         doc_mod.readFragmentPrefix(arena, cache.io, s.span.file, cache.config.hash_type, entry.offset, d.prefixLen())
     else
         doc_mod.readFragmentWithin(arena, cache.io, s.span.file, cache.config.hash_type, entry.offset, @min(entry.dir.approxSize(), max_fragment_len));
+    const checked = fault.checks(.head) and fault.checks(.head_read);
     const frag = read catch |err| {
-        if (!dir_mod.stillValid(s, entry.dir, entry.mark)) return null;
+        if (checked and !dir_mod.stillValid(s, entry.dir, entry.mark)) return null;
         return err;
     };
+    fault.at(cache.io, .head_read);
     // Overwritten since the probe: a miss, as `handleReadDone` makes it.
-    if (!dir_mod.stillValid(s, entry.dir, entry.mark)) return null;
+    if (checked and !dir_mod.stillValid(s, entry.dir, entry.mark)) return null;
     var alts: []const http.Alternate = &.{};
     if (d.doc_type == .http) {
         if (d.hlen == 0) return error.HttpHeadWithoutHeader;
@@ -294,27 +298,6 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
     };
 }
 
-/// Test hooks for `cyclone-d` (`CYCLONE_READ_FAULT`, check 19): the first
-/// fragment read of the process waits, after its Doc header is checked and
-/// before its data is read, while the file `pause` exists; `unchecked`
-/// skips the check after reading (a negative control).
-pub const ReadFault = struct {
-    pause: ?[]const u8 = null,
-    unchecked: bool = false,
-};
-pub var read_fault: ReadFault = .{};
-var paused: std.atomic.Value(bool) = .init(false);
-
-fn pauseOnce(io: Io, path: []const u8) void {
-    if (paused.swap(true, .acq_rel)) return;
-    std.debug.print("cyclone-d: CYCLONE_READ_FAULT: read paused while {s} exists\n", .{path});
-    for (0..600) |_| {
-        Io.Dir.cwd().access(io, path, .{}) catch break;
-        io.sleep(.fromMilliseconds(100), .awake) catch break;
-    }
-    std.debug.print("cyclone-d: CYCLONE_READ_FAULT: read resumed\n", .{});
-}
-
 /// A pull source for the chain's range of the body: each `read` fills the
 /// caller's buffer from the current fragment, so a transport reads as fast
 /// as it can send (or, for HTTP/2, as far as its flow-control window
@@ -378,12 +361,12 @@ pub const BodyReader = struct {
             .memory => |b| @memcpy(dest[0..n], b),
             .span => |e| {
                 const io = r.cache.io;
-                if (read_fault.pause) |p| pauseOnce(io, p);
+                cache_mod.read_fault.at(io, .body);
                 const got = try e.file.readPositionalAll(io, dest[0..n], e.offset);
                 // Each read, as `handleReadDone` checks each: the writer
                 // may have reached the fragment since it was found.
                 const f = r.chain.fragments[r.frag];
-                if (!read_fault.unchecked and !dir_mod.stillValid(r.head.stripe, f.dir.?, f.mark)) return error.FragmentChanged;
+                if (cache_mod.read_fault.checks(.body) and !dir_mod.stillValid(r.head.stripe, f.dir.?, f.mark)) return error.FragmentChanged;
                 if (got != n) return error.Truncated;
             },
         }

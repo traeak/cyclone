@@ -275,9 +275,14 @@ bytes other than the object's. The same for a body held in its head Doc
 and larger than 64 KB, read from the span as it is sent: the fixture has
 none, so the check stores one (500000 bytes) and stores a whole lap over
 it while its read is paused; cut short, then a miss, and the same
-`unchecked` control. Only the body path is checked this way;
-the same check in the probe and after the head fragment's read has no
-test of its own. Check 17's reads alongside its stores also compare every
+`unchecked` control. The checks before the body are paused the same way
+(`CYCLONE_READ_FAULT=KIND@POINT:PATH`) for the recorded object whose head
+Doc is nearest ahead of `write_pos`, while stores pass that Doc: a lookup
+paused after reading its Doc headers (`probe`) reports the object stale,
+not a hit; a GET paused before the head fragment's read (`head`) is a
+miss; an object report paused after that read (`head_read`) does not find
+it. Negative controls, each check skipped (`unchecked@POINT`): a hit, a
+500 (the writer's bytes read as a Doc), and found. Check 17's reads alongside its stores also compare every
 200 body with the recorded one, and every read cut short with the
 recorded body's first bytes.
 

@@ -212,13 +212,20 @@ pub fn main(init: std.process.Init) !void {
         cyclone.store.sync_pause = p;
         std.debug.print("cyclone-d: warning: CYCLONE_SYNC_PAUSE={s}: a test hook\n", .{p});
     }
-    // For check 19 only: pause:PATH or unchecked:PATH (object.read_fault).
+    // For check 19 only: KIND[@POINT]:PATH, KIND pause or unchecked, POINT
+    // body (the default), probe, head or head_read (cache.read_fault).
     if (init.environ_map.get("CYCLONE_READ_FAULT")) |f| {
-        const colon = std.mem.indexOfScalar(u8, f, ':') orelse cli.fatal("CYCLONE_READ_FAULT: want pause:PATH or unchecked:PATH", .{});
-        const kind = f[0..colon];
+        const colon = std.mem.indexOfScalar(u8, f, ':') orelse cli.fatal("CYCLONE_READ_FAULT: want KIND[@POINT]:PATH", .{});
+        const spec = f[0..colon];
+        const at = std.mem.indexOfScalar(u8, spec, '@');
+        const kind = spec[0 .. at orelse spec.len];
         if (!std.mem.eql(u8, kind, "pause") and !std.mem.eql(u8, kind, "unchecked"))
             cli.fatal("CYCLONE_READ_FAULT: unknown fault '{s}'", .{kind});
-        cyclone.object.read_fault = .{ .pause = f[colon + 1 ..], .unchecked = std.mem.eql(u8, kind, "unchecked") };
+        const point: cyclone.cache.ReadFault.Point = if (at) |i|
+            std.meta.stringToEnum(cyclone.cache.ReadFault.Point, spec[i + 1 ..]) orelse cli.fatal("CYCLONE_READ_FAULT: unknown point '{s}'", .{spec[i + 1 ..]})
+        else
+            .body;
+        cyclone.cache.read_fault = .{ .pause = f[colon + 1 ..], .unchecked = std.mem.eql(u8, kind, "unchecked"), .point = point };
         std.debug.print("cyclone-d: warning: CYCLONE_READ_FAULT={s}: a test hook\n", .{f});
     }
 

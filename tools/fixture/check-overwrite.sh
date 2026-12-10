@@ -34,6 +34,22 @@
 # write_pos has wrapped past it. Cut short, only its own bytes sent, then
 # a miss; the same negative control (unchecked) sends other bytes.
 #
+# Then the checks before the body: a request for the recorded object
+# whose head Doc starts nearest ahead of write_pos paused (KIND@POINT) at
+# each re-check, while stores pass its head Doc, then resumed:
+#   probe      a lookup, after its Doc headers are read and before they
+#              are checked again (Cache.probe): reported stale, not a
+#              hit;
+#   head       a GET, after the probe and before the head fragment is
+#              read (openHead): a miss, though what it read is the
+#              writer's bytes;
+#   head_read  an object report, after the head fragment is read and
+#              before it is checked again: not found. (A GET would miss
+#              anyway: the object's data fragments, written before its
+#              head, are overwritten too.)
+# Negative controls: the same with that check skipped (unchecked@POINT):
+# a hit, anything but a miss, found.
+#
 # Ends with "N problems".
 set -eu
 
@@ -106,6 +122,56 @@ if d.get("found") and d.get("covered") == d.get("object_size") and f:
   fi
   IFS="$(printf '\t')" read -r from to url sha < "$tmp/$1.target"
 }
+# pick_head NAME: the recorded object served whose head Doc starts nearest
+# ahead of write_pos, into $tmp/NAME.target as FROM TO URL SHA; and sets
+# those.
+pick_head() {
+  wp=$(write_pos)
+  while IFS="$(printf '\t')" read -r u sha; do
+    api "/v1/object?url=$(enc "$u")" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+if d.get("found") and d.get("head"):
+    print(d["head_offset"], d["head_offset"] + d["head"]["len"], sys.argv[1], sys.argv[2], sep="\t")
+' "$u" "$sha"
+  done < "$tmp/recorded.sha" | awk -F'\t' -v wp="$wp" '$1 >= wp' | sort -n | head -1 > "$tmp/$1.target"
+  if [ ! -s "$tmp/$1.target" ]; then
+    problem "$1: no recorded head Doc ahead of write_pos $wp"
+    return 1
+  fi
+  IFS="$(printf '\t')" read -r from to url sha < "$tmp/$1.target"
+}
+# again KIND POINT ENDPOINT NAME: cyclone-d paused at POINT (KIND pause or
+# unchecked); a request to /v1/ENDPOINT for pick_head's target, paused
+# there while stores pass its head Doc, then resumed: the answer in
+# $tmp/NAME.out, its status in $tmp/NAME.code.
+again() {
+  rm -f "$tmp/hold"
+  start "$4" CYCLONE_READ_FAULT="$1@$2:$tmp/hold"
+  pick_head "$4" || return 0
+  : > "$tmp/hold"
+  curl -s -o "$tmp/$4.out" -w '%{http_code}' "http://127.0.0.1:$dport/v1/$3?url=$(enc "$url")" > "$tmp/$4.code" 2>/dev/null &
+  get_pid=$!
+  for _ in $(seq 100); do
+    grep -q "read paused at $2" "$tmp/$4.log" && break
+    sleep 0.1
+  done
+  grep -q "read paused at $2" "$tmp/$4.log" || problem "$4: the request did not pause at $2: $(tail -2 "$tmp/$4.log")"
+  stored=0
+  for n in $(seq 1 30); do
+    put "$n"
+    stored=$n
+    now=$(write_pos)
+    [ "$now" -ge "$to" ] && break
+  done
+  [ "$now" -ge "$to" ] || problem "$4: $stored stores did not pass the head Doc ($from to $to; write_pos $now)"
+  rm -f "$tmp/hold"
+  got "$4"
+  echo "$stored" > "$tmp/$4.stored"
+}
+# field FILE NAME: a top-level field of a JSON answer.
+field() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]))' "$1" "$2" 2>/dev/null || echo unreadable; }
+
 # get NAME: GET the target's body in the background, until its read pauses.
 get() {
   curl -s -o "$tmp/$1.body" -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$url")" > "$tmp/$1.code" 2>/dev/null &
@@ -343,6 +409,43 @@ if [ -s "$tmp/head-control.target" ]; then
 fi
 stop
 rm -rf "$tmp/head-control"
+
+# The checks before the body.
+for kind in pause unchecked; do
+  again "$kind" probe lookup "probe-$kind"
+  if [ -s "$tmp/probe-$kind.target" ]; then
+    st=$(field "$tmp/probe-$kind.out" status)
+    if [ "$kind" = pause ]; then
+      if [ "$st" = stale ]; then echo "probe: ${url##*/} looked up while $(cat "$tmp/probe-$kind.stored") stores passed its head Doc (at $from): stale, not a hit"
+      else problem "probe: ${url##*/} looked up while stores passed its head Doc: $st, not stale"; fi
+    elif [ "$st" = hit ]; then echo "control: without the probe's check after reading, ${url##*/} is a hit on overwritten space"
+    else problem "control: without the probe's check after reading, ${url##*/} was $st; the check shows nothing"; fi
+  fi
+  stop
+  rm -rf "${tmp:?}/probe-$kind"
+  again "$kind" head body "head-$kind"
+  if [ -s "$tmp/head-$kind.target" ]; then
+    code=$(cat "$tmp/head-$kind.code" 2>/dev/null || echo none)
+    if [ "$kind" = pause ]; then
+      if [ "$code" = 404 ]; then echo "head: ${url##*/} read while $(cat "$tmp/head-$kind.stored") stores passed its head Doc (at $from): a miss"
+      else problem "head: ${url##*/} read while stores passed its head Doc: status $code, not a miss (404)"; fi
+    elif [ "$code" != 404 ]; then echo "control: without openHead's check after reading (head), ${url##*/} answered $code, not a miss"
+    else problem "control: without openHead's check after reading (head), ${url##*/} was still a miss; the check shows nothing"; fi
+  fi
+  stop
+  rm -rf "${tmp:?}/head-$kind"
+  again "$kind" head_read object "head_read-$kind"
+  if [ -s "$tmp/head_read-$kind.target" ]; then
+    found=$(field "$tmp/head_read-$kind.out" found)
+    if [ "$kind" = pause ]; then
+      if [ "$found" = False ]; then echo "head_read: ${url##*/} reported while $(cat "$tmp/head_read-$kind.stored") stores passed its head Doc (at $from), read before them: not found"
+      else problem "head_read: ${url##*/} reported while stores passed its head Doc: found $found"; fi
+    elif [ "$found" = True ]; then echo "control: without openHead's check after reading (head_read), ${url##*/} is found from overwritten space"
+    else problem "control: without openHead's check after reading (head_read), ${url##*/} found $found; the check shows nothing"; fi
+  fi
+  stop
+  rm -rf "${tmp:?}/head_read-$kind"
+done
 
 echo "$problems problems"
 [ "$problems" = 0 ]

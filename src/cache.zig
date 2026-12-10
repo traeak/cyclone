@@ -12,6 +12,52 @@ const assign = @import("assign.zig");
 const dir = @import("dir.zig");
 const doc = @import("doc.zig");
 
+/// Test hooks for `cyclone-d` (`CYCLONE_READ_FAULT`, check 19): the first
+/// read of the process to reach `point` while the file `pause` exists
+/// waits there until it is removed; `unchecked` also skips the check after
+/// reading at that point (a negative control).
+pub const ReadFault = struct {
+    pause: ?[]const u8 = null,
+    unchecked: bool = false,
+    point: Point = .body,
+
+    pub const Point = enum {
+        /// `BodyReader`: after a data fragment's Doc header is checked,
+        /// before its data is read.
+        body,
+        /// `Cache.probe`: after the candidates' Doc headers are read,
+        /// before they are checked again.
+        probe,
+        /// `openHead`: after the probe, before the head fragment is read.
+        head,
+        /// `openHead`: after the head fragment is read, before it is
+        /// checked again.
+        head_read,
+    };
+
+    /// Waits while the pause file exists, if `p` is the point and no read
+    /// has paused yet.
+    pub fn at(f: ReadFault, io: Io, p: Point) void {
+        const path = f.pause orelse return;
+        if (p != f.point) return;
+        Io.Dir.cwd().access(io, path, .{}) catch return;
+        if (paused.swap(true, .acq_rel)) return;
+        std.debug.print("cyclone-d: CYCLONE_READ_FAULT: read paused at {s} while {s} exists\n", .{ @tagName(p), path });
+        for (0..600) |_| {
+            Io.Dir.cwd().access(io, path, .{}) catch break;
+            io.sleep(.fromMilliseconds(100), .awake) catch break;
+        }
+        std.debug.print("cyclone-d: CYCLONE_READ_FAULT: read resumed\n", .{});
+    }
+
+    /// Whether the check after reading at `p` runs.
+    pub fn checks(f: ReadFault, p: Point) bool {
+        return !(f.unchecked and f.point == p);
+    }
+};
+pub var read_fault: ReadFault = .{};
+var paused: std.atomic.Value(bool) = .init(false);
+
 pub const Config = struct {
     hash_type: hash.HashType = .default,
     /// proxy.config.cache.min_average_object_size.
@@ -247,7 +293,8 @@ pub const Cache = struct {
                 c.read_error = err;
             }
         }
-        if (s.live) |l| {
+        read_fault.at(self.io, .probe);
+        if (s.live) |l| if (read_fault.checks(.probe)) {
             // Doc headers read while the writer may have reached them.
             l.lock.lockUncancelable(l.io);
             defer l.lock.unlock(l.io);
@@ -257,7 +304,7 @@ pub const Cache = struct {
                 c.valid = c.valid and still;
                 c.agg_valid = c.agg_valid and still;
             }
-        }
+        };
         p.candidates = candidates.items;
         return p;
     }
