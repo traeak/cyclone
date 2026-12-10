@@ -90,7 +90,7 @@ without `tests/fixtures/wrapped` checks 15 to 22 are.
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `check-revalidate.sh`, `check-stripes.sh`, `ats-lib.sh` (their shared ATS helpers), `alts-lib.sh` (what checks 21 and 22 share), `cut.py` (uploads cut off, stalled, head only or held at a gate, for checks 17 and 23), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `check-revalidate.sh`, `check-stripes.sh`, `ats-lib.sh` (their shared ATS helpers), `alts-lib.sh` (what checks 21 and 22 share: their scenarios run as parallel jobs, `JOBS` at a time, each with its own ATS port and runroot), `cut.py` (uploads cut off, stalled, head only or held at a gate, for checks 17 and 23), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 

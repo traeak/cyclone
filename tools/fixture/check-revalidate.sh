@@ -23,8 +23,9 @@
 #           it on cyclone's copy (with ATS's head Doc key). ATS's own copy
 #           must show LANG's alternate gone, the others' keys kept.
 # After the steps, ATS serves every language from both copies with the
-# origin stopped, and cyclone's copy must answer as ATS's: status, body
-# and X-Rev. cyc-doc must read every alternate of ATS's copy whole, with
+# origin refusing (a 503 to X-Refuse, which only-if-cached requests carry:
+# ATS cannot fetch an object again), and cyclone's copy must answer as
+# ATS's: status, body and X-Rev. cyc-doc must read every alternate of ATS's copy whole, with
 # the origin's body.
 #
 #   1 rewrite  s; h:s           the small resident body copied into the head
@@ -77,6 +78,7 @@ ts_pid=
 origin_pid=
 problems=0
 cleanup() {
+  kill_jobs
   if [ -n "$ts_pid" ]; then kill "$ts_pid" 2>/dev/null || true; fi
   if [ -n "$d_pid" ]; then kill "$d_pid" 2>/dev/null || true; fi
   if [ -n "$origin_pid" ]; then kill "$origin_pid" 2>/dev/null || true; fi
@@ -246,17 +248,16 @@ print("" if o.get("gone") or o["head"]["data_len"] else o["head"]["key"])' "$tmp
     [ "$got" = "$want" ] || unread="$unread $l"
   done
   [ -z "$unread" ] || problem "$name: cyc-doc does not read ATS's copy whole for:$unread"
-  # ATS serves both copies, the origin stopped: cyclone's as ATS's. A
-  # language deleted is asked for too: ATS's copy must not serve it.
+  # ATS serves both copies, the origin refusing (see get): cyclone's as
+  # ATS's. A language deleted is asked for too: ATS's copy must not serve
+  # it.
   for l in $langs; do origin_sha "$num" "$l" > "$tmp/$name.sha.$l"; done
-  origin_down
   for d in ats cyc; do
     start_ats "$tmp/$name.$d" "$tmp/$name.$d.serve.ts"
     : > "$tmp/$name.$d.gets"
     for l in $langs $gone; do echo "$l $(get "$num" "$l" oic)" >> "$tmp/$name.$d.gets"; done
     stop_ats "$tmp/$name.$d.serve.ts"
   done
-  origin_up
   unserved=
   while read -r l st sha xr; do
     case " $gone " in
@@ -281,26 +282,73 @@ expect() {
   fi
 }
 
-scenario rewrite 5 "s" "h:s"
-expect rewrite "h:s: alternate 0 of 1 (replacing 0), resident body rewritten;"
-scenario moved 5 "m" "h:m h:m"
-expect moved "h:m: alternate 0 of 1 (replacing 0), resident body refiled;h:m: alternate 0 of 1 (replacing 0), resident body rewritten;"
-scenario frags 5 "l" "h:l n:s"
-expect frags "h:l: alternate 0 of 1 (replacing 0);n:s: alternate 1 of 2, resident body refiled;"
-scenario other 2 "s l" "h:l"
-expect other "h:l: alternate 1 of 2 (replacing 1), resident body rewritten;"
-scenario delres 5 "s m" "d:m"
-expect delres "d:m: 1 left;"
-scenario delfrag 5 "l s" "d:l"
-expect delfrag "d:l: 1 left, resident body rewritten;"
-scenario delmoved 5 "l m" "d:l"
-expect delmoved "d:l: 1 left, resident body refiled;"
-scenario dellast 5 "s" "d:s"
-expect dellast "d:s: 0 left, head entry removed;"
-step_max=2 evicted=s
-scenario delmax 5 "s l m" "d:m"
-step_max= evicted=
-expect delmax "d:m: 1 left (alternate 0 evicted);"
+# Each scenario a job (alts-lib.sh), with its expect; each on its own
+# copies, as object 201 (n is the job's own; the controls set theirs).
+# The steps after use scenario 1's and 6's copies.
+KEEP_COPIES="rewrite delfrag"
+run() { # NAME MAX PRIOR STEPS WHAT
+  scenario "$1" "$2" "$3" "$4"
+  expect "$1" "$5"
+}
+job rewrite run rewrite 5 "s" "h:s" "h:s: alternate 0 of 1 (replacing 0), resident body rewritten;"
+job moved run moved 5 "m" "h:m h:m" "h:m: alternate 0 of 1 (replacing 0), resident body refiled;h:m: alternate 0 of 1 (replacing 0), resident body rewritten;"
+job frags run frags 5 "l" "h:l n:s" "h:l: alternate 0 of 1 (replacing 0);n:s: alternate 1 of 2, resident body refiled;"
+job other run other 2 "s l" "h:l" "h:l: alternate 1 of 2 (replacing 1), resident body rewritten;"
+job delres run delres 5 "s m" "d:m" "d:m: 1 left;"
+job delfrag run delfrag 5 "l s" "d:l" "d:l: 1 left, resident body rewritten;"
+job delmoved run delmoved 5 "l m" "d:l" "d:l: 1 left, resident body refiled;"
+job dellast run dellast 5 "s" "d:s" "d:s: 0 left, head entry removed;"
+delmax() {
+  step_max=2 evicted=s
+  run delmax 5 "s l m" "d:m" "d:m: 1 left (alternate 0 evicted);"
+}
+job delmax delmax
+
+# Negative controls, as jobs too.
+control() {
+  n=1
+  scenario control 5 "m" "h:m" no_move
+  if [ -n "$(cat "$tmp/control.diffs")" ] && [ -n "$(cat "$tmp/control.bad")" ]; then
+    echo "control: without the moved entry cyclone differs from ATS, and ATS no longer serves m alike"
+  else
+    problem "control: no_move still matches ATS (diffs: $(cat "$tmp/control.diffs"); served:$(cat "$tmp/control.bad"))"
+  fi
+}
+control2() {
+  n=2
+  scenario control2 5 "l" "h:l" none full
+  if [ -n "$(cat "$tmp/control2.diffs")" ]; then
+    echo "control: the 304 stored as a whole response (its body written again) differs from ATS's header-only update"
+  else
+    problem "control: a whole response stored matches ATS's header-only update; the check shows nothing"
+  fi
+}
+control3() {
+  scenario control3 5 "l s" "d:l" none full
+  if [ -n "$(cat "$tmp/control3.diffs")" ]; then
+    echo "control: the whole object removed in place of the alternate delete differs from ATS's copy"
+  else
+    problem "control: removing the whole object matches ATS's alternate delete; the check shows nothing"
+  fi
+}
+control4() {
+  scenario control4 5 "l m" "d:l" no_move
+  if [ -n "$(cat "$tmp/control4.diffs")" ]; then
+    echo "control: an alternate delete without the resident body's moved entry differs from ATS"
+  else
+    problem "control: no_move still matches ATS's alternate delete"
+  fi
+}
+control5() {
+  scenario control5 5 "s m" "d:m" keep_deleted_resident
+  if [ -n "$(cat "$tmp/control5.diffs")" ]; then
+    echo "control: keeping the deleted alternate's own resident body differs from ATS"
+  else
+    problem "control: keep_deleted_resident still matches ATS's alternate delete"
+  fi
+}
+for c in control control2 control3 control4 control5; do job "$c" "$c"; done
+jobs_wait
 
 # cyclone-d --writable: scenario 1's head with a PATCH (its own keys).
 mkdir -p "$tmp/patch"
@@ -462,41 +510,6 @@ if [ "$busy $up $s_left" != "409 201 200" ]; then
   problem "cyclone-d: an alternate delete during an upload of its URL answered $busy (upload $up, s then $s_left; want 409, 201, 200)"
 else
   echo "cyclone-d: an alternate delete while its URL is being stored is refused (409, as ATS's second writer); the upload completes, s still cached"
-fi
-
-# Negative controls.
-n=1
-scenario control 5 "m" "h:m" no_move
-if [ -n "$(cat "$tmp/control.diffs")" ] && [ -n "$(cat "$tmp/control.bad")" ]; then
-  echo "control: without the moved entry cyclone differs from ATS, and ATS no longer serves m alike"
-else
-  problem "control: no_move still matches ATS (diffs: $(cat "$tmp/control.diffs"); served:$(cat "$tmp/control.bad"))"
-fi
-n=2
-scenario control2 5 "l" "h:l" none full
-if [ -n "$(cat "$tmp/control2.diffs")" ]; then
-  echo "control: the 304 stored as a whole response (its body written again) differs from ATS's header-only update"
-else
-  problem "control: a whole response stored matches ATS's header-only update; the check shows nothing"
-fi
-
-scenario control3 5 "l s" "d:l" none full
-if [ -n "$(cat "$tmp/control3.diffs")" ]; then
-  echo "control: the whole object removed in place of the alternate delete differs from ATS's copy"
-else
-  problem "control: removing the whole object matches ATS's alternate delete; the check shows nothing"
-fi
-scenario control4 5 "l m" "d:l" no_move
-if [ -n "$(cat "$tmp/control4.diffs")" ]; then
-  echo "control: an alternate delete without the resident body's moved entry differs from ATS"
-else
-  problem "control: no_move still matches ATS's alternate delete"
-fi
-scenario control5 5 "s m" "d:m" keep_deleted_resident
-if [ -n "$(cat "$tmp/control5.diffs")" ]; then
-  echo "control: keeping the deleted alternate's own resident body differs from ATS"
-else
-  problem "control: keep_deleted_resident still matches ATS's alternate delete"
 fi
 
 echo "$problems problems"

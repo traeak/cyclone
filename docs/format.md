@@ -731,7 +731,7 @@ revalidated and replaced, resident or not) the head Doc's fields but its
 length, every alternate, where each body is read, and every directory
 entry of the object, offsets included, are ATS's; but data fragments'
 `total_len`, as for any insert. ATS on cyclone's copy serves every
-alternate kept, byte for byte, with the origin stopped, and no evicted
+alternate kept, byte for byte, with the origin refusing, and no evicted
 one; it caches a third alternate into one of them and serves all three
 after a restart. `cyclone-d --writable` storing the same response with a
 `PUT` gives a copy ATS serves too. Negative controls: without the moved
@@ -803,7 +803,7 @@ with its own Doc's. ATS's own copy shows a header-only update each time
 (the head moved; the alternate's key, size and offsets kept; a new
 `X-Rev`), `cyc-doc` reads every alternate of it whole, and ATS serves
 cyclone's copy as its own (status, body, `X-Rev`) with the origin
-stopped. `cyclone-d`'s `PATCH` gives a copy ATS serves too. A URL not
+refusing. `cyclone-d`'s `PATCH` gives a copy ATS serves too. A URL not
 cached, a request selecting no alternate, empty headers and bytes after
 the head are refused, by `PATCH` (404, 404, 409, 400) and by `cyc-insert`
 (the span unchanged byte for byte). Negative controls: without the moved entry, and with the 304 stored as a whole

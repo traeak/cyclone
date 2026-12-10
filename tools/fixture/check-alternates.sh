@@ -50,6 +50,7 @@ ts_pid=
 origin_pid=
 problems=0
 cleanup() {
+  kill_jobs
   if [ -n "$ts_pid" ]; then kill "$ts_pid" 2>/dev/null || true; fi
   if [ -n "$d_pid" ]; then kill "$d_pid" 2>/dev/null || true; fi
   if [ -n "$origin_pid" ]; then kill "$origin_pid" 2>/dev/null || true; fi
@@ -108,8 +109,8 @@ scenario() {
   describe "$tmp/$name.cyc" "$num" "$tmp/$name.cycd"
   diffs=$(differ "$tmp/$name.atsd.json" "$tmp/$name.cycd.json")
   for l in $prior $last; do origin_sha "$num" "$l" > "$tmp/$name.sha.$l"; done
-  # ATS on cyclone's copy: every language cached and kept, byte for byte.
-  origin_down
+  # ATS on cyclone's copy: every language cached and kept, byte for byte
+  # (the origin refusing: see get).
   start_ats "$tmp/$name.cyc" "$tmp/$name.serve.ts"
   # (Not "bad": stop_ats uses that name.)
   unserved=
@@ -127,7 +128,6 @@ print(sys.argv[3] == "vary" or any(f["name"] == "Accept-Language" and f["value"]
     fi
   done
   stop_ats "$tmp/$name.serve.ts"
-  origin_up
   echo "$diffs" > "$tmp/$name.diffs"
   echo "$unserved" > "$tmp/$name.bad"
   sed -n 's/.*inserted: [^,]*, [^,]*, \(.*\)	http.*/\1/p' "$tmp/$name.cyc.out" > "$tmp/$name.what"
@@ -146,27 +146,48 @@ expect() {
   if [ -z "$diffs" ] && [ -z "$unserved" ]; then echo "$1: as ATS left it ($what); ATS serves every alternate kept"; fi
 }
 
-scenario moved 5 "s" m 0
-expect moved "alternate 1 of 2, resident body refiled"
-scenario rewrite 5 "s" l 0
-expect rewrite "alternate 1 of 2, resident body rewritten"
-scenario big 5 "m" l 0
-expect big "alternate 1 of 2, resident body refiled"
-scenario evict0 2 "s l" x 0
-expect evict0 "alternate 1 of 2 (alternate 0 evicted)"
-scenario evict1 2 "s m" x 0
-expect evict1 "alternate 1 of 2 (alternate 0 evicted), resident body refiled"
-scenario update1 5 "s m" m 1
-expect update1 "alternate 1 of 2 (replacing 1)"
-scenario update0 5 "s m" s 1
-expect update0 "alternate 0 of 2 (replacing 0), resident body refiled"
+# Each scenario a job (alts-lib.sh), with its expect; every one is object
+# 101 (n is the job's own), on its own copies.
+KEEP_COPIES=moved
+run() { # NAME MAX PRIOR LAST REVAL WHAT
+  scenario "$1" "$2" "$3" "$4" "$5"
+  expect "$1" "$6"
+}
+job moved run moved 5 "s" m 0 "alternate 1 of 2, resident body refiled"
+job rewrite run rewrite 5 "s" l 0 "alternate 1 of 2, resident body rewritten"
+job big run big 5 "m" l 0 "alternate 1 of 2, resident body refiled"
+job evict0 run evict0 2 "s l" x 0 "alternate 1 of 2 (alternate 0 evicted)"
+job evict1 run evict1 2 "s m" x 0 "alternate 1 of 2 (alternate 0 evicted), resident body refiled"
+job update1 run update1 5 "s m" m 1 "alternate 1 of 2 (replacing 1)"
+job update0 run update0 5 "s m" s 1 "alternate 0 of 2 (replacing 0), resident body refiled"
 # 8: /vary/N, gzip then br: ATS stores the br request normalized (no
 # Accept-Encoding); cyclone is given the client's "br" and must store the
 # same.
-kind=vary hdr=Accept-Encoding raw_header="Accept-Encoding: br"
-scenario vary 5 "gzip" br 0
-expect vary "alternate 1 of 2, resident body refiled"
-kind=alts hdr=Accept-Language raw_header=
+vary() {
+  kind=vary hdr=Accept-Encoding raw_header="Accept-Encoding: br"
+  run vary 5 "gzip" br 0 "alternate 1 of 2, resident body refiled"
+}
+job vary vary
+# Negative controls, as jobs too.
+control() {
+  scenario control 5 "s" m 0 no_move
+  if [ -n "$(cat "$tmp/control.diffs")" ] && grep -q "s:" "$tmp/control.bad"; then
+    echo "control: without the moved entry cyclone differs from ATS, and ATS no longer serves s"
+  else
+    problem "control: no_move still matches ATS (diffs: $(cat "$tmp/control.diffs"); ATS:$(cat "$tmp/control.bad"))"
+  fi
+}
+control2() {
+  scenario control2 2 "s l" x 0 none 5
+  if [ -n "$(cat "$tmp/control2.diffs")" ]; then
+    echo "control: cyclone with max_alts 5 where ATS has 2 differs from ATS (it evicts nothing)"
+  else
+    problem "control: max_alts 5 still matches ATS's max_alts 2"
+  fi
+}
+job control control
+job control2 control2
+jobs_wait
 
 # Forward: ATS caches another language into scenario 1's cyclone copy,
 # and serves all three after a restart.
@@ -225,22 +246,6 @@ elif [ -n "$pb" ]; then
   problem "cyclone-d: ATS on its copy did not serve:$pb"
 else
   echo "cyclone-d: a PUT adds the alternate (1 of 2, the resident body refiled), both read back live, a second PUT replaces it, and ATS serves both"
-fi
-
-# Negative controls.
-n=0
-scenario control 5 "s" m 0 no_move
-if [ -n "$(cat "$tmp/control.diffs")" ] && grep -q "s:" "$tmp/control.bad"; then
-  echo "control: without the moved entry cyclone differs from ATS, and ATS no longer serves s"
-else
-  problem "control: no_move still matches ATS (diffs: $(cat "$tmp/control.diffs"); ATS:$(cat "$tmp/control.bad"))"
-fi
-n=3
-scenario control2 2 "s l" x 0 none 5
-if [ -n "$(cat "$tmp/control2.diffs")" ]; then
-  echo "control: cyclone with max_alts 5 where ATS has 2 differs from ATS (it evicts nothing)"
-else
-  problem "control: max_alts 5 still matches ATS's max_alts 2"
 fi
 
 echo "$problems problems"

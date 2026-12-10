@@ -4,9 +4,63 @@
 # cyclone's. Sourced after ats-lib.sh, with $tmp, $bin, $here,
 # $proxy_port, $origin_port and $dport set.
 
+# ATS is stopped once its shutdown sync is done (see stop_ats).
+quick_stop=1
+
 # The origin runs only while ATS is to cache: with it stopped, ATS can
 # serve an alternate only from the cache (a body it fails to read there
-# would otherwise be fetched again, only-if-cached or not).
+# would otherwise be fetched again, only-if-cached or not). Scenarios
+# running as jobs leave it up, and ask with only-if-cached, which also
+# sends X-Refuse: the origin answers that with a 503 (origin.py).
+
+# Jobs: scenarios run a few at a time (JOBS, default 4), each in a
+# subshell with its own ATS port, cyclone-d port and ATS runroot; its
+# output and problem count go to files, printed in order after its batch.
+# KEEP_COPIES names the jobs whose span copies later steps use; others
+# are removed when their job ends.
+jobs_max=${JOBS:-4}
+job_slot=0
+job_pids=
+job_names=
+job() { # NAME CMD...
+  job_name=$1
+  shift
+  (
+    proxy_port=$((18300 + job_slot * 2)) dport=$((18301 + job_slot * 2)) job_rr=$tmp/runroot.$job_slot
+    ts_pid= d_pid= problems=0
+    trap 'if [ -n "$ts_pid" ]; then kill -KILL "$ts_pid" 2> /dev/null || true; fi; if [ -n "$d_pid" ]; then kill -KILL "$d_pid" 2> /dev/null || true; fi' EXIT
+    trap 'exit 1' INT TERM
+    "$@"
+    case " ${KEEP_COPIES:-} " in
+      *" $job_name "*) ;;
+      *) if [ -z "${KEEP:-}" ]; then rm -rf "$tmp/$job_name.pre" "$tmp/$job_name.ats" "$tmp/$job_name.cyc"; fi ;;
+    esac
+    echo "$problems" > "$tmp/$job_name.count"
+  ) > "$tmp/$job_name.job" 2>&1 &
+  job_pids="$job_pids $!"
+  job_names="$job_names $job_name"
+  job_slot=$((job_slot + 1))
+  if [ "$job_slot" -ge "$jobs_max" ]; then jobs_wait; fi
+}
+# jobs_wait: waits for the batch, prints each job's output in order and
+# adds its problems; a job that ended early (set -e) is a problem too.
+jobs_wait() {
+  for p in $job_pids; do wait "$p" || true; done
+  for j in $job_names; do
+    cat "$tmp/$j.job"
+    if [ -s "$tmp/$j.count" ]; then
+      problems=$((problems + $(cat "$tmp/$j.count")))
+    else
+      problem "$j: the job ended early: $(tail -2 "$tmp/$j.job" | tr '\n' ' ')"
+    fi
+  done
+  job_pids= job_names= job_slot=0
+}
+# kill_jobs: for the checks' cleanup.
+kill_jobs() {
+  for p in $job_pids; do kill -TERM "$p" 2> /dev/null || true; done
+  for p in $job_pids; do wait "$p" 2> /dev/null || true; done
+}
 origin_up() {
   python3 -I "$here/origin.py" "$origin_port" &
   origin_pid=$!
@@ -39,13 +93,13 @@ stop_d() {
 }
 # recover DIR: ATS's startup recovery applied to DIR's copy, written back.
 recover() {
-  "$bin/cyclone-d" $(spans_of "$1") --writable --listen "127.0.0.1:$dport" > "$tmp/d.log" 2>&1 &
+  "$bin/cyclone-d" $(spans_of "$1") --writable --listen "127.0.0.1:$dport" > "$tmp/d.$dport.log" 2>&1 &
   d_pid=$!
   for _ in $(seq 100); do
     curl -s -o /dev/null "http://127.0.0.1:$dport/v1/stripes" && break
     sleep 0.1
   done
-  stop_d "$tmp/d.log"
+  stop_d "$tmp/d.$dport.log"
 }
 # The path and the header Vary names: /alts/ and Accept-Language, or
 # /vary/ and Accept-Encoding (scenario 8).
@@ -63,6 +117,8 @@ if oic:
     h["Cache-Control"] = "only-if-cached"
 if no_store:
     h["X-No-Store"] = "1"
+if oic:
+    h["X-Refuse"] = "1"
 c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=30)
 c.request("GET", "/%s/%s" % (kind, n), headers=h)
 r = c.getresponse()

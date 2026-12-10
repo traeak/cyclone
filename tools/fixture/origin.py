@@ -24,6 +24,10 @@ checked against body_for().
                instead, so ATS revalidating an alternate deletes it
   /query?...   same path, the query makes the key differ
 
+A request with X-Refuse gets a 503 and nothing else: a check asking ATS
+for what it has cached sends it, so that ATS cannot fetch an object again
+(as with the origin stopped).
+
 /small/, /large/ and /rev/ responses carry an ETag: the first 16 hex digits of
 the body's SHA-256, quoted.
 
@@ -75,6 +79,11 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
+        if self.headers.get("X-Refuse") is not None:
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         vary = self.path.startswith("/vary/")
         lang = self.path.startswith(("/lang/", "/alts/", "/rev/"))
         rev = self.path.startswith("/rev/")

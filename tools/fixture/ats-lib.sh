@@ -49,7 +49,8 @@ PY
 }
 
 start_ats() { # SPAN_DIR LOG
-  rr=$tmp/runroot
+  # A job (alts-lib.sh) has its own runroot, for its own port.
+  rr=${job_rr:-$tmp/runroot}
   if [ ! -d "$rr" ]; then
     "$prefix/bin/traffic_layout" init --path "$rr" --copy-style soft --absolute >/dev/null 2>&1 || true
     sed -i -e "s|^runtimedir:.*|runtimedir: $rr/var/run|" -e "s|^logdir:.*|logdir: $rr/var/log/trafficserver|" \
@@ -60,6 +61,7 @@ start_ats() { # SPAN_DIR LOG
     sed "s/server_ports: .*/server_ports: \"$proxy_port\"/" "$fetc/records.yaml" > "$etc/records.yaml"
     cp "$fetc/remap.config" "$etc/remap.config"
   fi
+  etc=$(sed -n 's/^sysconfdir: *//p' "$rr/runroot.yaml")
   logdir=$rr/var/log/trafficserver
   # traffic_layout copies the install's own logs; each start has none.
   rm -rf "$logdir"
@@ -105,8 +107,27 @@ stop_ats() { # LOG [cleared]: keeps recovery's lines in LOG.recovery; with
   # "cleared", recovery clearing the whole directory is expected
   if ! kill -TERM $ts_pid 2>/dev/null; then
     echo "  (ATS had exited: $(grep -h -m1 -i -e 'fatal' -e 'assert' -e 'failed' "$1" "$logdir/diags.log" 2>/dev/null | head -1))"
+  elif [ -n "${quick_stop:-}" ]; then
+    # A stop takes about a second: SignalContinuation sees the signal
+    # within 500 ms, stopping the JSON-RPC server waits out its accept
+    # poll (up to 1 s), and after the directory sync the main thread looks
+    # for the end of the event system once a second (sleep(1) in main).
+    # With quick_stop set, the last of these is saved: ATS is killed once it logs its
+    # directory sync done (sync_cache_dir_on_shutdown; the fixture's
+    # dir_sync debug tag): the spans are final then (shm directories are
+    # off, and nothing after the sync in AutoStopCont writes them; the
+    # spans were compared byte for byte at that line and after the exit),
+    # and diags.log is line-buffered.
+    for _ in $(seq 3000); do
+      if grep -q "shutdown sync done" "$1" 2> /dev/null; then
+        kill -KILL $ts_pid 2> /dev/null || true
+        break
+      fi
+      kill -0 $ts_pid 2> /dev/null || break
+      sleep 0.01
+    done
   fi
-  wait $ts_pid || true
+  { wait $ts_pid; } 2> /dev/null || true
   ts_pid=
   grep -h -e "recovery clearing offsets" -e "no valid directory found while recovering" "$logdir/diags.log" > "$1.recovery" || true
   bad=$(cat "$1" "$logdir/diags.log" 2>/dev/null |
