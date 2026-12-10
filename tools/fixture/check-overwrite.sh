@@ -27,6 +27,13 @@
 # control: with agg_pos not moved first (CYCLONE_INSERT_FAULT=
 # no_write_limit), other bytes are sent.
 #
+# Then a body held in its head Doc: one larger than openHead reads whole
+# (64 KB), whose body is read from the span as it is sent. The fixture has
+# none, so the check stores one (500000 bytes, one fragment) at write_pos,
+# pauses a GET of it before its body is read, and stores a whole lap until
+# write_pos has wrapped past it. Cut short, only its own bytes sent, then
+# a miss; the same negative control (unchecked) sends other bytes.
+#
 # Ends with "N problems".
 set -eu
 
@@ -56,6 +63,8 @@ for n in $(seq 1 30); do
   head -c "$len" /dev/urandom > "$tmp/r$n.body"
   { printf 'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nCache-Control: max-age=86400\r\n\r\n' "$len"; cat "$tmp/r$n.body"; } > "$tmp/r$n"
 done
+head -c 500000 /dev/urandom > "$tmp/hsrc.body"
+{ printf 'HTTP/1.1 200 OK\r\nContent-Length: 500000\r\nCache-Control: max-age=86400\r\n\r\n'; cat "$tmp/hsrc.body"; } > "$tmp/hsrc"
 head -c 3500000 /dev/urandom > "$tmp/big.body"
 { printf 'HTTP/1.1 200 OK\r\nContent-Length: 3500000\r\nCache-Control: max-age=86400\r\n\r\n'; cat "$tmp/big.body"; } > "$tmp/big"
 awk -F'\t' 'NR > 1 { print $1 "\t" $4 }' "$fix/manifest.tsv" > "$tmp/recorded.sha"
@@ -112,8 +121,8 @@ got() {
   if wait "$get_pid"; then echo 0 > "$tmp/$1.rc"; else echo $? > "$tmp/$1.rc"; fi
   get_pid=
 }
-put() { # N: stores /over/N, which must answer 201
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @"$tmp/r$1" \
+put() { # N: stores /over/N (body r1 to r30, again from r1 past 30), which must answer 201
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @"$tmp/r$((($1 - 1) % 30 + 1))" \
     "http://127.0.0.1:$dport/v1/object?url=$(enc "$origin/over/$1")" || echo 000)
   [ "$code" = 201 ] || problem "PUT /over/$1: $code"
 }
@@ -180,17 +189,61 @@ mid() {
   [ "$(cat "$tmp/$2.bigput")" = 201 ] || problem "$2: the held store answered $(cat "$tmp/$2.bigput")"
 }
 got_sha() { sha256sum < "$1" | cut -d' ' -f1; }
-# against FILE NAME: how the bytes received in FILE compare with the
-# recorded body of the target, read from the untouched fixture: "same N"
-# when they are its first N bytes, else "other N" (N bytes received).
+# against FILE NAME [ORIG]: how the bytes received in FILE compare with
+# the recorded body of the target, read from the untouched fixture (or
+# ORIG): "same N" when they are its first N bytes, else "other N" (N bytes
+# received).
 against() {
   [ -f "$1" ] || : > "$1"
-  "$bin/cyc-doc" object --span "$fix/spans/span0.db" "$url" --body > "$tmp/$2.orig"
+  if [ -n "${3:-}" ]; then
+    cp "$3" "$tmp/$2.orig"
+  else
+    "$bin/cyc-doc" object --span "$fix/spans/span0.db" "$url" --body > "$tmp/$2.orig"
+  fi
   python3 -I -c '
 import sys
 got, orig = (open(p, "rb").read() for p in sys.argv[1:])
 print("same" if orig.startswith(got) else "other", len(got))
 ' "$1" "$tmp/$2.orig"
+}
+
+# head FAULT NAME: /over/head stored, its read paused, then stores until
+# write_pos has wrapped and passed it, then the read resumed.
+head_race() {
+  : > "$tmp/hold"
+  start "$2" CYCLONE_READ_FAULT="$1:$tmp/hold"
+  url=$origin/over/head
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @"$tmp/hsrc" \
+    "http://127.0.0.1:$dport/v1/object?url=$(enc "$url")" || echo 000)
+  [ "$code" = 201 ] || { problem "$2: PUT /over/head: $code"; return 0; }
+  api "/v1/object?url=$(enc "$url")" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+f = d.get("fragments") or []
+if len(f) == 1 and f[0].get("in_head") and f[0].get("data_len") == 500000:
+    print(f[0]["offset"], f[0]["offset"] + d["head"]["len"], sep="\t")
+' > "$tmp/$2.target"
+  if [ ! -s "$tmp/$2.target" ]; then
+    problem "$2: /over/head was not stored as one fragment in its head Doc"
+    return 0
+  fi
+  IFS="$(printf '\t')" read -r from to < "$tmp/$2.target"
+  get "$2"
+  stored=0
+  wrapped=
+  prev=$(write_pos)
+  for n in $(seq 1 60); do
+    put "$n"
+    stored=$n
+    now=$(write_pos)
+    [ "$now" -lt "$prev" ] && wrapped=1
+    prev=$now
+    if [ -n "$wrapped" ] && [ "$now" -ge "$to" ]; then break; fi
+  done
+  [ -n "$wrapped" ] && [ "$now" -ge "$to" ] || problem "$2: $stored stores did not wrap past the head Doc ($from to $to; write_pos $now)"
+  rm -f "$tmp/hold"
+  got "$2"
+  echo "$stored" > "$tmp/$2.stored"
 }
 
 # The race, checked.
@@ -258,6 +311,38 @@ for f in none no_write_limit; do
   stop
   rm -rf "${tmp:?}/mid-$f"
 done
+
+# A body in its head Doc, read from the span as it is sent.
+head_race pause head
+if [ -s "$tmp/head.target" ]; then
+  IFS="$(printf '\t')" read -r from to < "$tmp/head.target"
+  rc=$(cat "$tmp/head.rc")
+  set -- $(against "$tmp/head.body" head "$tmp/hsrc.body")
+  if [ "$1" != same ]; then
+    problem "head: $2 bytes received, not the stored body's (curl exit $rc)"
+  elif [ "$rc" = 0 ]; then
+    problem "head: served whole with its stored body; the stores did not reach it (the check shows nothing)"
+  else
+    echo "head: a 500000-byte body in its head Doc (at $from), overwritten by $(cat "$tmp/head.stored") stores (a lap) while its read was paused: cut short (curl exit $rc), $2 body bytes, all its own"
+  fi
+  grep -q "connection closed: FragmentChanged" "$tmp/head.log" || problem "head: cyclone-d did not log FragmentChanged: $(grep 'connection closed' "$tmp/head.log" | head -1)"
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$url")" || echo 000)
+  [ "$code" = 404 ] || problem "head: a fresh GET after the overwrite: $code, not a miss (404)"
+fi
+stop
+rm -rf "$tmp/head"
+
+head_race unchecked head-control
+if [ -s "$tmp/head-control.target" ]; then
+  set -- $(against "$tmp/head-control.body" head-control "$tmp/hsrc.body")
+  if [ "$1" = other ]; then
+    echo "control: without the check after reading, the head Doc's body is sent with other bytes than its own ($2 bytes, curl exit $(cat "$tmp/head-control.rc"))"
+  else
+    problem "control: without the check after reading, the head Doc's body was sent only with its own bytes ($2, curl exit $(cat "$tmp/head-control.rc")); the check shows nothing"
+  fi
+fi
+stop
+rm -rf "$tmp/head-control"
 
 echo "$problems problems"
 [ "$problems" = 0 ]

@@ -24,6 +24,9 @@ const http = @import("format/http.zig");
 const max_fragment_len = 64 * 1024 * 1024;
 /// A guard on following a chain through damaged data.
 const max_fragments = 1 << 20;
+/// Head Docs up to this size are read whole by `openHead`; past it, only
+/// their header (the body is read from the span as it is sent).
+const head_body_in_memory_max = 64 * 1024;
 
 pub const Head = struct {
     key: CacheKey,
@@ -31,7 +34,9 @@ pub const Head = struct {
     /// The directory entry and Doc ATS reads for the key.
     entry: cache_mod.Candidate,
     doc: Doc,
-    /// The whole head fragment; header strings point into it.
+    /// The head fragment; header strings point into it. Only its first
+    /// `doc.prefixLen()` bytes when the Doc is larger than
+    /// `head_body_in_memory_max` and has no checksum.
     fragment: []const u8,
     /// HTTP alternates; empty for a non-HTTP object.
     alternates: []const http.Alternate,
@@ -44,7 +49,15 @@ pub fn openHead(arena: std.mem.Allocator, cache: *Cache, key: *const CacheKey) !
     if (s.chosen == null) return error.NoUsableDirectory;
     const entry = (try cache.find(s, key, .head)) orelse return null;
     const d = entry.doc.?;
-    const frag = doc_mod.readFragmentWithin(arena, cache.io, s.span.file, cache.config.hash_type, entry.offset, @min(entry.dir.approxSize(), max_fragment_len)) catch |err| {
+    // A large body stays on the span: BodyReader reads it from there as it
+    // is sent, so a connection holds no copy of it. Whole when the checksum
+    // is on, which covers the data (`docReport` checks it).
+    const prefix_only = d.len > head_body_in_memory_max and d.checksum == fmt_doc.no_checksum;
+    const read = if (prefix_only)
+        doc_mod.readFragmentPrefix(arena, cache.io, s.span.file, cache.config.hash_type, entry.offset, d.prefixLen())
+    else
+        doc_mod.readFragmentWithin(arena, cache.io, s.span.file, cache.config.hash_type, entry.offset, @min(entry.dir.approxSize(), max_fragment_len));
+    const frag = read catch |err| {
         if (!dir_mod.stillValid(s, entry.dir, entry.mark)) return null;
         return err;
     };
@@ -350,13 +363,16 @@ pub const BodyReader = struct {
             const end = @min(f.body_start + f.data_len, r.chain.range.end);
             const n: usize = @intCast(@min(dest.len, end - r.pos));
             const within = r.pos - f.body_start;
-            if (f.in_head) {
+            const in_memory = r.head.doc.prefixLen() + within + n <= r.head.fragment.len;
+            if (f.in_head and in_memory) {
                 const start = r.head.doc.prefixLen() + within;
                 @memcpy(dest[0..n], r.head.fragment[@intCast(start)..][0..n]);
             } else {
+                // A data fragment, or a head whose body `openHead` left on
+                // the span (its Doc already checked there).
                 const file = r.head.stripe.span.file;
                 const io = r.cache.io;
-                if (!r.checked) {
+                if (!f.in_head and !r.checked) {
                     const d = try doc_mod.readHeader(io, file, r.cache.config.hash_type, off);
                     if (d.magic != fmt_doc.magic or !d.key.eql(&f.key) or d.dataLen() != f.data_len) return error.FragmentChanged;
                     r.checked = true;

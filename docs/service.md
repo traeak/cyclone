@@ -42,7 +42,8 @@ What a request reads from the spans, with directories in memory:
 | request | reads |
 |---|---|
 | lookup | the Doc header of each entry whose tag matches (usually one) |
-| object or body, data in the head Doc | that Doc header, then the head fragment in one read |
+| object or body, data in the head Doc, the Doc up to 64 KB | that Doc header, then the head fragment in one read |
+| body, data in a head Doc larger than 64 KB | that Doc header, then its header (the alternates); the data read as it is sent, 32 KB at a time, each read checked again |
 | body of N more fragments | for each, its Doc header when the chain is followed, the header again and the data when it is read |
 
 With `--disk-directories`, each lookup also reads the bucket's entries, 10
@@ -262,7 +263,11 @@ store over the fragment is held after writing its buffer and before
 first, tells the reader: cut short again. Negative controls: with the
 check after reading skipped (`unchecked:PATH`), and with `agg_pos` not
 moved first (`CYCLONE_INSERT_FAULT=no_write_limit`), the client is sent
-bytes other than the object's. Only the body path is checked this way;
+bytes other than the object's. The same for a body held in its head Doc
+and larger than 64 KB, read from the span as it is sent: the fixture has
+none, so the check stores one (500000 bytes) and stores a whole lap over
+it while its read is paused; cut short, then a miss, and the same
+`unchecked` control. Only the body path is checked this way;
 the same check in the probe and after the head fragment's read has no
 test of its own. Check 17's reads alongside its stores also compare every
 200 body with the recorded one, and every read cut short with the

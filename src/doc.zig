@@ -56,6 +56,21 @@ pub fn readFragmentWithin(gpa: std.mem.Allocator, io: Io, file: Io.File, hash_ty
     return buf;
 }
 
+/// Reads only a fragment's Doc header and the header that follows it
+/// (`prefixLen` bytes), checking it as `readFragmentWithin` does; the data
+/// is left on the span.
+pub fn readFragmentPrefix(gpa: std.mem.Allocator, io: Io, file: Io.File, hash_type: hash.HashType, offset: u64, prefix_len: u64) ![]u8 {
+    const n = fmt.headerLen(hash_type);
+    const buf = try gpa.alloc(u8, @intCast(@max(prefix_len, n)));
+    errdefer gpa.free(buf);
+    if (try file.readPositionalAll(io, buf, offset) != buf.len) return error.Truncated;
+    const doc = Doc.decode(hash_type, buf[0..n]);
+    if (doc.magic != fmt.magic) return error.BadMagic;
+    if (doc.len < n) return error.TooShort;
+    if (doc.prefixLen() != buf.len or doc.len < buf.len) return error.Truncated;
+    return buf;
+}
+
 /// The alternates in an HTTP fragment's header. `fragment` is the whole
 /// fragment as `readFragment` returns it; strings point into it. Allocates;
 /// pass an arena.

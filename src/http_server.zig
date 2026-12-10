@@ -37,7 +37,7 @@ pub const Options = struct {
 
 const read_buffer_len = 16 * 1024;
 const write_buffer_len = 64 * 1024;
-const body_buffer_len = 64 * 1024;
+const body_buffer_len = 32 * 1024;
 
 /// Serves one connection until the client closes it, an error ends it, or
 /// the server stops. The caller closes `stream`.
