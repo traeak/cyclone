@@ -60,6 +60,8 @@ cleanup() {
 trap cleanup EXIT
 problems=0
 . "$here/ats-lib.sh"
+# ATS is stopped once its shutdown sync is done (see stop_ats).
+quick_stop=1
 
 start_d() { # DIR LOG
   "$bin/cyclone-d" $(spans_of "$1") --writable --listen "127.0.0.1:$dport" ${D_ARGS:-} > "$2" 2>&1 &
@@ -106,7 +108,10 @@ EOF
 if [ -n "$prefix" ]; then
   python3 "$here/origin.py" $origin_port > /dev/null 2>&1 &
   origin_pid=$!
-  sleep 0.5
+  for _ in $(seq 100); do
+    curl -s -o /dev/null "http://127.0.0.1:$origin_port/" && break
+    sleep 0.02
+  done
   kill -0 "$origin_pid" 2>/dev/null || problem "the test origin did not start (is port $origin_port in use?)"
 
   # 0. A fresh span: ATS makes it and stops; cyclone-d starts and stops

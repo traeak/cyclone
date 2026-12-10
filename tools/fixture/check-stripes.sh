@@ -131,9 +131,6 @@ stop_ats() { # LOG
   if [ -n "$bad" ]; then problem "ATS log: $bad"; fi
 }
 now_ms() { echo $(($(date +%s%N) / 1000000)); }
-stripe_of() { # URL
-  curl -s "http://127.0.0.1:$dport/v1/lookup?url=$(enc "$1")" | python3 -I -c 'import json, sys; o = json.load(sys.stdin); print("%d:%d" % (o["span_index"], o["block_index"]))'
-}
 # object N SIZE: a response with SIZE random bytes of body in $tmp/oN.
 object() {
   head -c "$2" /dev/urandom > "$tmp/o$1.body"
@@ -154,9 +151,20 @@ copy "$tmp/base"
 # URLs by stripe, chosen on a read-only cyclone-d of the copy.
 "$bin/cyclone-d" $(spans_of "$tmp/base") --listen "127.0.0.1:$dport" > "$tmp/ro.log" 2>&1 &
 d_pid=$!
-sleep 1
-: > "$tmp/urls"
-for n in $(seq 1 400); do echo "$origin/par/$n $(stripe_of "$origin/par/$n")" >> "$tmp/urls"; done
+for _ in $(seq 200); do
+  curl -s -o /dev/null "http://127.0.0.1:$dport/v1/stripes" && break
+  sleep 0.02
+done
+# Over one connection.
+python3 -I - "$dport" "$origin" > "$tmp/urls" <<'PY'
+import http.client, json, sys, urllib.parse
+c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=30)
+for n in range(1, 401):
+    u = "%s/par/%d" % (sys.argv[2], n)
+    c.request("GET", "/v1/lookup?url=" + urllib.parse.quote(u, safe=""))
+    o = json.loads(c.getresponse().read())
+    print("%s %d:%d" % (u, o["span_index"], o["block_index"]))
+PY
 kill "$d_pid"
 wait "$d_pid" || true
 d_pid=
@@ -185,8 +193,12 @@ held() {
   tb=$(($(now_ms) - t0))
   put 2 "$url_a2" > "$tmp/$1.a2" &
   a2_pid=$!
-  sleep 2
-  if [ -s "$tmp/$1.a2" ]; then early=done; else early=waiting; fi
+  # Answered within 2 s, or still waiting then.
+  early=waiting
+  for _ in $(seq 40); do
+    if [ -s "$tmp/$1.a2" ]; then early=done; break; fi
+    sleep 0.05
+  done
   t0=$(now_ms)
   kill "$hold_pid" 2> /dev/null || true
   { wait "$hold_pid"; } 2> /dev/null || true
@@ -262,8 +274,11 @@ shared() {
   del=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "http://127.0.0.1:$dport/v1/object?url=$(enc "$url_d")" || echo 000)
   # A periodic sync while T is held, its Docs in the buffer.
   serial0=$(sync_serial)
-  sleep 2.5
-  if [ "$(sync_serial)" -gt "$serial0" ]; then synced=synced; else synced=unsynced; fi
+  synced=unsynced
+  for _ in $(seq 50); do
+    if [ "$(sync_serial)" -gt "$serial0" ]; then synced=synced; break; fi
+    sleep 0.1
+  done
   touch "$tmp/${nm}T.go" "$tmp/${nm}D.go"
   eval "wait \$${nm}T_pid" || true
   eval "wait \$${nm}D_pid" || true

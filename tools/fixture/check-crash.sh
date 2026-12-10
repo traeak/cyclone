@@ -54,6 +54,8 @@ cleanup() {
 trap cleanup EXIT
 problems=0
 . "$here/ats-lib.sh"
+# ATS is stopped once its shutdown sync is done (see stop_ats).
+quick_stop=1
 
 start_d() { # DIR LOG [OPTIONS...]
   dir=$1 log=$2
@@ -83,11 +85,20 @@ put() { # FROM TO: stores /put/FROM..TO, each must answer 201
 # it: url, status, sha of the body.
 served_by_d() {
   start_d "$1" "$tmp/$2.d.log" --sync-interval 0
-  while read -r u; do
-    code=$(curl -s -o "$tmp/body" -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$u")" || echo 000)
-    if [ "$code" = 200 ]; then sha=$(sha256sum < "$tmp/body" | cut -d' ' -f1); else sha=-; code=504; fi
-    printf '%s\t%s\t%s\n' "$u" "$code" "$sha"
-  done < "$tmp/all" > "$tmp/$2.dgot"
+  # Every URL over one connection: status 200 and the body's sha256, or
+  # 504 and "-".
+  python3 -I - "$dport" "$tmp/all" > "$tmp/$2.dgot" <<'PY'
+import hashlib, http.client, sys, urllib.parse
+c = http.client.HTTPConnection("127.0.0.1", int(sys.argv[1]), timeout=60)
+for u in open(sys.argv[2]).read().split():
+    c.request("GET", "/v1/body?url=" + urllib.parse.quote(u, safe=""))
+    r = c.getresponse()
+    body = r.read()
+    if r.status == 200:
+        print(u, 200, hashlib.sha256(body).hexdigest(), sep="\t")
+    else:
+        print(u, 504, "-", sep="\t")
+PY
   kill -TERM "$d_pid"
   wait "$d_pid" || problem "$2: restarted cyclone-d exited with an error"
   d_pid=
@@ -130,7 +141,10 @@ cat "$tmp/recorded" "$tmp/new.urls" > "$tmp/all"
 
 python3 "$here/origin.py" $origin_port > /dev/null 2>&1 &
 origin_pid=$!
-sleep 0.5
+for _ in $(seq 100); do
+  curl -s -o /dev/null "http://127.0.0.1:$origin_port/" && break
+  sleep 0.02
+done
 kill -0 "$origin_pid" 2>/dev/null || problem "the test origin did not start (is port $origin_port in use?)"
 
 # 1. Ten stores, no sync, SIGKILL.

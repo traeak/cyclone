@@ -102,20 +102,37 @@ start() {
   done
   problem "$name: cyclone-d did not start: $(tail -2 "$tmp/$name.log")"
 }
+# nearest frag|head WP: of the recorded objects, the one whose first data
+# fragment (frag: an object read whole, with one) or head Doc starts
+# nearest at or after WP, as "FROM TO URL SHA"; every object asked for
+# over one connection.
+nearest() {
+  python3 -I - "$dport" "$tmp/recorded.sha" "$1" "$2" <<'PY'
+import http.client, json, sys, urllib.parse
+port, recorded, mode, wp = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4])
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+found = []
+for line in open(recorded):
+    u, sha = line.rstrip("\n").split("\t")
+    c.request("GET", "/v1/object?url=" + urllib.parse.quote(u, safe=""))
+    d = json.loads(c.getresponse().read())
+    if mode == "frag":
+        f = [x for x in d.get("fragments") or [] if not x.get("in_head") and x.get("offset") is not None]
+        if d.get("found") and d.get("covered") == d.get("object_size") and f:
+            found.append((f[0]["offset"], f[0]["offset"] + f[0]["data_len"] + 72, u, sha))
+    elif d.get("found") and d.get("head"):
+        found.append((d["head_offset"], d["head_offset"] + d["head"]["len"], u, sha))
+ahead = sorted(x for x in found if x[0] >= wp)
+if ahead:
+    print(*ahead[0], sep="\t")
+PY
+}
 # pick NAME: the recorded object served whose first data fragment starts
 # nearest ahead of write_pos (the object reports read no body), into
 # $tmp/NAME.target as FROM TO URL SHA; and sets those.
 pick() {
   wp=$(write_pos)
-  while IFS="$(printf '\t')" read -r u sha; do
-    api "/v1/object?url=$(enc "$u")" | python3 -I -c '
-import json, sys
-d = json.load(sys.stdin)
-f = [x for x in d.get("fragments") or [] if not x.get("in_head") and x.get("offset") is not None]
-if d.get("found") and d.get("covered") == d.get("object_size") and f:
-    print(f[0]["offset"], f[0]["offset"] + f[0]["data_len"] + 72, sys.argv[1], sys.argv[2], sep="\t")
-' "$u" "$sha"
-  done < "$tmp/recorded.sha" | awk -F'\t' -v wp="$wp" '$1 >= wp' | sort -n | head -1 > "$tmp/$1.target"
+  nearest frag "$wp" > "$tmp/$1.target"
   if [ ! -s "$tmp/$1.target" ]; then
     problem "$1: no recorded object ahead of write_pos $wp"
     return 1
@@ -127,14 +144,7 @@ if d.get("found") and d.get("covered") == d.get("object_size") and f:
 # those.
 pick_head() {
   wp=$(write_pos)
-  while IFS="$(printf '\t')" read -r u sha; do
-    api "/v1/object?url=$(enc "$u")" | python3 -I -c '
-import json, sys
-d = json.load(sys.stdin)
-if d.get("found") and d.get("head"):
-    print(d["head_offset"], d["head_offset"] + d["head"]["len"], sys.argv[1], sys.argv[2], sep="\t")
-' "$u" "$sha"
-  done < "$tmp/recorded.sha" | awk -F'\t' -v wp="$wp" '$1 >= wp' | sort -n | head -1 > "$tmp/$1.target"
+  nearest head "$wp" > "$tmp/$1.target"
   if [ ! -s "$tmp/$1.target" ]; then
     problem "$1: no recorded head Doc ahead of write_pos $wp"
     return 1
