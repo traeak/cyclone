@@ -188,6 +188,7 @@ pub const Service = struct {
             error.FragmentTooLarge => jsonError(arena, 409, "refused: a Doc would not fit an aggregation write (4 MB)", .{}),
             error.RunTooLong => jsonError(arena, 409, "refused: larger than the stripe holds less 20 MB", .{}),
             error.StripeFailed => jsonError(arena, 503, "an earlier write to this stripe failed; it takes no more until a restart recovers it", .{}),
+            error.CorruptChain => jsonError(arena, 409, "refused: a bucket chain the write needs loops (ATS would repair it; this does not)", .{}),
             else => {
                 std.debug.print("cyclone-d: storing {s}: {s}; the stripe takes no more writes\n", .{ url_text, @errorName(err) });
                 return jsonError(arena, 503, "storing failed: {s}; the stripe takes no more writes until a restart recovers it", .{@errorName(err)});
