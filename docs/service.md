@@ -23,7 +23,7 @@ It takes the same span options as the tools (`--span`, `--seed`, `--skip`,
 | `--disk-directories` | read directories from the spans for each lookup instead of loading them at startup |
 | `--shutdown-timeout S` | on SIGTERM or SIGINT, how long requests in flight may take to finish (default 10) |
 | `--access-log` | one line per request on stderr: method, target, status, bytes, time |
-| `--writable` | store objects (`PUT`) and new headers (`PATCH`); see "Storing objects" |
+| `--writable` | store objects (`PUT`), new headers (`PATCH`) and deletes (`DELETE`); see "Storing objects" |
 | `--max-put BYTES` | the longest `PUT` body taken (default 64 MiB); longer gets 413 |
 | `--max-alts N` | with `--writable`, `proxy.config.cache.limits.http.max_alts` (default 5): alternates a URL keeps before the oldest is evicted |
 | `--alt-rewrite-max-size BYTES` | with `--writable`, `proxy.config.cache.alt_rewrite_max_size` (default 4096) |
@@ -212,6 +212,24 @@ cached or no alternate is selected; 409 for headers that say the body is
 empty (Content-Length 0, or a 204), which ATS writes as an empty Doc
 instead.
 
+```
+curl -X DELETE 'http://127.0.0.1:8090/v1/object?url=http%3A%2F%2Fexample.com%2Fa.js'
+curl -X DELETE http://127.0.0.1:8090/v1/object/KEY
+```
+
+`DELETE /v1/object` removes an object, every alternate, as ATS's
+`Cache::remove` does and as `cyc-delete` does offline: the entries of its
+head Doc leave the directory, its Docs stay where they are until the
+writer passes them. It is a miss as soon as the `DELETE` returns; a read
+already under way goes on to its end, as in ATS. The answer is 200 with
+the key, the stripe, how many entries were removed and their offsets, and
+how many ATS no longer trusts (`stale`, left as they are); 404 when
+nothing was cached; 409 for a bucket chain that loops; 503 once a write
+to the stripe has failed; 405 without `--writable`. The directory is
+marked dirty, so the next sync writes it (every `--sync-interval`
+seconds, and on SIGTERM); until then a crash brings the object back, as
+in ATS.
+
 How it writes (`src/store.zig`):
 
 - One store at a time. Its Docs go through the stripe's aggregation buffer
@@ -249,10 +267,9 @@ How it writes (`src/store.zig`):
 - A write that fails part way leaves its stripe failed: it takes no more
   stores and its directory is not written, so the next start recovers it
   as after a crash.
-- Not yet: stores to different stripes at once, streamed bodies,
-  header-only updates (after a 304) and alternate deletes, and the shared
-  page through which readers in other processes would make the same
-  check.
+- Not yet: stores to different stripes at once, streamed bodies, and
+  alternate deletes. Readers in other processes are not planned: the
+  shared page they would have checked was dropped (PLAN.md, Step 3 D).
 
 Verified by `tools/fixture/check-store.sh` (check 17) against ATS master on
 a copy of the wrapped fixture, and on a fresh span ATS made: there,

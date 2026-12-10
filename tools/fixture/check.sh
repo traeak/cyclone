@@ -644,7 +644,9 @@ EOF
   #     (check-store.sh): objects stored over HTTP while others read, each
   #     readable once its PUT returns; with ATS_PREFIX, ATS serves them and
   #     exactly the recorded objects that must survive, and serves none
-  #     when the directories are not written (negative control).
+  #     when the directories are not written (negative control); objects
+  #     removed by DELETE are misses at once, and ATS serves none of them
+  #     once a sync wrote the directory (still all of them when none did).
   out=$("$(dirname "$0")/check-store.sh" "$wfix" ${ATS_PREFIX:-} 2>&1) || true
   ats=$(echo "$out" | sed -n 's/^ATS after the stores (\(.*\)):.*/\1/p')
   echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true

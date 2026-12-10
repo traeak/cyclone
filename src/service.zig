@@ -190,6 +190,34 @@ pub const Service = struct {
         });
     }
 
+    /// Removes the object at `target` (a key in hex, or unless `key_only` a
+    /// cache-key URL), as ATS's `Cache::remove` does (`Store.delete`).
+    /// Answers 200 with the entries removed, 404 when nothing was cached,
+    /// 400 for a target that is not a key or URL, 409 for a bucket chain
+    /// that loops, 503 once the stripe has failed, 405 when read-only.
+    pub fn delete(svc: *Service, arena: std.mem.Allocator, target: []const u8, key_only: bool) !Response {
+        const st = svc.store orelse return jsonError(arena, 405, "read-only: start cyclone-d with --writable to delete objects", .{});
+        const hash_type = svc.cache.config.hash_type;
+        const key = parseKey(hash_type, target, key_only) orelse return if (key_only)
+            jsonError(arena, 400, "'{s}' is not a cache key ({d} hex digits)", .{ target, hash_type.keyLen() * 2 })
+        else
+            jsonError(arena, 400, "'{s}' is not a key, and not a cache-key URL that parses", .{target});
+        const r = st.delete(arena, key) catch |err| return switch (err) {
+            error.CorruptChain => jsonError(arena, 409, "refused: the key's bucket chain loops (ATS would repair it; this does not)", .{}),
+            error.StripeFailed => jsonError(arena, 503, "an earlier write to this stripe failed; it takes no more until a restart recovers it", .{}),
+            else => err,
+        };
+        const offsets = try arena.alloc(u64, r.removed.len);
+        for (r.removed, offsets) |x, *o| o.* = x.offset;
+        return json(arena, if (r.removed.len == 0) 404 else 200, .{
+            .key = try std.fmt.allocPrint(arena, "{f}", .{r.key}),
+            .stripe = try std.fmt.allocPrint(arena, "{d}:{d}", .{ r.span_index, r.block_index }),
+            .removed = r.removed.len,
+            .offsets = offsets,
+            .stale = r.stale,
+        });
+    }
+
     /// Answers `req`. Everything the response points to, including a body
     /// stream, is allocated with `arena`, which must outlive the response.
     pub fn handle(svc: *Service, arena: std.mem.Allocator, req: Request) !Response {

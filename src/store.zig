@@ -42,6 +42,10 @@
 //! `sync_lock` (one directory written at a time; never waits for `lock`),
 //! then `Owned.state` (a few fields, held for no I/O).
 //!
+//! - **Deleting** (`delete`) removes an object's head entries from the
+//!   live directory, as `cyc-delete` removes them from a copy, under the
+//!   store lock like a store; the next sync writes the directory.
+//!
 //! Not yet: a buffer shared by concurrent stores, streamed bodies.
 
 const std = @import("std");
@@ -51,6 +55,7 @@ const CacheKey = @import("key.zig").CacheKey;
 const Stripe = @import("stripe.zig").Stripe;
 const Directory = @import("dir_edit.zig").Directory;
 const insert = @import("insert.zig");
+const delete_mod = @import("delete.zig");
 const recover = @import("recover.zig");
 const response = @import("response.zig");
 const url_mod = @import("url.zig");
@@ -123,6 +128,16 @@ pub const Stored = struct {
     /// Whether the stripe was synced first, to keep recovery able to find
     /// what was written.
     synced_first: bool,
+};
+
+pub const Deleted = struct {
+    key: CacheKey,
+    span_index: usize,
+    block_index: usize,
+    /// The head entries removed (normally one).
+    removed: []const delete_mod.Removed,
+    /// Head entries ATS no longer trusts, left as they are.
+    stale: usize,
 };
 
 pub const Store = struct {
@@ -254,6 +269,34 @@ pub const Store = struct {
             .resident = if (plan.update) |u| (if (u.moved) "refiled" else if (u.rewritten) "rewritten" else null) else null,
             .synced_first = synced_first,
         };
+    }
+
+    /// Removes `key`'s object, as ATS's `Cache::remove` does
+    /// (`delete.removeHeads`): its head entries leave the live directory
+    /// under the stripe's lock, so a reader either finds the object or
+    /// misses it. A read already under way goes on to its end, as in ATS:
+    /// the Docs stay where they are, and `dir.stillValid` checks only where
+    /// the writer is (ATS's `dir_valid`). Nothing is written to the content area; the
+    /// directory is marked dirty (`Directory::delete_entry`), so the next
+    /// sync writes it. Until then a crash brings the object back, as in
+    /// ATS. `removed` is empty when nothing was cached.
+    pub fn delete(self: *Store, arena: std.mem.Allocator, key: CacheKey) !Deleted {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        const ref = self.cache.home(&key);
+        const s = try self.cache.stripe(ref.span_index, ref.block_index);
+        const o = self.owned.get(s) orelse return error.NotOwned;
+        if (o.failure(self.io) != null) return error.StripeFailed;
+        // The probe reads under the stripe's lock; only stores change the
+        // directory, and the store lock keeps them out until the removal.
+        const probe = try self.cache.probe(arena, s, &key);
+        if (probe.chain_error != null) return error.CorruptChain;
+        const r = blk: {
+            o.live.lock.lockUncancelable(self.io);
+            defer o.live.lock.unlock(self.io);
+            break :blk try delete_mod.removeHeads(arena, &o.live.dir, probe);
+        };
+        return .{ .key = key, .span_index = ref.span_index, .block_index = ref.block_index, .removed = r.removed, .stale = r.stale };
     }
 
     /// Writes the Docs (`Writer` takes the stripe's lock to change the

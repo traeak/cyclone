@@ -88,9 +88,20 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
     var reuse = keep_alive;
     if (method == .PUT or method == .PATCH) {
         resp = try put(svc, io, arena, target, request, body_buffer, options, method == .PATCH, &reuse);
+    } else if (method == .DELETE) {
+        // A body, if any, is not read.
+        if (request.head.content_length orelse 0 != 0 or request.head.transfer_encoding != .none) reuse = false;
+        resp = switch (try route(arena, target, request)) {
+            .request => |req| if (req.op == .object and req.alt == null)
+                try svc.delete(arena, req.target, req.key_only)
+            else
+                try plain(arena, 404, help),
+            .not_found => try plain(arena, 404, help),
+            .bad => |why| try plain(arena, 400, why),
+        };
     } else if (method != .GET and method != .HEAD) {
-        resp = try plain(arena, 405, "only GET, HEAD, PUT and PATCH\n");
-        resp.fields = &.{.{ .name = "Allow", .value = "GET, HEAD, PUT, PATCH" }};
+        resp = try plain(arena, 405, "only GET, HEAD, PUT, PATCH and DELETE\n");
+        resp.fields = &.{.{ .name = "Allow", .value = "GET, HEAD, PUT, PATCH, DELETE" }};
         // The body, if any, is not read.
         reuse = false;
     } else switch (try route(arena, target, request)) {
@@ -168,6 +179,8 @@ const help =
     \\                            body: a response head alone: new headers for the
     \\                            cached alternate the request selects, as ATS
     \\                            writes them after a 304 (the merge is the caller's)
+    \\  DELETE /v1/object/KEY     or ?url=U    (--writable)
+    \\                            removes the object, as ATS's remove does
     \\
     \\KEY is a cache key in hex; U a cache-key URL, percent-encoded. Without alt,
     \\the alternate is chosen as ATS would for this request's header fields.

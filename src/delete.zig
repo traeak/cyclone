@@ -19,6 +19,7 @@ const CacheKey = @import("key.zig").CacheKey;
 const Cache = @import("cache.zig").Cache;
 const Stripe = @import("stripe.zig").Stripe;
 const Directory = @import("dir_edit.zig").Directory;
+const Probe = @import("cache.zig").Probe;
 
 pub const Removed = struct {
     /// Entry index within the segment.
@@ -58,21 +59,14 @@ pub const Deleter = struct {
         const s = try self.cache.stripe(ref.span_index, ref.block_index);
         const probe = try self.cache.probe(arena, s, key);
         if (probe.chain_error != null) return error.CorruptChain;
-        var removed: std.ArrayList(Removed) = .empty;
-        var stale: usize = 0;
-        for (probe.candidates) |c| {
-            if (c.verdict != .first_key) continue;
-            if (!c.valid) {
-                stale += 1;
-                continue;
-            }
-            const d = try self.directory(s);
-            if (try d.remove(probe.slot, c.dir.offset())) try removed.append(arena, .{ .index = c.index, .offset = c.offset });
-        }
-        return .{ .span_index = ref.span_index, .block_index = ref.block_index, .removed = removed.items, .stale = stale };
+        // The directory is read only when there is something to remove.
+        const r = if (removable(probe)) try removeHeads(arena, try self.directory(s), probe) else Removal{ .stale = staleHeads(probe) };
+        return .{ .span_index = ref.span_index, .block_index = ref.block_index, .removed = r.removed, .stale = r.stale };
     }
 
     /// The directory of `s` being changed, read from the span the first time.
+    /// (`cyclone-d --writable` removes from its live directory instead:
+    /// `Store.delete`.)
     pub fn directory(self: *Deleter, s: *Stripe) !*Directory {
         if (self.dirs.get(s)) |d| return d;
         const d = try self.gpa.create(Directory);
@@ -83,3 +77,35 @@ pub const Deleter = struct {
         return d;
     }
 };
+
+pub const Removal = struct {
+    removed: []const Removed = &.{},
+    stale: usize = 0,
+};
+
+/// Removes from `d` every valid entry of `probe` whose Doc has the key as
+/// its `first_key` (`CacheVC::removeEvent`: the Doc read, then
+/// `Directory::remove` by the entry's offset). `probe` must be of `d`'s
+/// directory as it is: nothing may change it in between.
+pub fn removeHeads(arena: std.mem.Allocator, d: *Directory, probe: Probe) !Removal {
+    var removed: std.ArrayList(Removed) = .empty;
+    for (probe.candidates) |c| {
+        if (c.verdict != .first_key or !c.valid) continue;
+        if (try d.remove(probe.slot, c.dir.offset())) try removed.append(arena, .{ .index = c.index, .offset = c.offset });
+    }
+    return .{ .removed = removed.items, .stale = staleHeads(probe) };
+}
+
+fn removable(probe: Probe) bool {
+    for (probe.candidates) |c| if (c.verdict == .first_key and c.valid) return true;
+    return false;
+}
+
+/// Head entries for the key ATS no longer trusts (`dir_valid`): left.
+fn staleHeads(probe: Probe) usize {
+    var n: usize = 0;
+    for (probe.candidates) |c| {
+        if (c.verdict == .first_key and !c.valid) n += 1;
+    }
+    return n;
+}

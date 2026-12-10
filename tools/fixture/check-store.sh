@@ -14,6 +14,10 @@
 #  1. With ATS: cyclone-d started --writable and stopped, storing nothing
 #     (it runs ATS's recovery and writes the directory back): ATS then
 #     serves exactly what it serves on the untouched copy.
+#  1b. With ATS: three objects step 1 serves removed by DELETE, a miss on
+#     cyclone-d at once; ATS then serves the rest of step 1 and not them,
+#     the directory written on SIGTERM or by a periodic sync before a kill.
+#     Negative control: with no directory written ATS serves all three.
 #  2. Refused, changing nothing: a start where ATS's recovery would clear
 #     the whole directory. Then the objects stored, four PUTs at a time
 #     while other clients read recorded objects: each is read back from
@@ -58,7 +62,7 @@ problems=0
 . "$here/ats-lib.sh"
 
 start_d() { # DIR LOG
-  "$bin/cyclone-d" $(spans_of "$1") --writable --listen "127.0.0.1:$dport" > "$2" 2>&1 &
+  "$bin/cyclone-d" $(spans_of "$1") --writable --listen "127.0.0.1:$dport" ${D_ARGS:-} > "$2" 2>&1 &
   d_pid=$!
   for _ in $(seq 100); do
     curl -s -o /dev/null "http://127.0.0.1:$dport/v1/stripes" && return 0
@@ -145,6 +149,60 @@ if [ -n "$prefix" ]; then
   w expect "$tmp/snap.json" "$tmp/before.json" "$tmp/before.json" "$tmp/zero.ts.recovery" > "$tmp/zero.want" 2> /dev/null
   compare "ATS after cyclone-d started --writable and stopped" "$tmp/zero.want" "$tmp/zero.got" || true
   rm -rf "$tmp/z"
+
+  # 1b. Deletes on what step 1 serves: one small object and two large ones
+  # (the second by key), each read from cyclone-d before its DELETE (200)
+  # and a miss right after it; a second DELETE of it, and one of a URL never
+  # cached, are 404. Then the directory written by the sync on SIGTERM,
+  # or, in a second run, by a periodic sync before cyclone-d is killed:
+  # ATS serves every other object step 1 serves, and none of the three.
+  # Negative control: no directory written (no_directory), and ATS still
+  # serves the three.
+  { grep '/small/' "$tmp/zero.want" | head -1; grep '/large/' "$tmp/zero.want" | head -2; } | cut -f1 > "$tmp/del.urls"
+  grep -v -F -f "$tmp/del.urls" "$tmp/zero.want" > "$tmp/del.want"
+  del_run() { # NAME STOP FAULT
+    copy "$tmp/$1"
+    CYCLONE_INSERT_FAULT=$3 D_ARGS="--sync-interval 1" start_d "$tmp/$1" "$tmp/$1.log"
+    i=0
+    while read -r u; do
+      i=$((i + 1))
+      q=$(enc "$u")
+      if [ $i = 2 ]; then
+        path=/v1/object/$(curl -s "http://127.0.0.1:$dport/v1/key?url=$q" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["key"])')
+      else
+        path="/v1/object?url=$q"
+      fi
+      pre=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$q" || echo 000)
+      del=$(curl -s -o "$tmp/$1.del$i" -w '%{http_code}' -X DELETE "http://127.0.0.1:$dport$path" || echo 000)
+      post=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$q" || echo 000)
+      again=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "http://127.0.0.1:$dport$path" || echo 000)
+      [ "$pre $del $post $again" = "200 200 404 404" ] || problem "$1: $u read $pre, DELETE $del, read $post, DELETE again $again (want 200 200 404 404): $(cat "$tmp/$1.del$i")"
+    done < "$tmp/del.urls"
+    none=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "http://127.0.0.1:$dport/v1/object?url=$(enc "$origin/never/cached")" || echo 000)
+    [ "$none" = 404 ] || problem "$1: DELETE of a URL never cached answered $none, not 404"
+    if [ "$2" = kill ]; then
+      sleep 2.5
+      kill -KILL "$d_pid"
+      { wait "$d_pid"; } 2> /dev/null || true
+      d_pid=
+    else
+      stop_d "$tmp/$1.log"
+    fi
+    ats "$tmp/$1" "$1"
+  }
+  del_run del term none
+  compare "ATS after cyclone-d deleted 3 objects and stopped" "$tmp/del.want" "$tmp/del.got" || true
+  del_run delk kill none
+  compare "ATS after cyclone-d deleted 3 objects, synced and was killed" "$tmp/del.want" "$tmp/delk.got" || true
+  del_run deln term no_directory
+  kept=$(grep -c -F -f "$tmp/del.urls" "$tmp/deln.got" | tr -d ' ')
+  served=$(grep -F -f "$tmp/del.urls" "$tmp/deln.got" | awk -F'\t' '$2 == 200' | wc -l | tr -d ' ')
+  if [ "$served" = 3 ]; then
+    echo "control no_directory: ATS serves the 3 objects deleted from a directory never written"
+  else
+    problem "control no_directory: ATS served $served of the 3 deleted objects ($kept fetched); the check would not see a delete lost"
+  fi
+  rm -rf "$tmp/del" "$tmp/delk" "$tmp/deln"
 fi
 
 # Refused: a copy whose recovery would clear the whole directory (a run cut
