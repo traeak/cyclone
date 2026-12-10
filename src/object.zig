@@ -347,10 +347,67 @@ pub const BodyReader = struct {
         return r.chain.range.end - r.pos;
     }
 
+    /// Where the next bytes of the range are, without reading them.
+    pub const Extent = union(enum) {
+        /// In the head fragment `openHead` read.
+        memory: []const u8,
+        /// On the span, at `offset`.
+        span: struct { file: Io.File, offset: u64, len: u64 },
+    };
+
+    /// The next bytes of the range, up to `max`, never across a fragment
+    /// boundary, and moves past them without reading them; null at the
+    /// end. A data fragment's Doc header is checked as `read` checks it,
+    /// but bytes read from the span after this are not checked again:
+    /// only for a span no writer changes (`cyclone-d` without
+    /// `--writable`).
+    pub fn next(r: *BodyReader, max: u64) Error!?Extent {
+        if (r.pos >= r.chain.range.end or max == 0) return null;
+        const at = try r.locate(max);
+        r.pos += at.len;
+        return at.extent();
+    }
+
     /// Reads up to `dest.len` bytes of the range, never across a fragment
     /// boundary. Returns 0 at the end of the range.
     pub fn read(r: *BodyReader, dest: []u8) Error!usize {
         if (r.pos >= r.chain.range.end or dest.len == 0) return 0;
+        const at = try r.locate(dest.len);
+        const n: usize = @intCast(at.len);
+        switch (at.extent()) {
+            .memory => |b| @memcpy(dest[0..n], b),
+            .span => |e| {
+                const io = r.cache.io;
+                if (read_fault.pause) |p| pauseOnce(io, p);
+                const got = try e.file.readPositionalAll(io, dest[0..n], e.offset);
+                // Each read, as `handleReadDone` checks each: the writer
+                // may have reached the fragment since it was found.
+                const f = r.chain.fragments[r.frag];
+                if (!read_fault.unchecked and !dir_mod.stillValid(r.head.stripe, f.dir.?, f.mark)) return error.FragmentChanged;
+                if (got != n) return error.Truncated;
+            },
+        }
+        r.pos += n;
+        return n;
+    }
+
+    const Located = struct {
+        r: *BodyReader,
+        /// Offset of the bytes on the span.
+        offset: u64,
+        len: u64,
+        /// Offset of the bytes in the head fragment, when there.
+        in_memory: ?u64,
+
+        fn extent(l: Located) Extent {
+            if (l.in_memory) |start| return .{ .memory = l.r.head.fragment[@intCast(start)..][0..@intCast(l.len)] };
+            return .{ .span = .{ .file = l.r.head.stripe.span.file, .offset = l.offset, .len = l.len } };
+        }
+    };
+
+    /// The next bytes at `pos`, up to `max`, in the fragment `frag` is
+    /// moved to; a data fragment's Doc header checked once.
+    fn locate(r: *BodyReader, max: u64) Error!Located {
         while (r.frag < r.chain.fragments.len) {
             const f = r.chain.fragments[r.frag];
             if (r.pos >= f.body_start + f.data_len) {
@@ -361,32 +418,19 @@ pub const BodyReader = struct {
             const off = f.offset orelse return error.Incomplete;
             if (r.pos < f.body_start) return error.Incomplete; // a gap
             const end = @min(f.body_start + f.data_len, r.chain.range.end);
-            const n: usize = @intCast(@min(dest.len, end - r.pos));
+            const n = @min(max, end - r.pos);
             const within = r.pos - f.body_start;
-            const in_memory = r.head.doc.prefixLen() + within + n <= r.head.fragment.len;
-            if (f.in_head and in_memory) {
-                const start = r.head.doc.prefixLen() + within;
-                @memcpy(dest[0..n], r.head.fragment[@intCast(start)..][0..n]);
-            } else {
-                // A data fragment, or a head whose body `openHead` left on
-                // the span (its Doc already checked there).
-                const file = r.head.stripe.span.file;
-                const io = r.cache.io;
-                if (!f.in_head and !r.checked) {
-                    const d = try doc_mod.readHeader(io, file, r.cache.config.hash_type, off);
-                    if (d.magic != fmt_doc.magic or !d.key.eql(&f.key) or d.dataLen() != f.data_len) return error.FragmentChanged;
-                    r.checked = true;
-                }
-                const at = off + f.doc.?.prefixLen() + within;
-                if (read_fault.pause) |p| pauseOnce(io, p);
-                const got = try file.readPositionalAll(io, dest[0..n], at);
-                // Each read, as `handleReadDone` checks each: the writer
-                // may have reached the fragment since it was found.
-                if (!read_fault.unchecked and !dir_mod.stillValid(r.head.stripe, f.dir.?, f.mark)) return error.FragmentChanged;
-                if (got != n) return error.Truncated;
+            const start = f.doc.?.prefixLen() + within;
+            // A head whose body `openHead` left on the span has its Doc
+            // checked already.
+            if (f.in_head and start + n <= r.head.fragment.len)
+                return .{ .r = r, .offset = off + start, .len = n, .in_memory = start };
+            if (!f.in_head and !r.checked) {
+                const d = try doc_mod.readHeader(r.cache.io, r.head.stripe.span.file, r.cache.config.hash_type, off);
+                if (d.magic != fmt_doc.magic or !d.key.eql(&f.key) or d.dataLen() != f.data_len) return error.FragmentChanged;
+                r.checked = true;
             }
-            r.pos += n;
-            return n;
+            return .{ .r = r, .offset = off + start, .len = n, .in_memory = null };
         }
         return error.Incomplete;
     }

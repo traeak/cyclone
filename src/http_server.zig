@@ -20,6 +20,7 @@
 //! own header fields.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const service = @import("service.zig");
@@ -49,6 +50,7 @@ pub fn serveConnection(svc: *service.Service, io: Io, stream: net.Stream, option
     var out = stream.writer(io, buffers[read_buffer_len..][0..write_buffer_len]);
     const body_buffer = buffers[read_buffer_len + write_buffer_len ..];
     var server: std.http.Server = .init(&in.interface, &out.interface);
+    noDelay(stream.socket.handle);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
 
@@ -66,7 +68,7 @@ pub fn serveConnection(svc: *service.Service, io: Io, stream: net.Stream, option
             }
             return;
         };
-        const keep_alive = handle(svc, io, arena_state.allocator(), &request, body_buffer, options) catch |err| {
+        const keep_alive = handle(svc, io, arena_state.allocator(), &request, body_buffer, stream.socket.handle, options) catch |err| {
             std.debug.print("cyclone-d: connection closed: {s}\n", .{@errorName(err)});
             return;
         };
@@ -75,7 +77,7 @@ pub fn serveConnection(svc: *service.Service, io: Io, stream: net.Stream, option
 }
 
 /// Answers one request. Returns whether the connection may be reused.
-fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std.http.Server.Request, body_buffer: []u8, options: Options) !bool {
+fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std.http.Server.Request, body_buffer: []u8, socket: net.Socket.Handle, options: Options) !bool {
     const start = Io.Clock.awake.now(io);
     const method = request.head.method;
     const target = try arena.dupe(u8, request.head.target);
@@ -98,7 +100,7 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
     }
 
     const len = resp.length() orelse 0;
-    try send(arena, request, resp, body_buffer, reuse);
+    try send(arena, request, resp, body_buffer, socket, reuse);
     if (options.access_log) {
         const us = start.durationTo(Io.Clock.awake.now(io)).toMicroseconds();
         std.debug.print("{s} {s} {d} {d} {d}us\n", .{ @tagName(method), target, resp.status, len, us });
@@ -299,7 +301,7 @@ fn plain(arena: std.mem.Allocator, status: u16, text: []const u8) !service.Respo
     return .{ .status = status, .body = .{ .bytes = text } };
 }
 
-fn send(arena: std.mem.Allocator, request: *std.http.Server.Request, resp: service.Response, body_buffer: []u8, keep_alive: bool) !void {
+fn send(arena: std.mem.Allocator, request: *std.http.Server.Request, resp: service.Response, body_buffer: []u8, socket: net.Socket.Handle, keep_alive: bool) !void {
     const status: std.http.Status = @fromBackingInt(@intCast(resp.status));
     const headers = try arena.alloc(std.http.Header, resp.fields.len);
     for (resp.fields, headers) |f, *h| h.* = .{ .name = f.name, .value = f.value };
@@ -325,6 +327,8 @@ fn send(arena: std.mem.Allocator, request: *std.http.Server.Request, resp: servi
                 // HEAD: the writer counts a known length off without
                 // sending, and nothing is read.
                 if (body.len) |len| try bw.writer.splatByteAll(0, @intCast(len));
+            } else if (have_sendfile and body.extentFn != null and body.len != null) {
+                try sendExtents(&bw, body, socket);
             } else {
                 // Pull straight into the body writer's buffer.
                 var sent: u64 = 0;
@@ -340,6 +344,54 @@ fn send(arena: std.mem.Allocator, request: *std.http.Server.Request, resp: servi
             try bw.end();
         },
     }
+}
+
+const have_sendfile = builtin.os.tag == .linux;
+
+/// Sends a body by where its bytes are: those in memory through the body
+/// writer, those on a span by `sendfile`, page cache to socket, never
+/// copied into this process.
+fn sendExtents(bw: *std.http.BodyWriter, body: service.Source, socket: net.Socket.Handle) !void {
+    const linux = std.os.linux;
+    var sent: u64 = 0;
+    while (try body.next(std.math.maxInt(u64))) |e| switch (e) {
+        .memory => |b| {
+            try bw.writer.writeAll(b);
+            sent += b.len;
+        },
+        .span => |x| {
+            // The response head and the bytes buffered go first.
+            try bw.writer.flush();
+            try bw.http_protocol_output.flush();
+            var off: linux.off_t = @intCast(x.offset);
+            var left = x.len;
+            while (left > 0) {
+                const rc = linux.sendfile(socket, x.file.handle, &off, @intCast(@min(left, 0x7ffff000)));
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {},
+                    .INTR => continue,
+                    else => return error.WriteFailed,
+                }
+                if (rc == 0) return error.Truncated;
+                left -= rc;
+            }
+            // Bytes the body writer did not see: it counts the length down
+            // itself, and `end` asserts it reached 0.
+            bw.state.content_length -= x.len;
+            sent += x.len;
+        },
+    };
+    if (sent != body.len.?) return error.Truncated;
+}
+
+/// TCP_NODELAY, as ATS sets it on client connections
+/// (`proxy.config.net.sock_option_flag_in`): a response head and its body
+/// written separately must not wait for the client's delayed ACK. Fails
+/// harmlessly on a unix socket.
+fn noDelay(socket: net.Socket.Handle) void {
+    if (builtin.os.tag != .linux) return;
+    const one: c_int = 1;
+    _ = std.os.linux.setsockopt(socket, std.os.linux.IPPROTO.TCP, std.os.linux.TCP.NODELAY, @ptrCast(&one), @sizeOf(c_int));
 }
 
 /// A 304 or 204: no Content-Length at all. `respond` would send

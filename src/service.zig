@@ -80,20 +80,35 @@ pub const Source = struct {
     readFn: *const fn (ptr: *anyopaque, dest: []u8) anyerror!usize,
     /// The total length, or null when it is not known up front.
     len: ?u64,
+    /// Set for a body the transport may send from the span without
+    /// reading it (`sendfile`): where its next bytes are, as
+    /// `BodyReader.next`. Only without a store: nothing checks bytes sent
+    /// that way after they are read.
+    extentFn: ?*const fn (ptr: *anyopaque, max: u64) anyerror!?object.BodyReader.Extent = null,
 
     /// Fills up to `dest.len` bytes; 0 at the end.
     pub fn read(s: Source, dest: []u8) !usize {
         return s.readFn(s.ptr, dest);
     }
 
-    fn ofBody(r: *object.BodyReader) Source {
-        const read_body = struct {
+    /// Where the next bytes are, up to `max`, past them; null at the end.
+    /// Only when `extentFn` is set; not mixed with `read`.
+    pub fn next(s: Source, max: u64) !?object.BodyReader.Extent {
+        return s.extentFn.?(s.ptr, max);
+    }
+
+    fn ofBody(r: *object.BodyReader, extents: bool) Source {
+        const body_fns = struct {
             fn read(ptr: *anyopaque, dest: []u8) anyerror!usize {
                 const br: *object.BodyReader = @ptrCast(@alignCast(ptr));
                 return br.read(dest);
             }
-        }.read;
-        return .{ .ptr = r, .readFn = read_body, .len = r.remaining() };
+            fn next(ptr: *anyopaque, max: u64) anyerror!?object.BodyReader.Extent {
+                const br: *object.BodyReader = @ptrCast(@alignCast(ptr));
+                return br.next(max);
+            }
+        };
+        return .{ .ptr = r, .readFn = body_fns.read, .len = r.remaining(), .extentFn = if (extents) body_fns.next else null };
     }
 };
 
@@ -313,7 +328,7 @@ pub const Service = struct {
                 fields[1] = .{ .name = "X-Cyclone-Cache", .value = "hit" };
                 return .{ .status = 412, .fields = fields, .body = .{ .bytes = try stringify(arena, .{ .@"error" = "a precondition (If-Match or If-Unmodified-Since) failed against the cached response" }) } };
             },
-            else => return bodyResponse(arena, svc.cache, res, ranged),
+            else => return bodyResponse(arena, svc.cache, res, ranged, svc.store == null),
         }
     }
 
@@ -471,7 +486,8 @@ const not_copied = [_][]const u8{
     "Content-Length", "Content-Range",
 };
 
-fn bodyResponse(arena: std.mem.Allocator, cache: *Cache, res: *report.ObjectResult, ranged: bool) !Response {
+/// `extents`: the body may be sent from the span unread (no store).
+fn bodyResponse(arena: std.mem.Allocator, cache: *Cache, res: *report.ObjectResult, ranged: bool, extents: bool) !Response {
     const r = &res.report;
     const head = &res.head.?;
     const c = res.chain.?;
@@ -504,7 +520,7 @@ fn bodyResponse(arena: std.mem.Allocator, cache: *Cache, res: *report.ObjectResu
 
     const reader = try arena.create(object.BodyReader);
     reader.* = .init(cache, head, c);
-    return .{ .status = status, .reason = reason, .fields = fields.items, .body = .{ .stream = .ofBody(reader) } };
+    return .{ .status = status, .reason = reason, .fields = fields.items, .body = .{ .stream = .ofBody(reader, extents) } };
 }
 
 fn parseKey(hash_type: @import("hash.zig").HashType, text: []const u8, key_only: bool) ?CacheKey {

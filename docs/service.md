@@ -46,6 +46,14 @@ What a request reads from the spans, with directories in memory:
 | body, data in a head Doc larger than 64 KB | that Doc header, then its header (the alternates); the data read as it is sent, 32 KB at a time, each read checked again |
 | body of N more fragments | for each, its Doc header when the chain is followed, the header again and the data when it is read |
 
+Without `--writable`, body data on a span is not read into cyclone-d at all:
+it goes from the page cache to the socket by `sendfile`, a fragment at a
+time (bytes in a head fragment already read are written as they are).
+With `--writable` it is read 32 KB at a time and each read checked again,
+since a store may overwrite it meanwhile; bytes `sendfile` sent could not
+be checked before the client has them. Client connections get
+`TCP_NODELAY`, as ATS sets it by default (`proxy.config.net.sock_option_flag_in`).
+
 With `--disk-directories`, each lookup also reads the bucket's entries, 10
 bytes at a time (usually two reads).
 
