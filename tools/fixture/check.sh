@@ -723,4 +723,18 @@ else
   echo "skip  wrapped stripe (no $wfix; tools/fixture/make-fixture.sh ATS_PREFIX $wfix wrapped)"
 fi
 
+# 23. Stores to different stripes at once (check-stripes.sh): an upload
+#     held on one stripe does not hold up a store to another; one to the
+#     same stripe waits for it; sixteen stores at once on four stripes are
+#     read back, and ATS serves them and every recorded object it still
+#     serves as recorded. Negative control: one lock for every store.
+#     Needs ATS.
+if [ -n "${ATS_PREFIX:-}" ]; then
+  out=$("$(dirname "$0")/check-stripes.sh" "$fix" "$ATS_PREFIX" 2>&1) || true
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  check "stores to different stripes at once" "0 problems" "$(echo "$out" | tail -1)"
+else
+  echo "skip  stores to different stripes at once (needs ATS_PREFIX)"
+fi
+
 exit $fail

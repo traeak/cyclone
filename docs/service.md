@@ -257,7 +257,7 @@ How it writes (`src/store.zig`):
   once requests have ended, and before a store would take the space written since the last
   write past a lap less 20 MB, beyond which ATS's recovery could no longer
   account for it. After a crash, recovery drops what was stored since the
-  last sync. A periodic sync copies the directory under the store lock
+  last sync. A periodic sync copies the directory under the stripe's lock
   and writes the copy while stores go on, as ATS's `CacheSync` does
   (those stores are in no directory on disk until the next sync); the
   sync before a lap and the one on stopping are written before anything
@@ -282,12 +282,16 @@ How it writes (`src/store.zig`):
   that entry is removed, as ATS's `openWriteCloseDir` removes it for a
   write closed with an error. Fragments filed after it stay, unreachable,
   as after ATS's aborted write. The stripe goes on.
-- A store holds the store lock while its body arrives: other stores,
-  `PATCH`, `DELETE` and the periodic sync wait for the slowest upload,
-  bounded by `--body-timeout`. On SIGTERM, uploads under way are cut off
-  (their side of the connection shut down) and dropped.
-- Not yet: stores to different stripes at once, and alternate
-  deletes. Readers in other processes are not planned: the
+- Stores to different stripes run at once, each stripe with its own
+  lock and aggregation buffer, as ATS's writers serialize on the stripe's
+  mutex alone. Stores to one stripe are one at a time: a store holds its
+  stripe's lock while its body arrives, so other stores, `PATCH` and
+  `DELETE` to that stripe, and its periodic sync, wait for the upload,
+  bounded by `--body-timeout`. (ATS lets writers to one stripe share its
+  aggregation buffer; that is not ported.) Directory copies are written
+  one at a time, whatever the stripe. On SIGTERM, uploads under way are
+  cut off (their side of the connection shut down) and dropped.
+- Not yet: stores to one stripe at once, and alternate deletes. Readers in other processes are not planned: the
   shared page they would have checked was dropped (PLAN.md, Step 3 D).
 
 Verified by `tools/fixture/check-store.sh` (check 17) against ATS master on

@@ -25,10 +25,11 @@ in; docs/format.md is the on-disk format with ATS source references.
   after every read (`dir.stillValid`, ATS's check in `handleReadDone`): a
   Doc read without that check may be the writer's new bytes. The writer
   takes the lock only to change the directory (`Writer.flush` moves
-  `agg_pos` before writing, as ATS does). Stores are one at a time
-  (`Store.lock`); a sync copies the directory under that lock and writes
-  the copy under `Store.sync_lock`, taken after it and never waiting for
-  it. The offline tools take no locks: with no writer, the
+  `agg_pos` before writing, as ATS does). Stores are one at a
+  time per stripe (`Owned.lock`, with the stripe's own `Writer`); stores
+  to different stripes run at once. A sync copies the directory under the
+  stripe's lock and writes the copy under `Store.sync_lock` (one for all
+  stripes), taken after it and never waiting for one. The offline tools take no locks: with no writer, the
   lock is never used.
 - **ATS master is the reference.** The source is at `../trafficserver`. When
   porting behaviour, port what ATS actually does, quirks included, and name
@@ -49,8 +50,8 @@ zig build -Doptimize=ReleaseFast       # what check.sh and benchmarks use
 zig build test                         # unit tests, golden replays included
 zig build dev                          # alt-encode, which tools/ats-httpinfo/build.sh runs
 zig fmt src                            # before committing
-tools/fixture/check.sh                 # 22 checks against the fixtures; needs a build first
-ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 to 18 and 20 to 22 also start ATS on what cyclone wrote (18 and 20 to 22 need it)
+tools/fixture/check.sh                 # 23 checks against the fixtures; needs a build first
+ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 to 18 and 20 to 23 also start ATS on what cyclone wrote (18 and 20 to 23 need it)
 ```
 
 `check.sh` needs `tests/fixtures/basic` (not committed). Making it needs an
@@ -87,7 +88,7 @@ without `tests/fixtures/wrapped` checks 15 to 22 are.
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `check-revalidate.sh`, `ats-lib.sh` (their shared ATS helpers), `alts-lib.sh` (what checks 21 and 22 share), `cut.py` (uploads cut off, stalled or head only, for check 17), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `check-revalidate.sh`, `check-stripes.sh`, `ats-lib.sh` (their shared ATS helpers), `alts-lib.sh` (what checks 21 and 22 share), `cut.py` (uploads cut off, stalled or head only, for check 17), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 

@@ -89,6 +89,9 @@ pub const Fault = enum {
     /// cyclone-d: a streamed store cut short leaves its earliest fragment's
     /// entry (`openWriteCloseDir` ignored).
     keep_aborted,
+    /// cyclone-d: every store takes one lock as well as its stripe's, as
+    /// before stores to different stripes went on at once.
+    one_lock,
 };
 
 /// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a
