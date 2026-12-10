@@ -87,7 +87,7 @@ without `tests/fixtures/wrapped` checks 15 to 21 are.
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `ats-lib.sh` (their shared ATS helpers) and `wrapped.py` (which objects a wrapped stripe must still serve) |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `ats-lib.sh` (their shared ATS helpers), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 
