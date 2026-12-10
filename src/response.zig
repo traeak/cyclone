@@ -28,14 +28,27 @@ pub fn alternateForHead(arena: std.mem.Allocator, url_text: []const u8, raw: []c
     return build(arena, url_text, try parseResponse(arena, raw, true), extra, now);
 }
 
-fn build(arena: std.mem.Allocator, url_text: []const u8, resp: Response, extra: []const http.Field, now: i64) !Built {
+/// The stored request's header fields for a GET of `url_text`: a Host
+/// field from the URL, then `extra`. What chooses among the cached
+/// alternates for such a request.
+pub fn requestFields(arena: std.mem.Allocator, url_text: []const u8, extra: []const http.Field) ![]const http.Field {
     const u = url.Url.parse(url_text) catch return error.BadUrl;
-    if (u.hasPathParams()) return error.PathParams;
-    const hu = try requestUrl(arena, url_text, u);
+    return hostAnd(arena, try requestUrl(arena, url_text, u), extra);
+}
+
+fn hostAnd(arena: std.mem.Allocator, hu: http.Url, extra: []const http.Field) ![]http.Field {
     var fields: std.ArrayList(http.Field) = .empty;
     const host = if (hu.port.len != 0) try std.fmt.allocPrint(arena, "{s}:{s}", .{ hu.host, hu.port }) else hu.host;
     try fields.append(arena, .{ .name = "Host", .value = host });
     try fields.appendSlice(arena, extra);
+    return fields.items;
+}
+
+fn build(arena: std.mem.Allocator, url_text: []const u8, resp: Response, extra: []const http.Field, now: i64) !Built {
+    const u = url.Url.parse(url_text) catch return error.BadUrl;
+    if (u.hasPathParams()) return error.PathParams;
+    const hu = try requestUrl(arena, url_text, u);
+    const fields = try hostAnd(arena, hu, extra);
 
     return .{
         .alt = .{
@@ -53,7 +66,7 @@ fn build(arena: std.mem.Allocator, url_text: []const u8, resp: Response, extra: 
                 .version_minor = 1,
                 .method = "GET",
                 .url = hu,
-                .fields = fields.items,
+                .fields = fields,
             },
             .response = resp.header,
             .wks_identity = null,

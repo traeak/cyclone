@@ -19,7 +19,9 @@ checked against body_for().
   /rev/N       as /alts/N, with an ETag and an X-Rev field counting the
                origin's responses; a request whose If-None-Match names the
                ETag gets a 304 (with Date, ETag, Cache-Control, Vary and
-               X-Rev), which ATS turns into a header-only update
+               X-Rev), which ATS turns into a header-only update; a request
+               with X-No-Store gets a 200 with Cache-Control: no-store
+               instead, so ATS revalidating an alternate deletes it
   /query?...   same path, the query makes the key differ
 
 /small/, /large/ and /rev/ responses carry an ETag: the first 16 hex digits of
@@ -84,7 +86,8 @@ class Handler(BaseHTTPRequestHandler):
             selector = ""
         body = body_for(self.path, selector)
         etag = '"%s"' % hashlib.sha256(body).hexdigest()[:16]
-        if rev and self.headers.get("If-None-Match") == etag:
+        no_store = rev and self.headers.get("X-No-Store") is not None
+        if rev and not no_store and self.headers.get("If-None-Match") == etag:
             self.send_response(304)
             self.send_header("ETag", etag)
             self.send_header("Cache-Control", "public, max-age=86400")
@@ -95,7 +98,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "public, max-age=86400")
+        self.send_header("Cache-Control", "no-store" if no_store else "public, max-age=86400")
         self.send_header("Last-Modified", "Mon, 05 Oct 2026 12:00:00 GMT")
         if self.path.startswith(("/small/", "/large/", "/rev/")):
             self.send_header("ETag", etag)

@@ -48,14 +48,17 @@ recover() {
 kind=alts
 hdr=Accept-Language
 # get N VALUE [only-if-cached]: through ATS; prints "STATUS SHA256 X-REV"
-# (X-Rev "-" when absent).
+# (X-Rev "-" when absent). With no_store set, the request carries
+# X-No-Store (the origin then answers no-store; see origin.py).
 get() {
-  python3 -I - "$proxy_port" "$1" "$2" "${3:-}" "$kind" "$hdr" <<'PY'
+  python3 -I - "$proxy_port" "$1" "$2" "${3:-}" "$kind" "$hdr" "${no_store:-}" <<'PY'
 import hashlib, http.client, sys
-port, n, lang, oic, kind, hdr = sys.argv[1:7]
+port, n, lang, oic, kind, hdr, no_store = sys.argv[1:8]
 h = {"Host": "origin.test", hdr: lang}
 if oic:
     h["Cache-Control"] = "only-if-cached"
+if no_store:
+    h["X-No-Store"] = "1"
 c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=30)
 c.request("GET", "/%s/%s" % (kind, n), headers=h)
 r = c.getresponse()
@@ -85,8 +88,13 @@ url_of() { echo "http://127.0.0.1:$origin_port/$kind/$1"; }
 describe() {
   u=$(url_of "$2")
   sp=$(spans_of "$1")
-  "$bin/cyc-doc" object $sp "$u" --alt 0 --json > "$3.obj0"
-  n=$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["alternates"]))' "$3.obj0")
+  # An object no longer cached (its last alternate deleted): its key alone.
+  if "$bin/cyc-doc" object $sp "$u" --alt 0 --json > "$3.obj0" 2> /dev/null; then
+    n=$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["alternates"]))' "$3.obj0")
+  else
+    echo "{\"gone\": true, \"key\": \"$("$bin/cyc-key" "$u")\"}" > "$3.obj0"
+    n=0
+  fi
   i=1
   while [ "$i" -lt "$n" ]; do
     "$bin/cyc-doc" object $sp "$u" --alt "$i" --json > "$3.obj$i"
@@ -123,10 +131,13 @@ def approx(length, sector=4096):
     r = -(-length // unit) * unit
     return -(-r // sector) * sector
 raw = open(base + ".raw").read().strip()
-objs = [json.load(open("%s.obj%d" % (base, i))) for i in range(n)]
+objs = [json.load(open("%s.obj%d" % (base, i))) for i in range(max(n, 1))]
 o = objs[0]
 key = o["key"]
-head = {k: o["head"][k] for k in ("total_len", "data_len", "first_key", "key", "single_fragment", "pinned")}
+if o.get("gone"):
+    o = {"head": None, "head_offset": None, "alternates": []}
+    objs = []
+head = o["head"] and {k: o["head"][k] for k in ("total_len", "data_len", "first_key", "key", "single_fragment", "pinned")}
 alts = []
 for a in o["alternates"]:
     a = dict(a)

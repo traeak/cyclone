@@ -306,7 +306,6 @@ pub const Store = struct {
         defer self.unlockStripe(o);
         if (o.failure(self.io) != null) return error.StripeFailed;
         if (o.writing.contains(keyId(key))) return error.Busy;
-        const d = &o.live.dir;
 
         // Checks first, changing nothing.
         const probe = try self.cache.probe(arena, s, &key);
@@ -316,23 +315,7 @@ pub const Store = struct {
             try insert.planHeaders(arena, self.cache, s, probe, key, earliest, alt, self.opts.insert, so)
         else
             try insert.planStoreBody(arena, self.cache, s, probe, key, earliest, alt, body, self.opts.insert, so);
-        var synced_first = false;
-        o.writer.forget(s);
-        try o.writer.reserve(s, d, plan.pieces);
-        const g = s.geometry;
-        const lap = g.skip + g.len - g.start;
-        if (self.sinceSync(o) + o.writer.reach(s) + insert.run_margin > lap) {
-            o.writer.forget(s);
-            try self.syncNow(o, .periodic);
-            synced_first = true;
-            try o.writer.reserve(s, d, plan.pieces);
-        }
-
-        // From here a failure leaves the stripe to recovery.
-        const done = self.write(o, plan.pieces) catch |err| {
-            o.fail(self.io, err);
-            return err;
-        };
+        const synced_first, const done = try self.writePlan(o, plan.pieces);
         return .{
             .key = key,
             .span_index = ref.span_index,
@@ -346,6 +329,96 @@ pub const Store = struct {
             .resident = if (plan.update) |u| (if (u.moved) "refiled" else if (u.rewritten) "rewritten" else null) else null,
             .synced_first = synced_first,
         };
+    }
+
+    /// Reserves `pieces` (synced first if the run would pass a lap) and
+    /// writes them; the stripe's lock is held. A failure after the reserve
+    /// leaves the stripe to recovery. Returns whether it synced first, and
+    /// the bytes written.
+    fn writePlan(self: *Store, o: *Owned, pieces: []const insert.Piece) !struct { bool, u64 } {
+        const s = o.stripe;
+        const d = &o.live.dir;
+        var synced_first = false;
+        o.writer.forget(s);
+        try o.writer.reserve(s, d, pieces);
+        const g = s.geometry;
+        const lap = g.skip + g.len - g.start;
+        if (self.sinceSync(o) + o.writer.reach(s) + insert.run_margin > lap) {
+            o.writer.forget(s);
+            try self.syncNow(o, .periodic);
+            synced_first = true;
+            try o.writer.reserve(s, d, pieces);
+        }
+        const done = self.write(o, pieces) catch |err| {
+            o.fail(self.io, err);
+            return err;
+        };
+        return .{ synced_first, done };
+    }
+
+    /// What an alternate delete did (`deleteAlternate`).
+    pub const AltDeleted = struct {
+        key: CacheKey,
+        span_index: usize,
+        block_index: usize,
+        /// The alternate deleted, by its old index, and how many are left.
+        alternate: usize,
+        left: usize,
+        /// No alternate left: the head entry removed, nothing written.
+        head_removed: bool,
+        evicted: bool,
+        resident: ?[]const u8,
+        bytes: u64,
+        synced_first: bool,
+    };
+
+    /// Deletes the alternate of `url_text`'s object that a GET with
+    /// `request` (after a Host field from the URL) selects, as ATS's writer
+    /// closed with no alternate does (`insert.planAltDelete`): a new head
+    /// with the rest, or, for the last one, the head entry removed. It is
+    /// a write (`open_write`), not a remove: refused while the URL is
+    /// being stored (`error.Busy`).
+    pub fn deleteAlternate(self: *Store, arena: std.mem.Allocator, url_text: []const u8, request: []const http.Field, sel: @import("select.zig").Config, now: i64) !AltDeleted {
+        const key = url_mod.cacheKey(url_text, .md5, .{}) catch return error.BadUrl;
+        const fields = try response.requestFields(arena, url_text, request);
+        const earliest = insert.randomEarliestKey(self.io, key);
+        const ref = self.cache.home(&key);
+        const s = try self.cache.stripe(ref.span_index, ref.block_index);
+        const o = self.owned.get(s) orelse return error.NotOwned;
+        self.lockControl(o, false);
+        defer self.unlockControl(o, false);
+        self.lockStripe(o);
+        defer self.unlockStripe(o);
+        if (o.failure(self.io) != null) return error.StripeFailed;
+        if (o.writing.contains(keyId(key))) return error.Busy;
+        const probe = try self.cache.probe(arena, s, &key);
+        if (probe.chain_error != null) return error.CorruptChain;
+        const so: insert.StoreOptions = .{ .update = self.opts.update, .select = sel, .now = now };
+        const plan = try insert.planAltDeleteSelected(arena, self.cache, s, probe, key, earliest, fields, self.opts.insert, so);
+        const u = plan.update.?;
+        var r: AltDeleted = .{
+            .key = key,
+            .span_index = ref.span_index,
+            .block_index = ref.block_index,
+            .alternate = u.replaced.?,
+            .left = u.count,
+            .head_removed = plan.remove_head != null,
+            .evicted = u.evicted,
+            .resident = if (u.moved) "refiled" else if (u.rewritten) "rewritten" else null,
+            .bytes = 0,
+            .synced_first = false,
+        };
+        if (plan.remove_head) |e| {
+            // `directory.remove(&first_key, ..., &od->first_dir)`, under
+            // the lock readers take.
+            const g = s.geometry;
+            o.live.lock.lockUncancelable(self.io);
+            defer o.live.lock.unlock(self.io);
+            _ = try o.live.dir.remove(@import("format/dir.zig").Slot.of(&key, g.segments, g.buckets), e.offset());
+            return r;
+        }
+        r.synced_first, r.bytes = try self.writePlan(o, plan.pieces);
+        return r;
     }
 
     /// Removes `key`'s object, as ATS's `Cache::remove` does

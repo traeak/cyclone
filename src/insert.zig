@@ -98,6 +98,9 @@ pub const Fault = enum {
     /// cyclone-d: a store cut short drops every Doc in the buffer, other
     /// stores' too (the control for dropping its own alone).
     drop_all,
+    /// An alternate delete keeps the old head's resident body even when it
+    /// is the deleted alternate's own (`move_resident_alt` not cleared).
+    keep_deleted_resident,
 };
 
 /// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a
@@ -177,6 +180,9 @@ pub const Plan = struct {
     /// For an object cached already (`planUpdate`): what happened to its
     /// vector.
     update: ?UpdateResult = null,
+    /// For an alternate delete (`planAltDelete`) that leaves no
+    /// alternates: the head entry to remove, with nothing written.
+    remove_head: ?dir_fmt.Dir = null,
 };
 
 /// The records.yaml settings an update of a cached object depends on.
@@ -429,6 +435,72 @@ pub fn planHeaderUpdate(arena: std.mem.Allocator, first_key: CacheKey, earliest_
     const pieces = try arena.alloc(Piece, 1);
     pieces[0] = head;
     return .{ .pieces = pieces, .alternate = a, .update = result };
+}
+
+/// Deletes the cached alternate that `request` (the request's header
+/// fields) selects, in stripe `s` whose probe for the key is `probe`, as
+/// ATS's writer closed with no alternate set does (`CacheAction_t::DELETE`
+/// after a revalidation whose answer may not be cached: `close_write`, so
+/// `CacheVC::updateVector` with `f.update` and no `alternate`). Refused as
+/// `planHeaders` is: `error.NotCached`, `error.NoAlternate`,
+/// `error.BadVector`.
+pub fn planAltDeleteSelected(arena: std.mem.Allocator, cache: *Cache, s: *Stripe, probe: cache_mod.Probe, first_key: CacheKey, earliest_key: CacheKey, request: []const http.Field, opts: Options, so: StoreOptions) !Plan {
+    const fields = try select.normalizeAcceptEncoding(arena, request, so.select.normalize_ae);
+    const existing = (try existingFor(arena, cache, s, probe)) orelse return error.NotCached;
+    const chosen = try select.select(arena, so.select, fields, existing.alternates, so.now);
+    const target = chosen.index orelse return error.NoAlternate;
+    return planAltDelete(arena, first_key, earliest_key, opts, existing, target, so.update);
+}
+
+/// The delete of alternate `target` of a cached object (`updateVector`
+/// with `!vec`): the alternate leaves the vector, found again by its
+/// object key (`get_alternate_index` by `update_key`). With none left,
+/// the head's entry is removed (`directory.remove(&first_key, ...,
+/// &od->first_dir)`) and nothing written (`remove_head`). Otherwise a new
+/// head Doc carries the rest, over the old one, as a header-only update
+/// writes it: a resident body is copied into it under
+/// `alt_rewrite_max_size`, else its entry moved to its own key; unless
+/// the body is the deleted alternate's own (`update_key ==
+/// single_doc_key` with `!vec` clears `move_resident_alt`), which goes
+/// with the old head. Alternate 0 is still evicted when the vector holds
+/// `max_alts` or more after the removal (`alternate_index` is then
+/// `CACHE_ALT_REMOVED`, below 0). The deleted alternate's fragments stay
+/// where they are, as in ATS.
+pub fn planAltDelete(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, opts: Options, existing: Existing, target: usize, uo: UpdateOptions) !Plan {
+    const old = existing.alternates[target];
+    var alts: std.ArrayList(http.Alternate) = .empty;
+    try alts.appendSlice(arena, existing.alternates);
+    const index = altIndex(alts.items, old.object_key) orelse target;
+    _ = alts.orderedRemove(index);
+    var result: UpdateResult = .{ .index = index, .count = alts.items.len, .replaced = target, .evicted = false, .moved = false, .rewritten = false };
+    if (alts.items.len == 0) {
+        return .{ .pieces = &.{}, .alternate = old, .update = result, .remove_head = existing.entry };
+    }
+    // `openWriteStartDone`: the old head's own body.
+    var move_resident = existing.doc.singleFragment();
+    const single_doc_key = existing.doc.key;
+    if (old.object_key.eql(&single_doc_key)) move_resident = false;
+    if (opts.fault == .keep_deleted_resident) move_resident = existing.doc.singleFragment();
+    if (uo.max_alts > 1 and alts.items.len >= uo.max_alts) {
+        if (move_resident and altIndex(alts.items, single_doc_key) == 0) move_resident = false;
+        _ = alts.orderedRemove(0);
+        result.evicted = true;
+        result.count = alts.items.len;
+    }
+    var resident: ?Resident = null;
+    // `small_doc && have_res_alt && f.update && !total_len`.
+    if (move_resident and existing.data.len < uo.alt_rewrite_max_size) {
+        move_resident = false;
+        result.rewritten = true;
+        resident = .{ .key = single_doc_key, .data = existing.data };
+    }
+    result.moved = move_resident;
+    const vector = try marshal.encodeVector(arena, alts.items, opts.marshal);
+    var head = try headPiece(arena, first_key, earliest_key, vector, .{ .bytes = &.{} }, false, resident);
+    head.update = .{ .old = existing.entry, .moved = if (move_resident) single_doc_key else null };
+    const pieces = try arena.alloc(Piece, 1);
+    pieces[0] = head;
+    return .{ .pieces = pieces, .alternate = old, .update = result };
 }
 
 /// `set_http_info`'s test for an empty object: a Content-Length of 0, or a
@@ -1212,4 +1284,77 @@ test "a header-only update saying the body is empty is refused" {
     var no_content = revalidated(&.{});
     no_content.response.?.status = 204;
     try testing.expectError(error.EmptyObject, planHeaderUpdate(a, t.first, UpdateTest.key(2), no_content, .{}, ex, 0, .{}));
+}
+
+test "deleting the last alternate removes the head entry and writes nothing" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "hello", .{});
+    const p = try planAltDelete(a, t.first, UpdateTest.key(2), .{}, try existingFrom(a, p0, 100), 0, .{});
+    try testing.expectEqual(0, p.pieces.len);
+    try testing.expectEqual(100, p.remove_head.?.offset());
+    try testing.expectEqual(0, p.update.?.count);
+    try testing.expectEqual(0, p.update.?.replaced.?);
+}
+
+test "deleting the resident alternate: a vector-only head, its body neither moved nor copied" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "hello", .{});
+    const p1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "world", .{}, try existingFrom(a, p0, 100), null, .{});
+    // Alternate 1 ("world", key 2) is resident; it is deleted.
+    const p = try planAltDelete(a, t.first, UpdateTest.key(3), .{}, try existingFrom(a, p1, 200), 1, .{});
+    const u = p.update.?;
+    try testing.expect(p.remove_head == null);
+    try testing.expect(!u.moved and !u.rewritten and !u.evicted);
+    try testing.expectEqual(1, u.count);
+    const h = UpdateTest.head(p);
+    try testing.expect(h.key.eql(&UpdateTest.key(3).prev()));
+    try testing.expectEqual(0, UpdateTest.headData(p).len);
+    try testing.expect(p.pieces[0].update.?.moved == null);
+    try testing.expectEqual(200, p.pieces[0].update.?.old.offset());
+    var buf: [8]CacheKey = undefined;
+    const keys = try t.objectKeys(p, &buf);
+    try testing.expectEqual(1, keys.len);
+    try testing.expect(keys[0].eql(&UpdateTest.key(1)));
+    // The control: the deleted alternate's body copied into the head.
+    const c = try planAltDelete(a, t.first, UpdateTest.key(3), .{ .fault = .keep_deleted_resident }, try existingFrom(a, p1, 200), 1, .{});
+    try testing.expect(c.update.?.rewritten);
+}
+
+test "deleting another alternate keeps the resident body: copied when small, else refiled" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "hello", .{});
+    const p1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "world", .{}, try existingFrom(a, p0, 100), null, .{});
+    const ex = try existingFrom(a, p1, 200);
+    const p = try planAltDelete(a, t.first, UpdateTest.key(3), .{}, ex, 0, .{});
+    try testing.expect(p.update.?.rewritten and !p.update.?.moved);
+    try testing.expect(UpdateTest.head(p).key.eql(&UpdateTest.key(2)));
+    try testing.expectEqualStrings("world", UpdateTest.headData(p));
+    const m = try planAltDelete(a, t.first, UpdateTest.key(3), .{}, ex, 0, .{ .alt_rewrite_max_size = 5 });
+    try testing.expect(m.update.?.moved and !m.update.?.rewritten);
+    try testing.expect(m.pieces[0].update.?.moved.?.eql(&UpdateTest.key(2)));
+    try testing.expectEqual(0, UpdateTest.headData(m).len);
+}
+
+test "an alternate delete still evicts alternate 0 when max_alts or more are left" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "0123456789", multi);
+    const p1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "abcdefghij", multi, try existingFrom(a, p0, 100), null, .{});
+    const p2 = try planUpdate(a, t.first, UpdateTest.key(3), testAlternate(), "klmnopqrst", multi, try existingFrom(a, p1, 200), null, .{});
+    // Three cached; max_alts now 2: deleting alternate 2 leaves two, at
+    // max_alts, so alternate 0 goes too (`alternate_index` is
+    // CACHE_ALT_REMOVED, below 0).
+    const p = try planAltDelete(a, t.first, UpdateTest.key(4), multi, try existingFrom(a, p2, 300), 2, .{ .max_alts = 2 });
+    try testing.expect(p.update.?.evicted);
+    var buf: [8]CacheKey = undefined;
+    const keys = try t.objectKeys(p, &buf);
+    try testing.expectEqual(1, keys.len);
+    try testing.expect(keys[0].eql(&UpdateTest.key(2)));
 }

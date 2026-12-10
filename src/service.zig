@@ -240,6 +240,31 @@ pub const Service = struct {
         });
     }
 
+    /// Deletes the alternate of `url_text` that a GET with `request`
+    /// selects (`Store.deleteAlternate`). Answers 200 with what is left,
+    /// 404 when the URL is not cached or no alternate is selected, 409
+    /// while the URL is being stored, 503 once the stripe has failed, 405
+    /// when read-only.
+    pub fn deleteAlternate(svc: *Service, arena: std.mem.Allocator, url_text: []const u8, request: []const Field) !Response {
+        const st = svc.store orelse return jsonError(arena, 405, "read-only: start cyclone-d with --writable to delete alternates", .{});
+        const now = Io.Clock.real.now(st.io).toSeconds();
+        const r = st.deleteAlternate(arena, url_text, request, svc.select_config, now) catch |err| return switch (err) {
+            error.NotCached => jsonError(arena, 404, "not cached", .{}),
+            else => storeError(arena, url_text, err),
+        };
+        return json(arena, 200, .{
+            .key = try std.fmt.allocPrint(arena, "{f}", .{r.key}),
+            .stripe = try std.fmt.allocPrint(arena, "{d}:{d}", .{ r.span_index, r.block_index }),
+            .alternate = r.alternate,
+            .left = r.left,
+            .head_removed = r.head_removed,
+            .evicted = r.evicted,
+            .resident = r.resident,
+            .bytes = r.bytes,
+            .synced_first = r.synced_first,
+        });
+    }
+
     /// Answers `req`. Everything the response points to, including a body
     /// stream, is allocated with `arena`, which must outlive the response.
     pub fn handle(svc: *Service, arena: std.mem.Allocator, req: Request) !Response {

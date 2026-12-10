@@ -702,8 +702,8 @@ client's request before the cache sees it (`normalize_ae`, 1 by default):
 ATS stores that request, so in the fixture `/vary/1`'s `br` and
 `identity` requests share one alternate, stored without Accept-Encoding.
 The kept alternates are encoded again (see "Writing alternates"), not
-copied. Header-only updates after a 304 are below. Not ported: alternate
-deletes, and the vector rewrite a read does when an alternate's body is
+copied. Header-only updates after a 304 and alternate deletes are below.
+Not ported: the vector rewrite a read does when an alternate's body is
 missing (`openReadStartEarliest`), which only a reader triggers.
 
 From the source only, not reached by a check: the moved entry skipped
@@ -808,6 +808,62 @@ cached, a request selecting no alternate, empty headers and bytes after
 the head are refused, by `PATCH` (404, 404, 409, 400) and by `cyc-insert`
 (the span unchanged byte for byte). Negative controls: without the moved entry, and with the 304 stored as a whole
 response (its fragments written again), the object differs.
+
+### Deleting one alternate
+
+When ATS revalidates an alternate and the origin's answer may not be
+cached (a 200 with `no-store`, say; or a cacheable one to a HEAD), the
+transaction's cache action is `CacheAction_t::DELETE`
+(`handle_cache_operation_on_forward_server_response`), and
+`HttpSM::perform_cache_write_action` closes the write it opened for the
+update with no alternate set (`close_write`). `updateVector` then runs
+with `f.update` and `!alternate.valid()`:
+
+- **The vector.** The alternate the client's request read (`update_key`,
+  found by object key) is removed. If none is left, the head's entry
+  (`od->first_dir`) is removed (`directory.remove`) and nothing is
+  written. If the alternate is no longer there, nothing changes.
+- **Eviction.** `alternate_index` is then `CACHE_ALT_REMOVED` (-2), below
+  0, so the `max_alts` test that runs before every vector write still
+  evicts alternate 0 when `max_alts` or more are left: a vector cached at
+  a higher `max_alts` loses two alternates to one delete.
+- **A resident body.** When it is the deleted alternate's own
+  (`update_key == single_doc_key` with `!vec`), `move_resident_alt` is
+  cleared: it is neither copied nor moved, and goes with the old head.
+  Another alternate's is copied into the new head under
+  `alt_rewrite_max_size`, else its entry moved, as for a header-only
+  update.
+- **The new head.** The rest of the vector, keyed as a header-only update
+  keys it.
+- **The deleted alternate's fragments** keep their entries, unreachable,
+  until the writer passes them.
+
+`HttpSM` also removes the object's legacy key when
+`proxy.config.http.cache.try_compat_key_read` is on (0 by default;
+`do_cache_delete_compat_alts`); that is not ported.
+
+`cyc-delete --alternate` and `cyclone-d`'s `DELETE
+/v1/object?url=U&alternate=1` delete the alternate a GET with the given
+request fields selects (`planAltDelete` in `src/insert.zig`); a URL not
+cached, or no alternate selected, is refused. In `cyclone-d` it is a
+write, as in ATS (`open_write`): refused (409) while the URL is being
+stored, where a whole-object `DELETE` (`Cache::remove`) goes through.
+
+Verified by check 22 against ATS master, with the origin answering
+`no-store` to a request carrying `X-No-Store`: ATS deletes on one copy and
+`cyc-delete --alternate` on the other, and the object, its directory
+entries and the directory copy are ATS's after the step in five cases:
+the resident alternate deleted (a vector-only head); a fragmented one,
+the small resident body copied; a fragmented one, a resident body over
+4096 bytes moved; the last one (the head entry removed); and one of three
+cached at `max_alts` 5 deleted at `max_alts` 2 (alternate 0 evicted too,
+in ATS as here). ATS's own copy shows the alternate gone and the others'
+keys kept, and ATS serves cyclone's copy as its own, the deleted
+alternates as misses. `cyclone-d`'s `DELETE` gives a copy ATS serves;
+misspelt or misplaced parameters are refused (400) with nothing removed,
+and a delete during an upload of the URL is 409. Negative controls: the
+whole object removed instead, no moved entry, and the deleted
+alternate's resident body kept: each differs from ATS.
 
 ## Alternates (`HTTPInfo`)
 

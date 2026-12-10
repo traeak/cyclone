@@ -81,7 +81,7 @@ without `tests/fixtures/wrapped` checks 15 to 22 are.
 | `src/object.zig` | head, alternates, fragment chain, `BodyReader`, ranges |
 | `src/select.zig`, `src/conditional.zig` | ATS's alternate selection and conditional requests |
 | `src/dir_edit.zig`, `src/delete.zig`, `src/guard.zig`, `src/offline.zig` | changing directories (ATS's insert, remove and sync), deleting objects, the checks before writing and the directory write-back shared by the writing tools |
-| `src/insert.zig` | writing objects: ATS's fragment split and Doc keys, aggregation writes at `write_pos`; a new alternate for a cached object (`planStore`, ATS's `updateVector`); new headers after a 304 (`planHeaders`) |
+| `src/insert.zig` | writing objects: ATS's fragment split and Doc keys, aggregation writes at `write_pos`; a new alternate for a cached object (`planStore`, ATS's `updateVector`); new headers after a 304 (`planHeaders`); one alternate deleted (`planAltDelete`) |
 | `src/store.zig`, `src/response.zig` | `cyclone-d --writable`: recovery at start, stores (`PUT`), syncs, the stripe locks; saved responses as alternates (shared with `cyc-insert`) |
 | `src/recover.zig` | ATS's startup recovery (`handle_recover_from_data`): what it clears; `--recover` applies it in memory |
 | `src/report.zig` | the JSON reports, shared by the tools and `cyclone-d` |

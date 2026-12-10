@@ -101,14 +101,7 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
     } else if (method == .DELETE) {
         // A body, if any, is not read.
         if (request.head.content_length orelse 0 != 0 or request.head.transfer_encoding != .none) reuse = false;
-        resp = switch (try route(arena, target, request)) {
-            .request => |req| if (req.op == .object and req.alt == null)
-                try svc.delete(arena, req.target, req.key_only)
-            else
-                try plain(arena, 404, help),
-            .not_found => try plain(arena, 404, help),
-            .bad => |why| try plain(arena, 400, why),
-        };
+        resp = try delete(svc, arena, target);
     } else if (method != .GET and method != .HEAD) {
         resp = try plain(arena, 405, "only GET, HEAD, PUT, PATCH and DELETE\n");
         resp.fields = &.{.{ .name = "Allow", .value = "GET, HEAD, PUT, PATCH, DELETE" }};
@@ -127,6 +120,50 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
         std.debug.print("{s} {s} {d} {d} {d}us\n", .{ @tagName(method), target, resp.status, len, us });
     }
     return reuse;
+}
+
+/// DELETE /v1/object/KEY or ?url=U: the object; with `alternate=1`, the
+/// alternate of U that the `req-header` fields select. Its parameters are
+/// checked strictly: one misspelt must not turn an alternate delete into
+/// the whole object's.
+fn delete(svc: *service.Service, arena: std.mem.Allocator, target: []const u8) !service.Response {
+    const q = std.mem.indexOfScalar(u8, target, '?');
+    const path = target[0 .. q orelse target.len];
+    const query = if (q) |i| target[i + 1 ..] else "";
+    var url: ?[]const u8 = null;
+    var key: ?[]const u8 = null;
+    var alternate = false;
+    var fields: std.ArrayList(Field) = .empty;
+    if (std.mem.startsWith(u8, path, "/v1/object/") and path.len > "/v1/object/".len) {
+        key = try percentDecode(arena, path["/v1/object/".len..]);
+    } else if (!std.mem.eql(u8, path, "/v1/object")) {
+        return plain(arena, 404, help);
+    }
+    var params = std.mem.splitScalar(u8, query, '&');
+    while (params.next()) |p| {
+        if (p.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, p, '=') orelse p.len;
+        const name = p[0..eq];
+        const value = try percentDecode(arena, if (eq < p.len) p[eq + 1 ..] else "");
+        if (std.mem.eql(u8, name, "url")) {
+            url = value;
+        } else if (std.mem.eql(u8, name, "alternate")) {
+            alternate = parseFlag(value) orelse
+                return plain(arena, 400, try std.fmt.allocPrint(arena, "bad alternate '{s}': want 1 or 0\n", .{value}));
+        } else if (std.mem.eql(u8, name, "req-header")) {
+            const colon = std.mem.indexOfScalar(u8, value, ':') orelse return plain(arena, 400, "req-header: expected NAME:VALUE\n");
+            try fields.append(arena, .{ .name = std.mem.trim(u8, value[0..colon], " \t"), .value = std.mem.trim(u8, value[colon + 1 ..], " \t") });
+        } else {
+            return plain(arena, 400, try std.fmt.allocPrint(arena, "unknown parameter '{s}' for DELETE\n", .{name}));
+        }
+    }
+    if ((key == null) == (url == null)) return plain(arena, 400, "DELETE takes /v1/object/KEY or /v1/object?url=U\n");
+    if (alternate) {
+        const u = url orelse return plain(arena, 400, "alternate=1 needs ?url=U: the request that selects the alternate is a GET of it\n");
+        return svc.deleteAlternate(arena, u, fields.items);
+    }
+    if (fields.items.len != 0) return plain(arena, 400, "req-header is for alternate=1\n");
+    return if (key) |k| svc.delete(arena, k, true) else svc.delete(arena, url.?, false);
 }
 
 /// PUT /v1/object?url=U[&req-header=NAME:VALUE...] with a whole HTTP/1.x
@@ -230,6 +267,9 @@ const help =
     \\                            writes them after a 304 (the merge is the caller's)
     \\  DELETE /v1/object/KEY     or ?url=U    (--writable)
     \\                            removes the object, as ATS's remove does
+    \\  DELETE /v1/object?url=U&alternate=1    [&req-header=NAME:VALUE]...
+    \\                            deletes the alternate the request selects, as
+    \\                            ATS does after a revalidation it may not cache
     \\
     \\KEY is a cache key in hex; U a cache-key URL, percent-encoded. Without alt,
     \\the alternate is chosen as ATS would for this request's header fields.

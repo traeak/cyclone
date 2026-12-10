@@ -710,14 +710,19 @@ EOF
   #     head ATS's header-only update writes (resident bodies rewritten or
   #     moved, fragment offsets kept, nothing evicted), step after step,
   #     and ATS serves cyclone's copy as its own, X-Rev included;
-  #     cyclone-d's PATCH does the same. Negative controls: no moved
-  #     entry, and the 304 stored as a whole response. Needs ATS.
+  #     cyclone-d's PATCH does the same. Then one alternate deleted, as
+  #     ATS deletes it when a revalidation's answer may not be cached:
+  #     cyc-delete --alternate leaves ATS's object in five cases, and
+  #     cyclone-d's DELETE ...&alternate=1 a copy ATS serves. Negative
+  #     controls: no moved entry, the 304 stored as a whole response, the
+  #     whole object removed, the deleted alternate's body kept. Needs
+  #     ATS.
   if [ -n "${ATS_PREFIX:-}" ]; then
     out=$("$(dirname "$0")/check-revalidate.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
     echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
-    check "new headers for a cached alternate as ATS writes them after a 304 (4 cases)" "0 problems" "$(echo "$out" | tail -1)"
+    check "new headers after a 304 (4 cases) and alternates deleted (5) as ATS writes them" "0 problems" "$(echo "$out" | tail -1)"
   else
-    echo "skip  new headers after a 304 (needs ATS_PREFIX)"
+    echo "skip  new headers after a 304, alternate deletes (needs ATS_PREFIX)"
   fi
 else
   echo "skip  wrapped stripe (no $wfix; tools/fixture/make-fixture.sh ATS_PREFIX $wfix wrapped)"

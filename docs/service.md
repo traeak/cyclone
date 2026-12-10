@@ -231,6 +231,22 @@ marked dirty, so the next sync writes it (every `--sync-interval`
 seconds, and on SIGTERM); until then a crash brings the object back, as
 in ATS.
 
+```
+curl -X DELETE 'http://127.0.0.1:8090/v1/object?url=http%3A%2F%2Fexample.com%2Fa.js&alternate=1&req-header=Accept-Language%3Ade'
+```
+
+With `alternate=1` (and `?url=U`), only the alternate that a GET with the
+`req-header` fields selects is deleted, as ATS deletes the one it read
+when a revalidation's answer may not be cached (docs/format.md, "Deleting
+one alternate"): a new head with the rest is written, or, for the last
+one, the head entry removed. The answer is 200 with the alternate's old
+index, how many are `left`, `head_removed`, `evicted` (alternate 0 too,
+at `max_alts`) and what became of a `resident` body; 404 when the URL is
+not cached or no alternate is selected; 409 while the URL is being
+stored (it is a write, as in ATS). A `DELETE`'s parameters are checked
+strictly: one unknown, misspelt or out of place is 400, so a typo never
+removes the whole object.
+
 How it writes (`src/store.zig`):
 
 - One store at a time. Its Docs go through the stripe's aggregation buffer
@@ -309,7 +325,7 @@ How it writes (`src/store.zig`):
   start and end that check can be fooled, in ATS too.
 - From the source only, not reached by a check: a pinned object met
   part way through a streamed store.
-- Not yet: alternate deletes. Readers in other processes are not planned: the
+- Readers in other processes are not planned: the
   shared page they would have checked was dropped (PLAN.md, Step 3 D).
 
 Verified by `tools/fixture/check-store.sh` (check 17) against ATS master on
