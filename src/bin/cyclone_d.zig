@@ -61,7 +61,7 @@ const usage =
     \\                      SIGINT the directories are written once requests end
     \\  --max-put BYTES     the longest PUT body taken (default 0: no limit but the
     \\                      stripe's; bodies are streamed to the span, not held)
-    \\  --body-timeout S    a PUT body read waiting longer for the client fails
+    \\  --body-timeout S    a PUT body read waiting longer for the client drops
     \\                      the store (default 30; 0: never)
     \\  --max-alts N        proxy.config.cache.limits.http.max_alts (default 5)
     \\  --alt-rewrite-max-size BYTES

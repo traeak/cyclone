@@ -346,8 +346,8 @@ fi
 # limit) is stored and read back, with cyclone-d's peak memory under 32 MB;
 # then a 3 MB one. After a stop, ATS serves the two stored and the recorded
 # objects that must survive, and neither cut-off URL with a new body.
-# Then a crash in the middle of a body: cyclone-d killed (-9) while an
-# upload waits; ATS's recovery is cyclone's prediction. Negative control:
+# Then a crash in the middle of two bodies: cyclone-d killed (-9) while
+# two uploads wait, their Docs sharing the buffer; ATS's recovery is cyclone's prediction. Negative control:
 # with the earliest entry kept (fault keep_aborted), the entry is found.
 cutput() { python3 -I "$here/cut.py" "$dport" "$@"; }
 head_entries() { # URL: valid head-flagged entries whose Doc names URL's key
@@ -403,26 +403,30 @@ rm -rf "$tmp/s"
 copy "$tmp/k"
 start_d "$tmp/k" "$tmp/k.log"
 sh "$tmp/put1.sh" "$dport" "$tmp" 2 "$(enc "$origin/put/2")" > /dev/null
+# Two uploads in the middle of their bodies at once, sharing the buffer.
 cutput "$(enc "$cut_url")" 20000000 6000000 hold > "$tmp/hold.out" 2>&1 &
 hold_pid=$!
+cutput "$(enc "$cut_url.2")" 20000000 5000000 hold > "$tmp/hold2.out" 2>&1 &
+hold2_pid=$!
 for _ in $(seq 50); do
-  if grep -q sent "$tmp/hold.out"; then break; fi
+  if grep -q sent "$tmp/hold.out" 2> /dev/null && grep -q sent "$tmp/hold2.out" 2> /dev/null; then break; fi
   sleep 0.1
 done
 sleep 1
 kill -KILL "$d_pid"
 { wait "$d_pid"; } 2> /dev/null || true
 d_pid=
-kill "$hold_pid" 2> /dev/null || true
+kill "$hold_pid" "$hold2_pid" 2> /dev/null || true
 { wait "$hold_pid"; } 2> /dev/null || true
-printf '%s\n%s\n' "$origin/put/2" "$cut_url" | cat "$tmp/recorded" - > "$tmp/all"
+{ wait "$hold2_pid"; } 2> /dev/null || true
+printf '%s\n%s\n%s\n' "$origin/put/2" "$cut_url" "$cut_url.2" | cat "$tmp/recorded" - > "$tmp/all"
 predict "$tmp/k" crashbody
 ats "$tmp/k" crashbody
 recovered crashbody
-if [ "$(grep -F "$cut_url	" "$tmp/crashbody.got" | cut -f2)" = 200 ]; then
-  problem "streamed: after a crash in the middle of a body ATS serves the cut-off object"
+if [ "$(grep -F "$cut_url	" "$tmp/crashbody.got" | cut -f2)" = 200 ] || [ "$(grep -F "$cut_url.2	" "$tmp/crashbody.got" | cut -f2)" = 200 ]; then
+  problem "streamed: after a crash in the middle of two bodies ATS serves a cut-off object"
 else
-  echo "crash in the middle of a body: the cut-off object not served"
+  echo "crash in the middle of two bodies sharing the buffer: neither cut-off object served"
 fi
 rm -rf "$tmp/k"
 

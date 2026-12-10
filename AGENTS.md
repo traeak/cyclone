@@ -25,9 +25,11 @@ in; docs/format.md is the on-disk format with ATS source references.
   after every read (`dir.stillValid`, ATS's check in `handleReadDone`): a
   Doc read without that check may be the writer's new bytes. The writer
   takes the lock only to change the directory (`Writer.flush` moves
-  `agg_pos` before writing, as ATS does). Stores are one at a
-  time per stripe (`Owned.lock`, with the stripe's own `Writer`); stores
-  to different stripes run at once. A sync copies the directory under the
+  `agg_pos` before writing, as ATS does). Each stripe has its
+  own lock (`Owned.lock`) and `Writer`; a streamed store takes the lock
+  only to add a fragment or its head, so stores run at once and their
+  Docs share a stripe's buffer (`Piece.owner`, `Writer.dropOwned`); one
+  store per URL key at a time (`Owned.writing`). A sync copies the directory under the
   stripe's lock and writes the copy under `Store.sync_lock` (one for all
   stripes), taken after it and never waiting for one. The offline tools take no locks: with no writer, the
   lock is never used.
@@ -88,7 +90,7 @@ without `tests/fixtures/wrapped` checks 15 to 22 are.
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `check-revalidate.sh`, `check-stripes.sh`, `ats-lib.sh` (their shared ATS helpers), `alts-lib.sh` (what checks 21 and 22 share), `cut.py` (uploads cut off, stalled or head only, for check 17), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `check-revalidate.sh`, `check-stripes.sh`, `ats-lib.sh` (their shared ATS helpers), `alts-lib.sh` (what checks 21 and 22 share), `cut.py` (uploads cut off, stalled, head only or held at a gate, for checks 17 and 23), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 

@@ -37,8 +37,8 @@ pub const Options = struct {
     /// the stripe's (a store over a lap less 20 MB is refused, 409). The
     /// body is streamed, not held in memory.
     max_put: u64 = 0,
-    /// How long a PUT body read may wait for the client, in seconds: a
-    /// store holds its stripe's lock while its body arrives. 0: no limit.
+    /// How long a PUT body read may wait for the client, in seconds; the
+    /// store is dropped after. 0: no limit.
     body_timeout: u32 = 30,
 };
 

@@ -89,9 +89,15 @@ pub const Fault = enum {
     /// cyclone-d: a streamed store cut short leaves its earliest fragment's
     /// entry (`openWriteCloseDir` ignored).
     keep_aborted,
-    /// cyclone-d: every store takes one lock as well as its stripe's, as
-    /// before stores to different stripes went on at once.
+    /// cyclone-d: every store holds one lock from start to end, as before
+    /// stores to different stripes went on at once.
     one_lock,
+    /// cyclone-d: a streamed store holds its stripe from start to end, as
+    /// before stores to one stripe went on at once.
+    hold_stripe,
+    /// cyclone-d: a store cut short drops every Doc in the buffer, other
+    /// stores' too (the control for dropping its own alone).
+    drop_all,
 };
 
 /// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a
@@ -117,9 +123,16 @@ pub const Piece = struct {
     /// (`Directory::overwrite`), and the resident alternate to refile.
     update: ?HeadUpdate = null,
     /// A data fragment whose body is streamed (`Body.stream`): `bytes` is
-    /// its Doc header alone, and these bytes follow from the source given
-    /// to `Writer.addFrom`.
+    /// its Doc header alone, and this many bytes of body follow, to be put
+    /// after it before the piece is added (`Writer.add` takes whole Docs).
     stream_len: u64 = 0,
+    /// The store the Doc belongs to, when several share a buffer
+    /// (`Writer.dropOwned`); 0 for none.
+    owner: u64 = 0,
+    /// Set to the entry the Doc is filed under, and the stripe's lap then,
+    /// once its buffer is written. The pointee must outlive the Doc's time
+    /// in the buffer.
+    filed: ?*?Filed = null,
 
     /// The Doc's length.
     pub fn len(p: Piece) u64 {
@@ -127,8 +140,8 @@ pub const Piece = struct {
     }
 };
 
-/// An object's body: in memory, or `stream` bytes still to come from the
-/// source the pieces are written from (`Writer.addFrom`). A streamed body
+/// An object's body: in memory, or `stream` bytes still to come, read
+/// into each data fragment before it is added. A streamed body
 /// must go to data fragments (`split` gives some): one that rides in the
 /// head Doc is needed whole when the head is made.
 pub const Body = union(enum) {
@@ -145,6 +158,10 @@ pub const Body = union(enum) {
 
 /// What `openWriteCloseHeadDone` does to the directory for a vector
 /// rewritten over an object's old head Doc.
+/// Where a Doc was filed (`Piece.filed`): its entry, and the header's
+/// `cycle` when it was, for `dir.stillValidUnder`.
+pub const Filed = struct { dir: dir_fmt.Dir, cycle: u32 };
+
 pub const HeadUpdate = struct {
     /// The old head's entry (`od->first_dir`), overwritten in place.
     old: dir_fmt.Dir,
@@ -552,6 +569,8 @@ const Pending = struct {
     dir_key: CacheKey,
     head: bool,
     update: ?HeadUpdate,
+    owner: u64,
+    filed: ?*?Filed,
 };
 
 /// Where the next Doc would go if everything reserved so far were written:
@@ -589,11 +608,6 @@ pub const StripeWrite = struct {
     docs: u64 = 0,
     flushes: u64 = 0,
     wraps: u32 = 0,
-    /// A key whose entry, once filed, is kept in `watched`: a streamed
-    /// store's earliest fragment, removed if the store is cut short
-    /// (`openWriteCloseDir`).
-    watch: ?CacheKey = null,
-    watched: ?dir_fmt.Dir = null,
 };
 
 pub const Writer = struct {
@@ -634,7 +648,9 @@ pub const Writer = struct {
         const end = g.skip + g.len;
         const lap = end - g.start;
         const from: u64 = @intCast(h.write_pos);
-        var c = self.cursors.get(s) orelse Cursor{ .write_pos = from, .pos = 0 };
+        // Docs already in the buffer (other stores' in cyclone-d) come first.
+        const buffered: u64 = if (self.stripes.get(s)) |w| w.pos else 0;
+        var c = self.cursors.get(s) orelse Cursor{ .write_pos = from, .pos = buffered };
         for (pieces) |p| {
             const approx = dir_fmt.roundToApproxSize(p.len(), h.sector_size);
             if (approx > agg_size) return error.FragmentTooLarge;
@@ -697,16 +713,9 @@ pub const Writer = struct {
     /// stripe's end; in that case writing then starts over at the stripe's
     /// start (`agg_wrap`).
     pub fn add(self: *Writer, w: *StripeWrite, piece: Piece) !void {
-        return self.addFrom(w, piece, null);
-    }
-
-    /// `add`, a streamed piece's data read from `source` straight into the
-    /// buffer. A failed read is `error.SourceFailed`, with nothing of the
-    /// piece kept; the buffer then still holds the run's earlier Docs
-    /// (`discard` drops them).
-    pub fn addFrom(self: *Writer, w: *StripeWrite, piece: Piece, source: ?*Io.Reader) !void {
+        std.debug.assert(piece.stream_len == 0);
         var h = w.dir.header();
-        const len: usize = @intCast(piece.len());
+        const len = piece.bytes.len;
         const approx = dir_fmt.roundToApproxSize(len, h.sector_size);
         if (approx > agg_size) return error.FragmentTooLarge;
         const g = w.stripe.geometry;
@@ -724,14 +733,7 @@ pub const Writer = struct {
         }
 
         const out = w.buf[@intCast(w.pos)..][0..len];
-        @memcpy(out[0..piece.bytes.len], piece.bytes);
-        if (piece.stream_len != 0) {
-            const src = source orelse return error.NoSource;
-            src.readSliceAll(out[piece.bytes.len..]) catch {
-                @memset(out, 0);
-                return error.SourceFailed;
-            };
-        }
+        @memcpy(out, piece.bytes);
         var d = doc_fmt.Doc.decode(.md5, out);
         d.len = @intCast(len);
         d.sync_serial = h.sync_serial;
@@ -741,7 +743,7 @@ pub const Writer = struct {
             d.checksum = doc_fmt.checksum(.md5, out, self.opts.signed_char);
             d.encode(out);
         }
-        try w.pending.append(self.gpa, .{ .at = w.pos, .approx = approx, .dir_key = piece.dir_key, .head = piece.head, .update = piece.update });
+        try w.pending.append(self.gpa, .{ .at = w.pos, .approx = approx, .dir_key = piece.dir_key, .head = piece.head, .update = piece.update, .owner = piece.owner, .filed = piece.filed });
         w.pos += approx;
         w.docs += 1;
     }
@@ -782,9 +784,7 @@ pub const Writer = struct {
             e.setPinned(false);
             w.dir.purge_shifted = self.opts.fault == .purge_shifted;
             const slot = dir_fmt.Slot.of(&p.dir_key, g.segments, g.buckets);
-            if (w.watch) |k| if (k.eql(&p.dir_key)) {
-                w.watched = e;
-            };
+            if (p.filed) |f| f.* = .{ .dir = e, .cycle = h.cycle };
             if (p.update) |u| {
                 // `openWriteCloseHeadDone`: the head in place of the old
                 // one, then the moved resident alternate, a copy of the
@@ -801,13 +801,20 @@ pub const Writer = struct {
         w.pos = 0;
     }
 
-    /// Drops the Docs in the buffer not written yet, and their entries, as
-    /// if never added: after a streamed store's source failed.
-    pub fn discard(self: *Writer, w: *StripeWrite) void {
+    /// Forgets the entries of `owner`'s Docs still in the buffer: they are
+    /// written with it, but filed under nothing (a store cut short, whose
+    /// Docs share the buffer with other stores'). Returns how many.
+    pub fn dropOwned(self: *Writer, w: *StripeWrite, owner: u64) usize {
         _ = self;
-        @memset(w.buf, 0);
-        w.pending.clearRetainingCapacity();
-        w.pos = 0;
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < w.pending.items.len) {
+            if (w.pending.items[i].owner == owner) {
+                _ = w.pending.orderedRemove(i);
+                n += 1;
+            } else i += 1;
+        }
+        return n;
     }
 
     /// The stripe's reader lock when cyclone-d serves it: readers take

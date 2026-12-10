@@ -270,28 +270,46 @@ How it writes (`src/store.zig`):
   as after a crash.
 - Bodies are streamed: the response head is read first (at most 64 KB),
   the store planned and checked (a refusal answers with the body unread),
-  then each data fragment is read from the connection straight into the
-  aggregation buffer as it is written. A store holds the buffer and the
-  request's head in memory, not the body: an 80 MB store keeps
-  cyclone-d's peak memory under 10 MB. A body small enough to ride in the
+  then each data fragment is read from the connection into a buffer of
+  the store's own (one fragment, 1 MB by default, at most 4 MB) and added
+  to the stripe's aggregation buffer (4 MB, one per stripe). A store holds
+  one fragment in memory, not the body: an 80 MB store keeps cyclone-d's
+  peak memory under 10 MB. A body small enough to ride in the
   head Doc (no data fragments; at most 4 MB) is read whole first. A
   `PATCH` (a head alone) is read whole, at most 64 KB.
 - A body that ends early (the client gone, or silent for
   `--body-timeout`) drops that store alone, 400: its Docs still in the
-  buffer are discarded, and if its earliest fragment was already filed,
+  buffer are written with it but filed under nothing, and if its earliest
+  fragment was already filed,
   that entry is removed, as ATS's `openWriteCloseDir` removes it for a
   write closed with an error. Fragments filed after it stay, unreachable,
   as after ATS's aborted write. The stripe goes on.
-- Stores to different stripes run at once, each stripe with its own
-  lock and aggregation buffer, as ATS's writers serialize on the stripe's
-  mutex alone. Stores to one stripe are one at a time: a store holds its
-  stripe's lock while its body arrives, so other stores, `PATCH` and
-  `DELETE` to that stripe, and its periodic sync, wait for the upload,
-  bounded by `--body-timeout`. (ATS lets writers to one stripe share its
-  aggregation buffer; that is not ported.) Directory copies are written
-  one at a time, whatever the stripe. On SIGTERM, uploads under way are
-  cut off (their side of the connection shut down) and dropped.
-- Not yet: stores to one stripe at once, and alternate deletes. Readers in other processes are not planned: the
+- Stores run at once, as ATS's writers do. Each stripe has its own lock
+  and aggregation buffer; a streamed store takes its stripe's lock only
+  to add a fragment (read first into a buffer of its own) and at the end
+  to add its head, so its Docs share the buffer with other stores'. A
+  slow upload holds up no other store; `--body-timeout` only ends it.
+  Directory copies are written one at a time, whatever the stripe. On
+  SIGTERM, uploads under way are cut off (their side of the connection
+  shut down) and dropped.
+- One store per URL at a time: a `PUT` or `PATCH` of a URL being stored
+  is 409, as ATS refuses a second writer (`ECACHE_DOC_BUSY`). A `DELETE`
+  of it goes through, and the store under way then files no head
+  (`dont_update_directory`) and answers 409.
+- What a store alone must pass (size, a pinned object in the way) is
+  checked before its body is read; each fragment is checked again as it
+  is added, against where the stripe is then. A pinned object met there
+  drops that store alone (409). A store whose first fragment other stores
+  overwrite before it is done (more than a lap written meanwhile) files
+  no head and answers 409, where ATS would file it and fail the reads.
+  (Checked by lap, not by position alone: an entry's phase bit repeats
+  every two laps.) An old head's resident body is moved, at the end, if
+  its entry is still valid by position, as ATS checks it
+  (`dir_valid(single_doc_dir)` at close); with laps between a store's
+  start and end that check can be fooled, in ATS too.
+- From the source only, not reached by a check: a pinned object met
+  part way through a streamed store.
+- Not yet: alternate deletes. Readers in other processes are not planned: the
   shared page they would have checked was dropped (PLAN.md, Step 3 D).
 
 Verified by `tools/fixture/check-store.sh` (check 17) against ATS master on

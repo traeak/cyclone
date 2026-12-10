@@ -168,6 +168,9 @@ pub const Service = struct {
     fn storeError(arena: std.mem.Allocator, url_text: []const u8, err: anyerror) !Response {
         return switch (err) {
             error.BodyIncomplete => jsonError(arena, 400, "the body ended before its length, or was not read in time; nothing stored", .{}),
+            error.Busy => jsonError(arena, 409, "busy: the URL is being stored already (ATS refuses a second writer, ECACHE_DOC_BUSY)", .{}),
+            error.Removed => jsonError(arena, 409, "deleted while it was stored: written, but its head not filed (ATS's dont_update_directory)", .{}),
+            error.Overwritten => jsonError(arena, 409, "other stores overwrote its first fragment before it was done; nothing stored", .{}),
             error.NotCached => jsonError(arena, 404, "not cached: new headers need the cached object (ATS fails such an update)", .{}),
             error.NoAlternate => jsonError(arena, 404, "the request selects none of the cached alternates", .{}),
             error.EmptyObject => jsonError(arena, 409, "refused: the headers say the body is empty (Content-Length 0, or 204); ATS writes that as an empty Doc, which is not ported", .{}),

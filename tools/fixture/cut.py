@@ -1,7 +1,7 @@
 """A PUT to cyclone-d whose body does not arrive whole (check-store.sh,
 step 5).
 
-usage: cut.py PORT URL_ENCODED TOTAL SENT MODE
+usage: cut.py PORT URL_ENCODED TOTAL SENT MODE [GATE]
 
 Announces a stored response with a body of TOTAL bytes, sends SENT of
 them, then by MODE:
@@ -9,6 +9,8 @@ them, then by MODE:
   stall   waits for the answer: cyclone-d's --body-timeout ends it
   hold    prints "sent" and waits 60 s (to be killed, or to kill cyclone-d)
   expect  sends Expect: 100-continue, then the response head alone
+  gate    prints "sent", waits for the file GATE to exist, then sends the
+          rest of the body (of byte 'y'), and waits for the answer
 Prints the answer's status (or "none") and the seconds it took.
 """
 import socket
@@ -32,6 +34,16 @@ if mode == "close":
 if mode == "hold":
     print("sent", flush=True)
     time.sleep(60)
+if mode == "gate":
+    import os
+    print("sent", flush=True)
+    while not os.path.exists(sys.argv[6]):
+        time.sleep(0.05)
+    rest = total - sent
+    while rest > 0:
+        n = min(rest, 1 << 20)
+        s.sendall(b"y" * n)
+        rest -= n
 t = time.time()
 s.settimeout(30)
 d = b""

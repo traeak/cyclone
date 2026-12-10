@@ -9,9 +9,11 @@
 //!   stripe; a stripe whose recovery would clear the whole directory is
 //!   refused. Each stripe then goes live (`Stripe.goLive`): readers see the
 //!   directory in memory, under its lock.
-//! - **Storing** an object is one at a time per stripe (`Owned.lock`, as
-//!   ATS's writers take the stripe's mutex); stores to different stripes
-//!   go on at once, each with its own buffer (`Owned.writer`). It probes the key,
+//! - **Storing** an object changes a stripe under its lock (`Owned.lock`,
+//!   as ATS's writers take the stripe's mutex), each stripe with its own
+//!   buffer (`Owned.writer`). A streamed store (`storeStreamed`) takes the
+//!   lock only to add each fragment and its head, so stores to one stripe
+//!   go on at once, their Docs sharing the buffer. It probes the key,
 //!   checks the Docs fit (`Writer.reserve`: no pinned entry in the way, no
 //!   Doc over 4 MB), then writes its Docs and flushes the last buffer, so
 //!   the object is readable when `put` returns. A URL cached already gets
@@ -49,12 +51,12 @@
 //!   live directory, as `cyc-delete` removes them from a copy, under the
 //!   stripe's lock like a store; the next sync writes the directory.
 //!
-//! - **Streamed bodies** (`putStream`): planned and checked before the
-//!   first byte is read, then read into the buffer fragment by fragment; a
-//!   source that fails drops that store alone (`abort`).
+//! - **Streamed bodies** (`putStream`, `storeStreamed`): planned and
+//!   checked before the first byte is read, then read fragment by fragment
+//!   into a buffer of the store's own and added to the stripe's; a source
+//!   that fails drops that store alone (`dropStore`).
 //!
-//! Not yet: stores to one stripe at once (ATS's writers share the
-//! stripe's aggregation buffer; here a store holds it to the end).
+//! One store per URL key at a time (`Owned.writing`, ATS's `OpenDir`).
 
 const std = @import("std");
 const Io = std.Io;
@@ -88,7 +90,16 @@ const Owned = struct {
     /// stripes go on at once.
     lock: Io.Mutex = .init,
     /// This stripe's aggregation buffer and reservations; used under `lock`.
+    /// Streamed stores share it, as ATS's writers share the stripe's.
     writer: insert.Writer,
+    /// The URL keys being written (ATS's `OpenDir`), under `lock`: a
+    /// second store of one is refused, and a delete marks it.
+    writing: std.AutoHashMapUnmanaged([16]u8, *Writing) = .empty,
+    /// The next streamed store's tag for its Docs in the buffer.
+    next_owner: u64 = 1,
+    /// Held by a streamed store from start to end with the fault
+    /// `hold_stripe` (the control for stores to one stripe at once).
+    serial: Io.Mutex = .init,
     /// Guards the fields below; a sync in progress sets them without the
     /// stripe's `lock`.
     state: Io.Mutex = .init,
@@ -144,6 +155,17 @@ pub const Stored = struct {
     synced_first: bool,
 };
 
+/// A URL key being written (`OpenDirEntry`).
+const Writing = struct {
+    /// Removed while written (`dont_update_directory`): the head is not
+    /// filed.
+    deleted: bool = false,
+};
+
+fn keyId(k: CacheKey) [16]u8 {
+    return k.bytes[0..16].*;
+}
+
 pub const Deleted = struct {
     key: CacheKey,
     span_index: usize,
@@ -160,8 +182,9 @@ pub const Store = struct {
     cache: *Cache,
     opts: Options,
     owned: std.AutoArrayHashMapUnmanaged(*Stripe, *Owned) = .empty,
-    /// Every store, whatever its stripe: only with the fault `one_lock`,
-    /// the control for stores to different stripes going on at once.
+    /// Held by every store from start to end, whatever its stripe: only
+    /// with the fault `one_lock` (the control for stores to different
+    /// stripes going on at once).
     one: Io.Mutex = .init,
     /// One directory written at a time; taken after a stripe's `lock`, if
     /// at all, and never held while waiting for one.
@@ -218,6 +241,7 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         for (self.owned.values()) |o| {
             o.writer.deinit();
+            o.writing.deinit(self.gpa);
             o.live.dir.deinit(self.gpa);
             self.gpa.destroy(o.live);
             self.gpa.destroy(o);
@@ -241,20 +265,20 @@ pub const Store = struct {
         else
             try response.alternateFor(arena, url_text, raw, request, now);
         if (!headers_only and built.body.len == 0) return error.EmptyBody;
-        return self.store(arena, key, built.alt, .{ .bytes = built.body }, null, headers_only, sel, now);
+        return self.store(arena, key, built.alt, .{ .bytes = built.body }, headers_only, sel, now);
     }
 
     /// As `put`, the response given as its head and a body of `body_len`
     /// bytes still to come from `source`. Everything is planned and checked
-    /// before the first body byte is read; the data fragments are then
-    /// read into the aggregation buffer as they are written, so a store
-    /// holds a fragment or two in memory, not the body. A body that rides
-    /// in the head Doc (no data fragments: at most `MAX_FRAG_SIZE`) is read
-    /// whole first. A source that fails or ends early is
-    /// `error.BodyIncomplete`: nothing of the store stays in the buffer,
-    /// and the earliest fragment's entry, if already filed, is removed, as
-    /// ATS's `openWriteCloseDir` removes it for a write closed with an
-    /// error; the stripe goes on.
+    /// before the first body byte is read; each data fragment is then read
+    /// into a buffer of the store's own and added to the stripe's
+    /// (`storeStreamed`), so a store holds one fragment in memory, not the
+    /// body. A body that rides in the head Doc (no data fragments: at most
+    /// `MAX_FRAG_SIZE`) is read whole first. A source that fails or ends
+    /// early is `error.BodyIncomplete`: the store's Docs still in the
+    /// buffer are filed under nothing, and its earliest fragment's entry,
+    /// if already filed, is removed, as ATS's `openWriteCloseDir` removes
+    /// it for a write closed with an error; the stripe goes on.
     pub fn putStream(self: *Store, arena: std.mem.Allocator, url_text: []const u8, head: []const u8, source: *Io.Reader, body_len: u64, request: []const http.Field, sel: @import("select.zig").Config, now: i64) !Stored {
         const key = url_mod.cacheKey(url_text, .md5, .{}) catch return error.BadUrl;
         const built = try response.alternateForHead(arena, url_text, head, request, now);
@@ -263,20 +287,25 @@ pub const Store = struct {
         if ((try insert.split(arena, body_len, self.opts.insert)).len == 0) {
             const body = try arena.alloc(u8, @intCast(body_len));
             source.readSliceAll(body) catch return error.BodyIncomplete;
-            return self.store(arena, key, built.alt, .{ .bytes = body }, null, false, sel, now);
+            return self.store(arena, key, built.alt, .{ .bytes = body }, false, sel, now);
         }
-        return self.store(arena, key, built.alt, .{ .stream = body_len }, source, false, sel, now);
+        return self.storeStreamed(arena, key, built.alt, body_len, source, sel, now);
     }
 
-    fn store(self: *Store, arena: std.mem.Allocator, key: CacheKey, alt: http.Alternate, body: insert.Body, source: ?*Io.Reader, headers_only: bool, sel: @import("select.zig").Config, now: i64) !Stored {
+    /// A store whose body is in memory (or a header update), under the
+    /// stripe's lock from start to end: it waits for nothing but the disk.
+    fn store(self: *Store, arena: std.mem.Allocator, key: CacheKey, alt: http.Alternate, body: insert.Body, headers_only: bool, sel: @import("select.zig").Config, now: i64) !Stored {
         const earliest = insert.randomEarliestKey(self.io, key);
 
         const ref = self.cache.home(&key);
         const s = try self.cache.stripe(ref.span_index, ref.block_index);
         const o = self.owned.get(s) orelse return error.NotOwned;
+        self.lockControl(o, false);
+        defer self.unlockControl(o, false);
         self.lockStripe(o);
         defer self.unlockStripe(o);
         if (o.failure(self.io) != null) return error.StripeFailed;
+        if (o.writing.contains(keyId(key))) return error.Busy;
         const d = &o.live.dir;
 
         // Checks first, changing nothing.
@@ -299,10 +328,8 @@ pub const Store = struct {
             try o.writer.reserve(s, d, plan.pieces);
         }
 
-        // From here a failure leaves the stripe to recovery, but for the
-        // source's: that store alone is dropped.
-        const done = self.write(o, plan.pieces, source, if (body == .stream) earliest else null) catch |err| {
-            if (err == error.BodyIncomplete) return err;
+        // From here a failure leaves the stripe to recovery.
+        const done = self.write(o, plan.pieces) catch |err| {
             o.fail(self.io, err);
             return err;
         };
@@ -337,6 +364,9 @@ pub const Store = struct {
         self.lockStripe(o);
         defer self.unlockStripe(o);
         if (o.failure(self.io) != null) return error.StripeFailed;
+        // A store of the key under way files no head (`removeEvent` sets
+        // `dont_update_directory`).
+        if (o.writing.get(keyId(key))) |w| w.deleted = true;
         // The probe reads under the stripe's lock; only stores change the
         // directory, and the stripe's lock keeps them out until the removal.
         const probe = try self.cache.probe(arena, s, &key);
@@ -352,43 +382,195 @@ pub const Store = struct {
     /// Writes the Docs (`Writer` takes the stripe's lock to change the
     /// directory: the new head's entry and a moved resident alternate's
     /// in one hold). Returns the bytes written.
-    fn write(self: *Store, o: *Owned, pieces: []const insert.Piece, source: ?*Io.Reader, watch: ?CacheKey) !u64 {
+    fn write(self: *Store, o: *Owned, pieces: []const insert.Piece) !u64 {
+        _ = self;
         const s = o.stripe;
-        const d = &o.live.dir;
-        const w = try o.writer.begin(s, d);
-        w.watch = watch;
-        w.watched = null;
-        defer {
-            w.watch = null;
-            w.watched = null;
-        }
+        const w = try o.writer.begin(s, &o.live.dir);
         var bytes: u64 = 0;
         for (pieces) |p| {
-            o.writer.addFrom(w, p, source) catch |err| {
-                if (err != error.SourceFailed) return err;
-                try self.abort(o, w);
-                return error.BodyIncomplete;
-            };
-            bytes += p.len();
+            try o.writer.add(w, p);
+            bytes += p.bytes.len;
         }
         try o.writer.flush(w);
         o.writer.forget(s);
         return bytes;
     }
 
-    /// A streamed store's source failed: its Docs still in the buffer
-    /// dropped, and its earliest fragment's entry removed if filed
+    /// A store whose body comes from `source`, as ATS's writers share a
+    /// stripe: planned and checked at the start (`openWriteStartDone`),
+    /// the stripe's lock then taken only to add each data fragment, read
+    /// first into the store's own buffer, and at the end to add the head
+    /// and write the buffer (`openWriteCloseHead`). Other stores to the
+    /// stripe go on meanwhile, their Docs and this one's sharing the
+    /// buffer. One store per URL key at a time (`OpenDir::open_write`
+    /// without multiple writers: `error.Busy`, ATS's `ECACHE_DOC_BUSY`).
+    /// A store cut short (the source, a pinned object met, the stripe's
+    /// lap) drops its own Docs still in the buffer and its earliest
+    /// fragment's entry (`openWriteCloseDir`); one removed meanwhile files
+    /// no head (`dont_update_directory`); one whose earliest fragment
+    /// other stores overwrote files no head either (ATS would file it,
+    /// and fail the reads).
+    fn storeStreamed(self: *Store, arena: std.mem.Allocator, key: CacheKey, alt: http.Alternate, body_len: u64, source: *Io.Reader, sel: @import("select.zig").Config, now: i64) !Stored {
+        const earliest = insert.randomEarliestKey(self.io, key);
+        const ref = self.cache.home(&key);
+        const s = try self.cache.stripe(ref.span_index, ref.block_index);
+        const o = self.owned.get(s) orelse return error.NotOwned;
+        self.lockControl(o, true);
+        defer self.unlockControl(o, true);
+
+        var writing: Writing = .{};
+        var plan: insert.Plan = undefined;
+        var owner: u64 = undefined;
+        {
+            self.lockStripe(o);
+            defer self.unlockStripe(o);
+            if (o.failure(self.io) != null) return error.StripeFailed;
+            if (o.writing.contains(keyId(key))) return error.Busy;
+            const probe = try self.cache.probe(arena, s, &key);
+            if (probe.chain_error != null) return error.CorruptChain;
+            const so: insert.StoreOptions = .{ .update = self.opts.update, .select = sel, .now = now };
+            plan = try insert.planStoreBody(arena, self.cache, s, probe, key, earliest, alt, .{ .stream = body_len }, self.opts.insert, so);
+            // What the store alone must pass, from where the stripe is.
+            o.writer.forget(s);
+            defer o.writer.forget(s);
+            try o.writer.reserve(s, &o.live.dir, plan.pieces);
+            try o.writing.put(self.gpa, keyId(key), &writing);
+            owner = o.next_owner;
+            o.next_owner += 1;
+        }
+        defer {
+            self.lockStripe(o);
+            _ = o.writing.remove(keyId(key));
+            self.unlockStripe(o);
+        }
+
+        var max: usize = 0;
+        for (plan.pieces) |p| max = @max(max, @as(usize, @intCast(p.len())));
+        const staging = try self.gpa.alloc(u8, max);
+        defer self.gpa.free(staging);
+        // Where the earliest fragment is filed, once its buffer is written.
+        var earliest_dir: ?insert.Filed = null;
+        var synced_first = false;
+        var bytes: u64 = 0;
+        const head = plan.pieces[plan.pieces.len - 1];
+        for (plan.pieces[0 .. plan.pieces.len - 1], 0..) |p, i| {
+            const len: usize = @intCast(p.len());
+            @memcpy(staging[0..p.bytes.len], p.bytes);
+            source.readSliceAll(staging[p.bytes.len..len]) catch {
+                self.dropStore(o, owner, earliest, &earliest_dir);
+                return error.BodyIncomplete;
+            };
+            var piece = p;
+            piece.bytes = staging[0..len];
+            piece.stream_len = 0;
+            piece.owner = owner;
+            if (i == 0) piece.filed = &earliest_dir;
+            if (self.append(o, piece) catch |err| {
+                self.dropStore(o, owner, earliest, &earliest_dir);
+                return err;
+            }) synced_first = true;
+            bytes += len;
+        }
+
+        // The head, as `openWriteCloseHead` files it.
+        self.lockStripe(o);
+        defer self.unlockStripe(o);
+        const w = o.writer.stripes.get(s);
+        if (writing.deleted) {
+            // The fragments are written and filed, unreachable, as ATS's.
+            if (w) |x| o.writer.flush(x) catch |err| {
+                o.fail(self.io, err);
+                return err;
+            };
+            return error.Removed;
+        }
+        // By lap as well as position: the phase bit repeats every two laps.
+        if (earliest_dir) |e| if (!@import("dir.zig").stillValidUnder(o.live.dir.header(), s.geometry, e.dir, .{ .cycle = e.cycle })) {
+            self.dropStoreLocked(o, owner, earliest, &earliest_dir);
+            return error.Overwritten;
+        };
+        var hp = head;
+        hp.owner = owner;
+        if (self.appendLocked(o, hp) catch |err| {
+            self.dropStoreLocked(o, owner, earliest, &earliest_dir);
+            return err;
+        }) synced_first = true;
+        bytes += hp.bytes.len;
+        o.writer.flush(o.writer.stripes.get(s).?) catch |err| {
+            o.fail(self.io, err);
+            return err;
+        };
+        return .{
+            .key = key,
+            .span_index = ref.span_index,
+            .block_index = ref.block_index,
+            .docs = plan.pieces.len,
+            .bytes = bytes,
+            .alternate = if (plan.update) |u| u.index else 0,
+            .alternates = if (plan.update) |u| u.count else 1,
+            .replaced = if (plan.update) |u| u.replaced else null,
+            .evicted = if (plan.update) |u| u.evicted else false,
+            .resident = if (plan.update) |u| (if (u.moved) "refiled" else if (u.rewritten) "rewritten" else null) else null,
+            .synced_first = synced_first,
+        };
+    }
+
+    /// Adds one Doc of a streamed store to the stripe's buffer, under the
+    /// stripe's lock: checked against where the stripe is now (a pinned
+    /// object in the way, the run since the last sync, synced first if a
+    /// lap would pass), then added. Returns whether it synced first.
+    fn append(self: *Store, o: *Owned, piece: insert.Piece) !bool {
+        self.lockStripe(o);
+        defer self.unlockStripe(o);
+        return self.appendLocked(o, piece);
+    }
+
+    fn appendLocked(self: *Store, o: *Owned, piece: insert.Piece) !bool {
+        if (o.failure(self.io) != null) return error.StripeFailed;
+        const s = o.stripe;
+        const d = &o.live.dir;
+        const one = [_]insert.Piece{piece};
+        o.writer.forget(s);
+        defer o.writer.forget(s);
+        try o.writer.reserve(s, d, &one);
+        var synced = false;
+        const g = s.geometry;
+        if (self.sinceSync(o) + o.writer.reach(s) + insert.run_margin > g.skip + g.len - g.start) {
+            o.writer.forget(s);
+            try self.syncNow(o, .periodic);
+            synced = true;
+            try o.writer.reserve(s, d, &one);
+        }
+        const w = try o.writer.begin(s, d);
+        o.writer.add(w, piece) catch |err| {
+            o.fail(self.io, err);
+            return err;
+        };
+        return synced;
+    }
+
+    /// A streamed store cut short: its Docs still in the buffer filed under
+    /// nothing, and its earliest fragment's entry removed if already filed
     /// (`openWriteCloseDir`: `closed < 0 && fragment`). Fragments filed
     /// after it stay, unreachable, as after ATS's aborted write.
-    fn abort(self: *Store, o: *Owned, w: *insert.StripeWrite) !void {
-        o.writer.discard(w);
-        o.writer.forget(o.stripe);
+    fn dropStore(self: *Store, o: *Owned, owner: u64, earliest: CacheKey, earliest_dir: *?insert.Filed) void {
+        self.lockStripe(o);
+        defer self.unlockStripe(o);
+        self.dropStoreLocked(o, owner, earliest, earliest_dir);
+    }
+
+    fn dropStoreLocked(self: *Store, o: *Owned, owner: u64, earliest: CacheKey, earliest_dir: *?insert.Filed) void {
+        if (o.writer.stripes.get(o.stripe)) |w| {
+            if (self.opts.insert.fault == .drop_all) {
+                w.pending.clearRetainingCapacity();
+            } else _ = o.writer.dropOwned(w, owner);
+        }
         if (self.opts.insert.fault == .keep_aborted) return;
-        const e = w.watched orelse return;
+        const e = earliest_dir.* orelse return;
         const g = o.stripe.geometry;
         o.live.lock.lockUncancelable(self.io);
         defer o.live.lock.unlock(self.io);
-        _ = try o.live.dir.remove(@import("format/dir.zig").Slot.of(&w.watch.?, g.segments, g.buckets), e.offset());
+        _ = o.live.dir.remove(@import("format/dir.zig").Slot.of(&earliest, g.segments, g.buckets), e.dir.offset()) catch |err| o.fail(self.io, err);
     }
 
     /// The periodic sync (`CacheSync`): every stripe whose directory
@@ -452,16 +634,32 @@ pub const Store = struct {
         }
     }
 
-    /// The stripe's lock, for a store or delete; with the fault
-    /// `one_lock`, every store's too (taken first).
+    /// The stripe's lock, for a store or delete.
     fn lockStripe(self: *Store, o: *Owned) void {
-        if (self.opts.insert.fault == .one_lock) self.one.lockUncancelable(self.io);
         o.lock.lockUncancelable(self.io);
     }
 
     fn unlockStripe(self: *Store, o: *Owned) void {
         o.lock.unlock(self.io);
-        if (self.opts.insert.fault == .one_lock) self.one.unlock(self.io);
+    }
+
+    /// The controls' locks, held by a store from start to end: `one_lock`
+    /// (one store at a time, whatever the stripe) and, for a streamed
+    /// store, `hold_stripe` (one store per stripe at a time).
+    fn lockControl(self: *Store, o: *Owned, streamed: bool) void {
+        switch (self.opts.insert.fault) {
+            .one_lock => self.one.lockUncancelable(self.io),
+            .hold_stripe => if (streamed) o.serial.lockUncancelable(self.io),
+            else => {},
+        }
+    }
+
+    fn unlockControl(self: *Store, o: *Owned, streamed: bool) void {
+        switch (self.opts.insert.fault) {
+            .one_lock => self.one.unlock(self.io),
+            .hold_stripe => if (streamed) o.serial.unlock(self.io),
+            else => {},
+        }
     }
 
     /// The Docs on the device, then the directory at the copy not in use

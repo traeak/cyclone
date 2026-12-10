@@ -1,21 +1,33 @@
 #!/bin/sh
-# Stores to different stripes at once (check 23): cyclone-d --writable on a
-# copy of the basic fixture (two spans, four stripes), where each stripe
-# has its own lock and aggregation buffer, as ATS's writers serialize on
-# the stripe's mutex alone.
+# Stores at once (check 23): cyclone-d --writable on a copy of the basic
+# fixture (two spans, four stripes). Each stripe has its own lock and
+# aggregation buffer; a streamed store takes its stripe's lock only to add
+# a fragment, and its Docs share the buffer with other stores', as ATS's
+# writers share a stripe's.
 #
-#  1. An upload to stripe X held in the middle of its body (past its first
-#     buffer written) does not hold up a store to stripe Y: that one is
-#     read back at once. A store to stripe X waits for it, and goes on once
-#     the held upload is cut off.
-#  2. Sixteen stores at once, four to each stripe, with a periodic sync
+#  1. With an upload to stripe X held in the middle of its body (past its
+#     first buffer written), a store to stripe Y and one to stripe X are
+#     read back at once.
+#  2. On stripe X, with an upload T held after its first fragment: a
+#     second PUT and a PATCH of T's URL are refused (409: ATS's
+#     ECACHE_DOC_BUSY); an upload C cut off after two fragments, sharing
+#     the buffer with T's, is 400 and leaves no head entry; a cached URL D
+#     deleted while its new upload is held answers 200, and that upload
+#     409 once done (no head filed: dont_update_directory). T then
+#     completes and reads back; ATS serves T, and neither C nor D.
+#  3. An upload held while other stores write more than a lap of its
+#     stripe: once done it is refused (409), not stored with a body
+#     overwritten; ATS does not serve it.
+#  4. Sixteen stores at once, four to each stripe, with a periodic sync
 #     every second: each read back from cyclone-d as stored. After a stop,
 #     ATS serves all sixteen byte for byte, every recorded object as
 #     recorded or not at all (one the stores overwrote), and logs no
 #     clearing.
-#  3. Negative control: with one lock for every store (fault one_lock),
-#     the store to stripe Y waits for the held upload (here cut off by a
-#     4 s --body-timeout), and step 1 sees it.
+#  5. Negative controls: with one lock held by each store from start to
+#     end (fault one_lock), step 1's store to Y waits for the held upload;
+#     with each streamed store holding its stripe (hold_stripe), the store
+#     to X does; with a store cut short dropping every Doc in the buffer
+#     (drop_all), step 2's T does not read back.
 #
 # usage: tools/fixture/check-stripes.sh BASIC_FIXTURE ATS_PREFIX
 # Ends with "N problems". KEEP=1 keeps the scratch directory.
@@ -136,7 +148,7 @@ put() {
   echo "$code $get $same"
 }
 
-for n in 1 2 3; do object "$n" 3000000; done
+for n in 1 2 3 4; do object "$n" 3000000; done
 copy "$tmp/base"
 
 # URLs by stripe, chosen on a read-only cyclone-d of the copy.
@@ -189,11 +201,167 @@ held one none 20
 set -- $(cat "$tmp/one.res")
 if [ "$1" != "201,200,1" ] || [ "$2" -ge 1500 ]; then
   problem "a store to stripe $sy while an upload to $sx was held: $1 after $2 ms (want 201,200,1 at once)"
-elif [ "$3" != waiting ] || [ "$4" != "201,200,1" ]; then
-  problem "a store to stripe $sx with an upload held there: $3 after 2 s, then $4 (want waiting, then 201,200,1)"
+elif [ "$3" != done ] || [ "$4" != "201,200,1" ]; then
+  problem "a store to stripe $sx with an upload held there: $3 after 2 s, then $4 (want done, 201,200,1)"
 else
-  echo "an upload held on stripe $sx: a store to $sy read back in $2 ms; one to $sx waited, and was stored $5 ms after the held one was cut off"
+  echo "an upload held on stripe $sx: a store to $sy read back in $2 ms, and one to $sx within 2 s"
 fi
+
+# gate_put NAME URL TOTAL SENT: an upload sending SENT bytes, then the rest
+# once $tmp/NAME.go exists; its answer in $tmp/NAME.out.
+gate_put() {
+  rm -f "$tmp/$1.go"
+  python3 -I "$here/cut.py" "$dport" "$(enc "$2")" "$3" "$4" gate "$tmp/$1.go" > "$tmp/$1.out" 2>&1 &
+  eval "${1}_pid=\$!"
+  for _ in $(seq 100); do
+    if grep -q sent "$tmp/$1.out" 2> /dev/null; then break; fi
+    sleep 0.05
+  done
+  sleep 0.5
+}
+gate_sha() { # TOTAL SENT: the body a gated upload sends
+  python3 -I -c 'import hashlib, sys; t, s = int(sys.argv[1]), int(sys.argv[2]); print(hashlib.sha256(b"x" * s + b"y" * (t - s)).hexdigest())' "$1" "$2"
+}
+head_entries() { # URL: valid head-flagged entries whose Doc names URL's key
+  k=$(curl -s "http://127.0.0.1:$dport/v1/key?url=$(enc "$1")" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["key"])')
+  curl -s "http://127.0.0.1:$dport/v1/dir?docs=1&heads=1&valid=1" | python3 -I -c '
+import json, sys
+k = sys.argv[1]
+print(sum(1 for l in sys.stdin if (json.loads(l).get("doc") or {}).get("first_key") == k))' "$k"
+}
+ats_status() { # URL OUT: what ATS on the running proxy serves
+  curl -s -H "Host: origin.test" -H "Cache-Control: only-if-cached" -o "$2" -w '%{http_code}' "http://127.0.0.1:$proxy_port/${1#*//*/}" || echo 000
+}
+on_x() { awk -v s="$sx" '$2 == s {print $1}' "$tmp/urls" | sed -n "${1}p"; }
+sync_serial() { # stripe X's sync_serial, live
+  curl -s "http://127.0.0.1:$dport/v1/stripes" | python3 -I -c '
+import json, sys
+s = sys.argv[1].split(":")
+for x in json.load(sys.stdin):
+    if x["span_index"] == int(s[0]) and x["block_index"] == int(s[1]):
+        print(x["header"]["sync_serial"])' "$sx"
+}
+
+# shared NAME FAULT: step 2 on a fresh copy; T's read back ("1" if as
+# sent) in $tmp/NAME.t.
+shared() {
+  nm=$1
+  rm -rf "${tmp:?}/$1"
+  copy "$tmp/$1"
+  CYCLONE_INSERT_FAULT=$2 D_ARGS="--body-timeout 60 --sync-interval 1" start_d "$tmp/$1" "$tmp/$1.log"
+  url_t=$(on_x 10) url_c=$(on_x 11) url_d=$(on_x 12)
+  set -- $(put 3 "$url_d")
+  [ "$1 $2 $3" = "201 200 1" ] || problem "$nm: $url_d not stored first: $*"
+  gate_put "${nm}T" "$url_t" 5000000 1200000
+  busy=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @"$tmp/o3" "http://127.0.0.1:$dport/v1/object?url=$(enc "$url_t")" || echo 000)
+  printf 'HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\nCache-Control: max-age=60\r\n\r\n' > "$tmp/patch.head"
+  pbusy=$(curl -s -o /dev/null -w '%{http_code}' -X PATCH --data-binary @"$tmp/patch.head" "http://127.0.0.1:$dport/v1/object?url=$(enc "$url_t")" || echo 000)
+  set -- $(python3 -I "$here/cut.py" "$dport" "$(enc "$url_c")" 20000000 2500000 close)
+  cut_status=$1
+  gate_put "${nm}D" "$url_d" 5000000 1200000
+  del=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "http://127.0.0.1:$dport/v1/object?url=$(enc "$url_d")" || echo 000)
+  # A periodic sync while T is held, its Docs in the buffer.
+  serial0=$(sync_serial)
+  sleep 2.5
+  if [ "$(sync_serial)" -gt "$serial0" ]; then synced=synced; else synced=unsynced; fi
+  touch "$tmp/${nm}T.go" "$tmp/${nm}D.go"
+  eval "wait \$${nm}T_pid" || true
+  eval "wait \$${nm}D_pid" || true
+  t_status=$(tail -1 "$tmp/${nm}T.out" | cut -d' ' -f1)
+  d_status=$(tail -1 "$tmp/${nm}D.out" | cut -d' ' -f1)
+  got=$(curl -s "http://127.0.0.1:$dport/v1/body?url=$(enc "$url_t")" | sha256sum | cut -d' ' -f1)
+  if [ "$got" = "$(gate_sha 5000000 1200000)" ]; then echo 1 > "$tmp/$nm.t"; else echo 0 > "$tmp/$nm.t"; fi
+  left=$(head_entries "$url_c")
+  d_get=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$url_d")" || echo 000)
+  stop_d "$tmp/$nm.log"
+  echo "$busy $pbusy $cut_status $left $del $t_status $d_status $d_get $synced" > "$tmp/$nm.res"
+}
+shared sh none
+set -- $(cat "$tmp/sh.res")
+if [ "$*" != "409 409 400 0 200 201 409 404 synced" ] || [ "$(cat "$tmp/sh.t")" != 1 ]; then
+  problem "uploads sharing stripe $sx's buffer: busy PUT/PATCH $1/$2, cut-off $3 ($4 head entries left), DELETE $5, T $6 (read back: $(cat "$tmp/sh.t")), D $7 then read $8, $9 while T was held (want 409 409 400 0 200 201 409 404 synced, read back 1)"
+else
+  start_ats "$tmp/sh" "$tmp/sh.ts"
+  ts=$(ats_status "$url_t" "$tmp/ats.t")
+  cs=$(ats_status "$url_c" /dev/null)
+  ds=$(ats_status "$url_d" /dev/null)
+  stop_ats "$tmp/sh.ts"
+  if [ "$ts" != 200 ] || [ "$(sha256sum < "$tmp/ats.t" | cut -d' ' -f1)" != "$(gate_sha 5000000 1200000)" ] || [ "$cs" = 200 ] || [ "$ds" = 200 ]; then
+    problem "ATS after uploads sharing a buffer: T $ts, the cut-off one $cs, the deleted one $ds (want 200 as sent, not served, not served)"
+  else
+    echo "uploads sharing stripe $sx's buffer: a second PUT and a PATCH of one under way refused (409), one cut off dropped alone (no head entry left), one whose URL was deleted meanwhile not filed (409, then a miss); the held one, synced over while held, stored and read back; ATS serves it, and neither of the others"
+  fi
+fi
+
+# SIGTERM with two uploads held on one stripe: a prompt stop, the
+# directories written; ATS serves what was stored before, neither upload.
+copy "$tmp/term"
+start_d "$tmp/term" "$tmp/term.log"
+url_q=$(on_x 13)
+set -- $(put 4 "$url_q")
+[ "$1 $2 $3" = "201 200 1" ] || problem "term: $url_q not stored: $*"
+gate_put Q1 "$(on_x 14)" 5000000 1200000
+gate_put Q2 "$(on_x 15)" 5000000 2300000
+t0=$(now_ms)
+kill -TERM "$d_pid"
+if wait "$d_pid"; then term_exit=0; else term_exit=$?; fi
+d_pid=
+term_ms=$(($(now_ms) - t0))
+kill "$Q1_pid" "$Q2_pid" 2> /dev/null || true
+{ wait "$Q1_pid"; } 2> /dev/null || true
+{ wait "$Q2_pid"; } 2> /dev/null || true
+start_ats "$tmp/term" "$tmp/term.ts"
+qs=$(ats_status "$url_q" "$tmp/ats.q")
+q1=$(ats_status "$(on_x 14)" /dev/null)
+q2=$(ats_status "$(on_x 15)" /dev/null)
+stop_ats "$tmp/term.ts"
+if [ "$term_exit" != 0 ] || ! grep -q "directories written" "$tmp/term.log" || [ "$term_ms" -ge 5000 ]; then
+  problem "SIGTERM with two uploads held: exit $term_exit after $term_ms ms: $(tail -3 "$tmp/term.log")"
+elif [ "$qs" != 200 ] || ! cmp -s "$tmp/ats.q" "$tmp/o4.body" || [ "$q1" = 200 ] || [ "$q2" = 200 ]; then
+  problem "ATS after SIGTERM with two uploads held: stored $qs, uploads $q1 $q2 (want 200 as stored, not served, not served)"
+else
+  echo "SIGTERM with two uploads held on stripe $sx: stopped in $term_ms ms, directories written; ATS serves what was stored, neither upload"
+fi
+rm -rf "$tmp/term"
+
+# 3. An upload held while others write more than a lap of its stripe.
+copy "$tmp/lap"
+D_ARGS="--body-timeout 120" start_d "$tmp/lap" "$tmp/lap.log"
+lap=$(curl -s "http://127.0.0.1:$dport/v1/stripes" | python3 -I -c '
+import json, sys
+s = sys.argv[1].split(":")
+for x in json.load(sys.stdin):
+    if x["span_index"] == int(s[0]) and x["block_index"] == int(s[1]):
+        print(x["len"])' "$sx")
+url_l=$(on_x 20)
+gate_put L "$url_l" 5000000 1200000
+written=0 n=40 refused=
+while [ "$written" -le $((lap + 16000000)) ]; do
+  u=$(on_x $((n - 19)))
+  [ "$u" != "$url_l" ] || { n=$((n + 1)); continue; }
+  object "$n" 3000000
+  set -- $(put "$n" "$u")
+  [ "$1" = 201 ] || refused="$refused $u:$1"
+  rm -f "$tmp/o$n" "$tmp/o$n.body"
+  written=$((written + 3000000))
+  n=$((n + 1))
+done
+touch "$tmp/L.go"
+wait "$L_pid" || true
+l_status=$(tail -1 "$tmp/L.out" | cut -d' ' -f1)
+l_get=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$url_l")" || echo 000)
+stop_d "$tmp/lap.log"
+start_ats "$tmp/lap" "$tmp/lap.ts"
+l_ats=$(ats_status "$url_l" /dev/null)
+stop_ats "$tmp/lap.ts"
+if [ -n "$refused" ]; then
+  problem "lap: stores refused while one upload was held:$refused"
+elif [ "$l_status $l_get" != "409 404" ] || [ "$l_ats" = 200 ]; then
+  problem "an upload held over a lap of other stores: $l_status, then read $l_get, ATS $l_ats (want 409, 404, not served)"
+else
+  echo "an upload held while $((written / 1000000)) MB of other stores lapped its stripe ($((lap / 1000000)) MB): refused once done (409), a miss for cyclone-d and ATS"
+fi
+rm -rf "$tmp/lap"
 
 # 2. Sixteen stores at once, four to each stripe.
 copy "$tmp/load"
@@ -249,13 +417,26 @@ else
   echo "16 stores at once on 4 stripes (a periodic sync every second), each read back; ATS serves all 16, $rec_ok recorded objects as recorded ($rec_gone overwritten or not served)"
 fi
 
-# 3. Negative control: one lock for every store.
+# 5. Negative controls.
 held ctl one_lock 4
 set -- $(cat "$tmp/ctl.res")
 if [ "$1" = "201,200,1" ] && [ "$2" -ge 2500 ]; then
   echo "control one_lock: the store to stripe $sy waited $2 ms for the upload held on $sx"
 else
   problem "control one_lock: the store to stripe $sy answered $1 after $2 ms; the check would not see stores serialized"
+fi
+held ctl2 hold_stripe 4
+set -- $(cat "$tmp/ctl2.res")
+if [ "$3" = waiting ]; then
+  echo "control hold_stripe: the store to stripe $sx waited for the upload held there"
+else
+  problem "control hold_stripe: the store to stripe $sx was $3 after 2 s; the check would not see stores to one stripe serialized"
+fi
+shared ctl3 drop_all
+if [ "$(cat "$tmp/ctl3.t")" = 0 ]; then
+  echo "control drop_all: with the cut-off upload dropping every Doc in the buffer, the held upload no longer reads back"
+else
+  problem "control drop_all: the held upload still reads back; the check would not see another store's Docs dropped"
 fi
 
 echo "$problems problems"
