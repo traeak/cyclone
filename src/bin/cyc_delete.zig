@@ -48,6 +48,12 @@ const usage =
     \\may drop another: run it again for that. Output then:
     \\  KEY  STRIPE  alternate I dropped: N left[, ...]|alternate I whole: nothing written|... URL
     \\
+    \\A head Doc written with --alternate or --read may overwrite pinned
+    \\objects (cache.config pin-in-cache): with --permit-pinning 1 they are
+    \\evacuated ahead of the write, as ATS evacuates them when its
+    \\proxy.config.cache.permit.pinning is 1; with 0 they are written over, as
+    \\ATS's are. Without it, a write that would reach one is refused.
+    \\
     \\options:
     \\
 ++ cli.Common.help ++
@@ -66,6 +72,9 @@ const usage =
     \\  --max-alts N        proxy.config.cache.limits.http.max_alts (default 5)
     \\  --alt-rewrite-max-size N
     \\                      proxy.config.cache.alt_rewrite_max_size (default 4096)
+    \\  --permit-pinning 0|1
+    \\                      with --alternate or --read: proxy.config.cache.permit.pinning
+    \\                      of the ATS that runs on the cache (see above)
     \\  --head-key KEY      with --alternate or --read and one URL: the new head
     \\                      Doc's key (default: random, as ATS's)
     \\
@@ -83,6 +92,7 @@ pub fn main(init: std.process.Init) !void {
     var common: cli.Common = .{};
     var volumes: ?[]const i32 = null;
     var dry_run = false;
+    var pinning: insert.Pinning = .unknown;
     var shm_prefix: []const u8 = "ats";
     var inputs: std.ArrayList([]const u8) = .empty;
     var alternate = false;
@@ -102,6 +112,8 @@ pub fn main(init: std.process.Init) !void {
             continue;
         } else if (std.mem.eql(u8, arg, "--volumes")) {
             volumes = try cli.parseVolumes(arena, it.value(arg));
+        } else if (std.mem.eql(u8, arg, "--permit-pinning")) {
+            pinning = cli.parsePinning(it.value(arg));
         } else if (std.mem.eql(u8, arg, "--dry-run")) {
             dry_run = true;
         } else if (std.mem.eql(u8, arg, "--shm-prefix")) {
@@ -178,7 +190,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("cyc: warning: CYCLONE_INSERT_FAULT={s}: writing a broken cache on purpose\n", .{f});
         }
         const so: insert.StoreOptions = .{ .update = update, .now = when orelse Io.Clock.real.now(io).toSeconds() };
-        const failed = try deleteAlternates(gpa, io, arena, &cache, &deleter, spans, inputs.items, req_fields.items, head_key, read, .{ .fault = fault }, so, dry_run, out);
+        const failed = try deleteAlternates(gpa, io, arena, &cache, &deleter, spans, inputs.items, req_fields.items, head_key, read, .{ .fault = fault, .pinning = pinning }, so, dry_run, out);
         try out.flush();
         if (failed) std.process.exit(1);
         return;
@@ -266,7 +278,7 @@ fn deleteAlternates(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, ca
             error.NoAlternate => "the request selects none of the cached alternates",
             error.BadVector => "the cached object's head Doc has no alternates that decode (ATS fails such a write)",
             error.RunTooLong => "more than the stripe holds less 20 MB in this run (ATS's recovery would clear the run's start)",
-            error.PinnedInRange => "a pinned object is in the space this would overwrite; ATS would evacuate it, and this does not",
+            error.PinnedInRange => "a pinned object is in the space this would overwrite; say whether ATS permits pinning (--permit-pinning 1: evacuate it, as ATS does; 0: write over it, as ATS does)",
             error.WouldOverwriteCopyInUse => "the stripe's next sync would overwrite the directory copy in use",
             error.NoUsableDirectory => "the stripe has no usable directory",
             error.CorruptChain => "the key's directory bucket is corrupt",
@@ -315,9 +327,9 @@ fn deleteAlternates(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, ca
         const si = spanIndex(spans, s.span);
         const target = d.syncTarget() catch cli.fatal("stripe {d}:{d}: the next sync would overwrite the copy in use", .{ si, s.block_index });
         const old = d.header().sync_serial;
-        try out.print("stripe {d}:{d}\t{d} entries inserted, {d} overwritten, {d} removed, {d} stale cleaned\tcopy {t} (serial {d}) -> copy {t} (serial {d})", .{
-            si, s.block_index, d.inserted, d.overwritten, d.deleted, d.cleaned, d.source, old, target, old +% 1,
-        });
+        try out.print("stripe {d}:{d}\t{d} entries inserted, {d} overwritten, {d} removed, {d} stale cleaned", .{ si, s.block_index, d.inserted, d.overwritten, d.deleted, d.cleaned });
+        if (writer.stripes.get(s)) |w| if (w.evac) |t| try cli.printEvacuation(out, t.stats);
+        try out.print("\tcopy {t} (serial {d}) -> copy {t} (serial {d})", .{ d.source, old, target, old +% 1 });
         try out.flush();
         d.prepareSync();
         cyclone.offline.writeCopy(io, s.span.path, d, target) catch |err|

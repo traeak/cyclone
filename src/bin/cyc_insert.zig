@@ -28,11 +28,15 @@ const usage =
     \\stripe's start at its end), then the stripe's directory to its other
     \\copy with the next sync serial, as ATS's shutdown sync does. Objects
     \\overwritten are lost, as in ATS. It refuses to write a span another
-    \\process has open, an empty
-    \\body, more than a stripe holds less 20 MB in one run, and overwriting a
-    \\pinned object (ATS would evacuate it; this does not). A directory
-    \\segment found full is purged as ATS purges it: every tenth head entry
-    \\goes, and those objects are lost.
+    \\process has open, and more than a stripe holds less 20 MB in one run. A
+    \\directory segment found full is purged as ATS purges it: every tenth
+    \\head entry goes, and those objects are lost.
+    \\
+    \\Pinned objects (cache.config pin-in-cache) in the space written are
+    \\evacuated ahead of the write as ATS evacuates them when its
+    \\proxy.config.cache.permit.pinning is 1, and written over when it is 0:
+    \\say which with --permit-pinning. Without it, a write that would reach a
+    \\pinned object is refused.
     \\
     \\A URL cached already gets a new alternate, as ATS's writer adds one:
     \\replacing the alternate the stored request selects (as after ATS
@@ -83,6 +87,9 @@ const usage =
     \\                      vector alone (the earliest key is the one after it, or,
     \\                      for an empty object, this one); only with one object,
     \\                      for comparing layouts with ATS's
+    \\  --permit-pinning 0|1
+    \\                      proxy.config.cache.permit.pinning of the ATS that runs
+    \\                      on the cache (see above)
     \\  --dry-run           show what would be written; write nothing
     \\  --shm-prefix NAME   proxy.config.cache.shm.name_prefix, to look for ATS's
     \\                      shared-memory directories (default: ats)
@@ -149,6 +156,8 @@ pub fn main(init: std.process.Init) !void {
             update.alt_rewrite_max_size = std.fmt.parseInt(u32, it.value(arg), 10) catch cli.fatal("--alt-rewrite-max-size: not a number", .{});
         } else if (std.mem.eql(u8, arg, "--checksum")) {
             opts.checksum = true;
+        } else if (std.mem.eql(u8, arg, "--permit-pinning")) {
+            opts.pinning = cli.parsePinning(it.value(arg));
         } else if (std.mem.eql(u8, arg, "--shm-prefix")) {
             shm_prefix = it.value(arg);
         } else if (std.mem.eql(u8, arg, "--time")) {
@@ -259,7 +268,7 @@ pub fn main(init: std.process.Init) !void {
             error.NoAlternate => "the stored request selects none of the cached alternates",
             error.EmptyObject => "new headers saying the body is empty (Content-Length 0, or 204) for an alternate that has one; ATS would empty it, which is not checked against ATS, so not done",
             error.RunTooLong => "more than the stripe holds less 20 MB in this run (ATS's recovery would clear the run's start)",
-            error.PinnedInRange => "a pinned object is in the space this would overwrite; ATS would evacuate it, and this does not",
+            error.PinnedInRange => "a pinned object is in the space this would overwrite; say whether ATS permits pinning (--permit-pinning 1: evacuate it, as ATS does; 0: write over it, as ATS does)",
             error.WouldOverwriteCopyInUse => "the stripe's next sync would overwrite the directory copy in use",
             error.FragmentTooLarge => "a Doc would not fit an aggregation write (4 MB)",
             error.NoUsableDirectory => "the stripe has no usable directory",
@@ -332,6 +341,7 @@ pub fn main(init: std.process.Init) !void {
         if (writer.stripes.get(s)) |w| {
             try out.print("{d} docs in {d} writes, write_pos {d} -> {d}", .{ w.docs, w.flushes, w.first_write_pos, d.header().write_pos });
             if (w.wraps != 0) try out.print(" (wrapped; phase {d}, cycle {d})", .{ d.header().phase, d.header().cycle });
+            if (w.evac) |t| try cli.printEvacuation(out, t.stats);
             try out.writeAll("\t");
         }
         try out.print("{d} entries inserted, {d} overwritten, {d} removed, {d} stale cleaned", .{ d.inserted, d.overwritten, d.deleted, d.cleaned });

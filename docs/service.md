@@ -26,6 +26,7 @@ It takes the same span options as the tools (`--span`, `--seed`, `--skip`,
 | `--writable` | store objects (`PUT`), new headers (`PATCH`) and deletes (`DELETE`); see "Storing objects" |
 | `--max-put BYTES` | the longest `PUT` body taken; longer gets 413 (default 0: no limit but the stripe's, a store over a lap less 20 MB refused with 409) |
 | `--body-timeout S` | a `PUT` body read waiting longer for the client ends the store with 400 (default 30; 0: never) |
+| `--permit-pinning 0\|1` | with `--writable`, `proxy.config.cache.permit.pinning` of the ATS that runs on the cache: with 1, pinned objects (cache.config `pin-in-cache`) in the space a store overwrites are evacuated ahead of it, as ATS evacuates them; with 0, written over, as ATS's are; not given, a store that would reach one is refused (409). See docs/format.md, "Evacuating pinned objects" |
 | `--max-alts N` | with `--writable`, `proxy.config.cache.limits.http.max_alts` (default 5): alternates a URL keeps before the oldest is evicted |
 | `--alt-rewrite-max-size BYTES` | with `--writable`, `proxy.config.cache.alt_rewrite_max_size` (default 4096) |
 | `--sync-interval S` | with `--writable`, write the directories changed every S seconds, as ATS's `proxy.config.cache.dir.sync_frequency` (default 60; 0: only on stopping, or when needed) |
@@ -207,7 +208,7 @@ replaced (`replaced`, or null), whether alternate 0 was evicted, what
 became of the old head's body (`resident`: `refiled`, `rewritten` or
 null), and whether the stripe was synced first; 400 for a response or URL
 it cannot store; 409 for one refused without any change (a pinned object
-in the way, a Doc over 4 MB, more than a lap, a cached head whose vector
+in the way without `--permit-pinning`, a Doc over 4 MB, more than a lap, a cached head whose vector
 does not decode); 503 once a write to the stripe has failed; 405 without
 `--writable`. A store is readable as soon as its `PUT` returns.
 
@@ -325,10 +326,16 @@ How it writes (`src/store.zig`):
   is 409, as ATS refuses a second writer (`ECACHE_DOC_BUSY`). A `DELETE`
   of it goes through, and the store under way then files no head
   (`dont_update_directory`) and answers 409.
-- What a store alone must pass (size, a pinned object in the way) is
-  checked before its body is read; each fragment is checked again as it
-  is added, against where the stripe is then. A pinned object met there
-  drops that store alone (409). A store whose first fragment other stores
+- What a store alone must pass (size, a pinned object in the way without
+  `--permit-pinning`) is checked before its body is read; each fragment is
+  checked again as it is added, against where the stripe is then. A
+  pinned object met there drops that store alone (409). With
+  `--permit-pinning 1`, pinned objects are evacuated as each Doc is added
+  (docs/format.md, "Evacuating pinned objects"); the preservation table is
+  the stripe's, from its first store on, as ATS's is from its start, and
+  readers find an earliest fragment waiting in its lookaside, as ATS's
+  do. Filing an evacuated earliest fragment reads its vector with the
+  stripe's lock held, so readers of that stripe wait for that read. A store whose first fragment other stores
   overwrite before it is done (more than a lap written meanwhile) files
   no head and answers 409, where ATS would file it and fail the reads.
   (Checked by lap, not by position alone: an entry's phase bit repeats
@@ -337,7 +344,8 @@ How it writes (`src/store.zig`):
   (`dir_valid(single_doc_dir)` at close); with laps between a store's
   start and end that check can be fooled, in ATS too.
 - From the source only, not reached by a check: a pinned object met
-  part way through a streamed store.
+  part way through a streamed store without `--permit-pinning`; a reader
+  finding an earliest fragment in the lookaside.
 - Readers in other processes are not planned: the
   shared page they would have checked was dropped (PLAN.md, Step 3 D).
 

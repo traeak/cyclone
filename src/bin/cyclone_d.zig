@@ -66,6 +66,13 @@ const usage =
     \\                      stripe's; bodies are streamed to the span, not held)
     \\  --body-timeout S    a PUT body read waiting longer for the client drops
     \\                      the store (default 30; 0: never)
+    \\  --permit-pinning 0|1
+    \\                      with --writable: proxy.config.cache.permit.pinning of
+    \\                      the ATS that runs on the cache. 1: pinned objects
+    \\                      (cache.config pin-in-cache) in the space a store
+    \\                      overwrites are evacuated ahead of it, as ATS does; 0:
+    \\                      written over, as ATS does; not given: such a store is
+    \\                      refused (409)
     \\  --max-alts N        proxy.config.cache.limits.http.max_alts (default 5)
     \\  --alt-rewrite-max-size BYTES
     \\                      proxy.config.cache.alt_rewrite_max_size (default 4096)
@@ -133,6 +140,7 @@ pub fn main(init: std.process.Init) !void {
     var select_config: cyclone.select.Config = .{};
     var options: http_server.Options = .{};
     var update: cyclone.insert.UpdateOptions = .{};
+    var pinning: cyclone.insert.Pinning = .unknown;
     var max_connections: u32 = 256;
     // Linux lowers a backlog beyond net.core.somaxconn to it.
     var backlog: u31 = std.math.maxInt(u31);
@@ -179,6 +187,8 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--sync-interval")) {
             const text = it.value(arg);
             sync_interval = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --sync-interval '{s}'", .{text});
+        } else if (std.mem.eql(u8, arg, "--permit-pinning")) {
+            pinning = cli.parsePinning(it.value(arg));
         } else if (std.mem.eql(u8, arg, "--max-alts")) {
             const text = it.value(arg);
             update.max_alts = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --max-alts '{s}'", .{text});
@@ -197,7 +207,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (common.spans.items.len == 0) cli.fatal("give every --span, in storage.yaml order\n\n{s}", .{usage});
     if (unix_paths.items.len == 0 and tcp.items.len == 0) cli.fatal("give at least one --unix PATH or --listen HOST:PORT", .{});
-    var store_opts: cyclone.store.Options = .{ .update = update };
+    var store_opts: cyclone.store.Options = .{ .update = update, .insert = .{ .pinning = pinning } };
     if (writable) {
         if (common.recover) cli.fatal("--writable runs ATS's recovery itself; drop --recover", .{});
         if (disk_directories) cli.fatal("--writable keeps the directories in memory; drop --disk-directories", .{});

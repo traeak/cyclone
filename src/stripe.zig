@@ -60,6 +60,10 @@ pub const Stripe = struct {
         dir: Directory,
         io: Io,
         lock: Io.Mutex = .init,
+        /// The writer's preservation table, with pinning permitted: its
+        /// lookaside holds evacuated earliest fragments not yet filed
+        /// (`dir_lookaside_probe`). Under `lock`.
+        evac: ?*const @import("evacuate.zig").Table = null,
     };
 
     pub const Recovery = struct {

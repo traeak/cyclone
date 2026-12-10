@@ -588,8 +588,8 @@ What ATS writes for an HTTP object, checked against the fixture's objects
   `EVACUATION_SIZE` (`evac_range`). Offline that table is empty but for
   pinned heads (`scan_for_pinned_documents`, with
   `proxy.config.cache.permit.pinning`); objects being read, the other
-  source, do not exist. cyclone does not evacuate: it refuses to write
-  where a valid pinned entry lies in that space.
+  source, do not exist. cyclone evacuates them as ATS does when told
+  pinning is permitted (see "Evacuating pinned objects" below).
 - **How much at once.** A run that comes back near where it began breaks
   recovery: an interrupted run's Docs are accepted as far as they go, and
   entries cleared from there to `EVACUATION_SIZE` further, and if that end
@@ -604,8 +604,7 @@ What ATS writes for an HTTP object, checked against the fixture's objects
   objects there are lost, as after an ATS crash; the rest are served.
 
 Not reproduced: the vector's bytes (see "Writing alternates"), random keys,
-how Docs fell into aggregation writes, and padding contents. Not
-supported: evacuating pinned objects (refused).
+how Docs fell into aggregation writes, and padding contents.
 
 Verified by `tools/fixture/check-purge.sh` (check 20) against ATS master:
 the wrapped fixture's one segment filled by `cyc-insert` (with ATS's startup
@@ -654,8 +653,120 @@ longest run accepted, the same holds. Negative control: after a wrap that
 keeps phase and cycle, ATS reads a Doc through an entry the wrap should
 have invalidated and fails `doc->magic == DOC_MAGIC` (CacheVC.cc, an
 assertion of the debug build used). A run of more than a lap, and inserts
-over a pinned entry (one with `--replace`), are refused and change
-nothing.
+over a pinned entry (one with `--replace`) without `--permit-pinning`,
+are refused and change nothing.
+
+### Evacuating pinned objects (`evac_range`)
+
+An object written with `pin-in-cache` (cache.config) has the pinned bit
+in every one of its entries, and its Docs' `pinned` field holds the time
+the pin ends (`Doc::pin`). With `proxy.config.cache.permit.pinning` 1 ATS
+keeps such objects alive as its write position comes round to them: it
+reads their Docs and writes them again ahead of the next ones. With 0 (the
+default) it writes over them like any other. The preservation table it
+keeps for this lives in memory only (`PreservationTable`).
+
+- **Scan** (`scan_for_pinned_documents`). Every pinned head entry (an
+  object's vector, and a data object's earliest fragment, whose entry is
+  marked head too) from `AGG_SIZE` past the write position to `2 *
+  EVACUATION_SIZE` and a sixteenth of the stripe past it, of the other
+  phase; entries of the current phase only where that range passes the
+  stripe's end, for its part from the stripe's start. Validity is not
+  checked. Entries within `AGG_SIZE` of the write position are not
+  scanned: "we can't evacuate anything between write_pos and write_pos +
+  AGG_SIZE". The scans run when the stripe is opened, after recovery
+  (`handle_recover_write_dir`, `scan_pos` set to the write position), after
+  a buffer is written once the write position is within `EVACUATION_SIZE`
+  of `scan_pos` (`aggWriteDone`; each scan moves `scan_pos` a sixteenth of
+  the stripe on), and at a wrap. Each scan first drops the blocks already
+  evacuated that the write position has passed (`cleanup`).
+- **Range** (`evac_range`). Before each aggregation write, and after
+  each Doc copied into the buffer (`aggWrite` runs again), the blocks
+  whose Docs start between the write position and `EVACUATION_SIZE` past
+  the buffer's end: the other phase, and past the stripe's end, the
+  current phase from its start. One at a time, by the table's 16 MB
+  buckets, the lowest offset first in a bucket; the entry's approximate
+  size is read (cut at the stripe's end), and the Doc copied ahead of the
+  writers waiting (`evacuateWrite`), which widens the range by its size.
+  The buffer is written only once no block is left in it.
+- **What is written again** (`evacuateDocReadDone`). Not a Doc without
+  `DOC_MAGIC` (ATS asserts), nor a pinned head whose pin has expired
+  (`doc->pinned` before now). A head whose tag is its Doc's `first_key`'s
+  is a vector: written again alone. Any other head is an earliest
+  fragment: it puts every valid entry of the next key but heads in the
+  table (`evacuate_fragments`), and each of those does the same for the
+  one after it when it is evacuated, so a fragmented object follows its
+  earliest fragment fragment by fragment. A Doc keeps its bytes but its
+  serials, set as in any aggregation write; it takes
+  `round_to_approx_size(len)` in the buffer. Its entry is the old one,
+  size, tag, head and pinned bits kept, at the new offset in the current
+  phase (`_copy_evacuator_to_aggregation`).
+- **Filing** (`evacuateDocDone`). A vector's entry is overwritten in
+  place (`Directory::overwrite`, the old entry must be there), and a writer
+  holding the old one (`od->first_dir`) is pointed at the new one. A
+  fragment's entry likewise. An earliest fragment's new entry goes to the
+  lookaside instead (`dir_lookaside_insert`), once its vector is found and
+  read (`evacuateReadHead`), and replaces the old entry, or is added if
+  that is gone, only when the data of the fragments evacuated adds up to
+  the alternate's size (`dir_lookaside_fixup`). Readers look for an
+  earliest fragment there when the directory has none (`openReadStartHead`,
+  `dir_lookaside_probe`). The lookaside is not written with the directory:
+  an ATS stopped before an object's last fragment was evacuated is left
+  with its old earliest entry, which the writes passing it invalidate, and
+  the object is lost. Without its vector, or with no alternate whose
+  object key is the earliest key, the earliest fragment's new copy is
+  filed nowhere (`dir_lookaside_remove`).
+
+cyclone does what ATS does with `--permit-pinning 1` (`cyc-insert`,
+`cyc-delete --alternate` and `--read`, `cyclone-d --writable`;
+`src/evacuate.zig`, called by the writer in `insert.zig`), and writes
+over them with `--permit-pinning 0`. Each run of an offline tool is an ATS
+started on the spans: a scan when a stripe is first written. Without the
+option, a write that would reach a valid pinned entry, or the
+`EVACUATION_SIZE` after it, is refused, as before. Where ATS writes the
+evacuated Docs among the others depends on when each write and read
+completes; cyclone copies them in the order above, so the layout differs,
+not which Docs are evacuated. The run-length limit counts, ahead of the
+write, every pinned entry in the space the run covers and
+`EVACUATION_SIZE` after it, and the space they add, as written:
+evacuation can take no more. With fragments about 1 MB apart, as ATS
+writes them, evacuating an earliest fragment widens the range past the
+next one, so a run takes a whole object at once, and the case of an
+object left in the lookaside is from the source and the unit tests only.
+
+Verified by `tools/fixture/check-evacuate.sh` (check 24) against ATS
+master, on a copy of the wrapped fixture where ATS (pinning 1, a
+cache.config pinning "keep" URLs for a day and "brief" ones for a second)
+cached four small pinned objects (each body in its vector Doc), one of
+seven fragments and two pinned for a second, then wrapped and stopped 18
+MB short of them; and on a second copy, the same objects cached just after
+a wrap, at the stripe's start, and the write position taken on to 18 MB
+short of its end, so that the writes cross it (the scan's current-phase
+part, the second `evac_range`, the scans at a wrap). On each, ATS caching
+12 objects of about 4 MB on a copy, past them, evacuates 12 Docs (14 read: the two expired pins are not written
+again), and serves the "keep" objects and the 12, not the "brief" ones;
+with pinning 0, none of the pinned ones. `cyc-insert` writing the same 12
+responses on copies evacuates the same 12 Docs and skips the same two
+with `--permit-pinning 1`, refiles the fragmented object's earliest
+fragment from the lookaside, leaves the same valid pinned entries as ATS
+(bucket, size, tag, head and pinned bits; not where they are, nor so the
+phase: one fragment ATS evacuated just after the wrap cyclone evacuated
+just before it), and ATS serves what it served after its own writes;
+with 0 also. ATS serves every recorded object as cyclone reads it
+after ATS's startup recovery, which cyclone predicts. Without the option,
+the 10 objects whose writes would reach a pinned one are refused (this,
+`cyclone-d` and the negative control on the first copy only).
+`cyclone-d --writable --permit-pinning 1` storing the 12 with `PUT`s
+serves the pinned objects meanwhile, and ATS after it stops; without the
+option, those 10 `PUT`s are 409. Negative control: pinning permitted and
+nothing evacuated (`CYCLONE_INSERT_FAULT=no_evacuate`): ATS serves no
+"keep" object. Not reached by the check: an evacuation the writes pass
+before an object's last fragment (unit tests), a writer whose object's
+head is moved meanwhile (unit tests, from the source), a reader finding
+an earliest fragment in `cyclone-d`'s lookaside, readers' blocks and hit
+evacuation (`hit_evacuate_percent`, 0 by default; offline there are no
+readers), a pinned head within `AGG_SIZE` of the write position at a scan
+(not evacuated, as in ATS).
 
 ### Adding an alternate to a cached object (`CacheVC::updateVector`)
 

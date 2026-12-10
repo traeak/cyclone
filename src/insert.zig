@@ -10,9 +10,9 @@
 //! completes. The directories themselves are written by the caller, as for
 //! `cyc-delete` (see `dir_edit.zig`), after the Docs are on the device.
 //!
-//! Not supported, and refused: a stripe that has wrapped (overwriting the
-//! previous lap's data would need ATS's evacuation), and a write that would
-//! reach the stripe's end.
+//! Pinned objects in the space a write overwrites are evacuated ahead of
+//! it, as ATS evacuates them with `proxy.config.cache.permit.pinning`
+//! (`Options.pinning`, `evacuate.zig`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -29,6 +29,7 @@ const marshal = @import("format/marshal.zig");
 const cache_mod = @import("cache.zig");
 const doc_io = @import("doc.zig");
 const select = @import("select.zig");
+const evacuate = @import("evacuate.zig");
 
 /// `AGG_SIZE` (AggregateWriteBuffer.h): the largest aggregation write.
 pub const agg_size: u64 = 4 * 1024 * 1024;
@@ -49,8 +50,25 @@ pub const Options = struct {
     checksum: bool = false,
     signed_char: bool = default_signed_char,
     marshal: marshal.Options = .{},
+    /// `proxy.config.cache.permit.pinning` in the ATS that runs on the
+    /// cache.
+    pinning: Pinning = .unknown,
+    /// Seconds since the epoch, against pinned Docs' `pinned` (an expired
+    /// pin is not evacuated); null for the clock.
+    now: ?u32 = null,
     /// For the negative controls of tools/fixture/check-insert.sh only.
     fault: Fault = .none,
+};
+
+/// What a write does with pinned objects in the space it overwrites.
+pub const Pinning = enum {
+    /// Not said: a write that would overwrite a valid pinned entry, or the
+    /// `EVACUATION_SIZE` after it, is refused (`error.PinnedInRange`).
+    unknown,
+    /// Permit pinning 0 (ATS's default): written over like any other.
+    off,
+    /// Permit pinning 1: evacuated ahead of the write, as ATS does.
+    on,
 };
 
 /// Mistakes made on purpose, to show the checks would catch them
@@ -72,6 +90,9 @@ pub const Fault = enum {
     /// A vector rewritten over an old head that held a body does not
     /// refile that body's entry (`move_resident_alt` ignored).
     no_move,
+    /// Pinning permitted, but nothing evacuated: pinned objects written
+    /// over (check-evacuate.sh's control).
+    no_evacuate,
     /// `no_directory` after a run the run-length limit would refuse: a
     /// crash after most of a lap written without a sync, for which ATS's
     /// recovery clears the stripe or more than the run.
@@ -779,13 +800,31 @@ const Pending = struct {
     update: ?HeadUpdate,
     owner: u64,
     filed: ?*?Filed,
+    /// An evacuated Doc (no `owner`), and the entry it takes.
+    evac: ?evacuate.Evacuator = null,
+    new: dir_fmt.Dir = .empty,
 };
 
 /// Where the next Doc would go if everything reserved so far were written:
 /// the stripe's `write_pos`, the bytes in its current buffer, how far the
 /// run has come from where it began (the gap left at the stripe's end by a
-/// wrap included), and the wraps.
-const Cursor = struct { write_pos: u64, pos: u64, covered: u64 = 0, wraps: u32 = 0 };
+/// wrap included), the wraps, and at most how much evacuation adds.
+const Cursor = struct { write_pos: u64, pos: u64, covered: u64 = 0, wraps: u32 = 0, evac: u64 = 0 };
+
+/// Reads Docs from a span for `evacuate.Table.done`.
+const FileReader = struct {
+    io: Io,
+    file: Io.File,
+
+    fn read(ctx: *anyopaque, offset: u64, buf: []u8) anyerror!void {
+        const r: *FileReader = @ptrCast(@alignCast(ctx));
+        if (try r.file.readPositionalAll(r.io, buf, offset) != buf.len) return error.Truncated;
+    }
+
+    fn reader(r: *FileReader) evacuate.Reader {
+        return .{ .ctx = r, .readFn = read };
+    }
+};
 
 /// Test hook for `cyclone-d` (`CYCLONE_WRITE_PAUSE`, check 19): each
 /// buffer, once written and before `write_pos` moves past it and its
@@ -816,6 +855,11 @@ pub const StripeWrite = struct {
     docs: u64 = 0,
     flushes: u64 = 0,
     wraps: u32 = 0,
+    /// The preservation table, with pinning permitted.
+    evac: ?*evacuate.Table = null,
+    /// Evacuated Docs not yet in the buffer, in ATS's queue order (ahead
+    /// of writers).
+    queue: std.ArrayList(evacuate.Evacuator) = .empty,
 };
 
 pub const Writer = struct {
@@ -834,7 +878,19 @@ pub const Writer = struct {
         for (self.stripes.values()) |w| {
             w.file.close(self.io);
             self.gpa.free(w.buf);
+            for (w.pending.items) |p| if (p.evac) |e| self.gpa.free(e.bytes);
             w.pending.deinit(self.gpa);
+            for (w.queue.items) |e| self.gpa.free(e.bytes);
+            w.queue.deinit(self.gpa);
+            if (w.evac) |t| {
+                if (w.stripe.live) |l| {
+                    l.lock.lockUncancelable(l.io);
+                    l.evac = null;
+                    l.lock.unlock(l.io);
+                }
+                t.deinit();
+                self.gpa.destroy(t);
+            }
             self.gpa.destroy(w);
         }
         self.stripes.deinit(self.gpa);
@@ -846,9 +902,11 @@ pub const Writer = struct {
     /// written to `s` after everything reserved before them, packed and
     /// wrapped as `add` does: the stripe's next sync would not overwrite the
     /// directory copy in use, every Doc fits an aggregation buffer, the run
-    /// stays `run_margin` short of a whole lap, and no valid pinned entry
-    /// lies in what it overwrites or the `EVACUATION_SIZE` after (ATS would
-    /// evacuate those; this does not). Records them only when all hold.
+    /// stays `run_margin` short of a whole lap (with pinning permitted, the
+    /// most evacuation could add counted in: `evacuate.bound`), and, when
+    /// pinning is not said, no valid pinned entry lies in what it
+    /// overwrites or the `EVACUATION_SIZE` after. Records them only when
+    /// all hold.
     pub fn reserve(self: *Writer, s: *Stripe, dir: *const Directory, pieces: []const Piece) !void {
         const h = dir.header();
         if (self.check_sync_target) _ = try dir.syncTarget();
@@ -876,11 +934,20 @@ pub const Writer = struct {
             c.pos += approx;
             if (self.opts.fault != .long_run_no_directory and c.covered + c.pos + run_margin > lap) return error.RunTooLong;
         }
-        // What the run overwrites, and the evacuation window after it.
-        const overwrites = c.covered + c.pos + evacuation_size;
-        const first_end = @min(end, from + overwrites);
-        if (dir.pinnedIn(from, first_end) != null) return error.PinnedInRange;
-        if (from + overwrites > end and dir.pinnedIn(g.start, g.start + (from + overwrites - end)) != null) return error.PinnedInRange;
+        switch (self.opts.pinning) {
+            .unknown => {
+                // What the run overwrites, and the evacuation window after it.
+                const overwrites = c.covered + c.pos + evacuation_size;
+                const first_end = @min(end, from + overwrites);
+                if (dir.pinnedIn(from, first_end) != null) return error.PinnedInRange;
+                if (from + overwrites > end and dir.pinnedIn(g.start, g.start + (from + overwrites - end)) != null) return error.PinnedInRange;
+            },
+            .off => {},
+            .on => {
+                c.evac = evacuate.bound(dir, from, c.covered + c.pos);
+                if (self.opts.fault != .long_run_no_directory and c.covered + c.pos + c.evac + run_margin > lap) return error.RunTooLong;
+            },
+        }
         try self.cursors.put(self.gpa, s, c);
     }
 
@@ -889,7 +956,7 @@ pub const Writer = struct {
     /// included; 0 when nothing is reserved.
     pub fn reach(self: *const Writer, s: *Stripe) u64 {
         const c = self.cursors.get(s) orelse return 0;
-        return c.covered + c.pos;
+        return c.covered + c.pos + c.evac;
     }
 
     /// Forgets what was reserved for `s`, so the next `reserve` starts from
@@ -912,34 +979,76 @@ pub const Writer = struct {
         errdefer self.gpa.destroy(w);
         w.* = .{ .stripe = s, .dir = dir, .file = file, .buf = buf, .first_write_pos = @intCast(h.write_pos) };
         try self.stripes.put(self.gpa, s, w);
+        if (self.opts.pinning == .on and self.opts.fault != .no_evacuate) {
+            // As ATS opens the stripe: a scan from `write_pos`.
+            const t = try self.gpa.create(evacuate.Table);
+            errdefer self.gpa.destroy(t);
+            const now: u32 = self.opts.now orelse @intCast(Io.Clock.real.now(self.io).toSeconds());
+            t.* = try evacuate.Table.init(self.gpa, s.geometry, now);
+            errdefer t.deinit();
+            try t.open(dir);
+            w.evac = t;
+            if (s.live) |l| {
+                l.lock.lockUncancelable(l.io);
+                l.evac = t;
+                l.lock.unlock(l.io);
+            }
+        }
         return w;
     }
 
-    /// Copies a Doc into the stripe's buffer (`_copy_writer_to_aggregation`).
-    /// As `aggregate_pending_writes` and `aggWrite` do, the buffer is written
-    /// first if the Doc would not fit it, or would not fit before the
-    /// stripe's end; in that case writing then starts over at the stripe's
-    /// start (`agg_wrap`).
+    /// Copies a Doc into the stripe's buffer (`_copy_writer_to_aggregation`),
+    /// as `aggWrite` does: Docs waiting for evacuation go first
+    /// (`aggregate_pending_writes`, evacuators ahead of writers); a Doc that
+    /// would not fit the buffer, or would not fit before the stripe's end,
+    /// waits for the buffer to be written, and with an empty buffer, for a
+    /// wrap (`agg_wrap`). After each copy one Doc of the space the buffer
+    /// and `EVACUATION_SIZE` after it cover is read for evacuation
+    /// (`evac_range`), until none is left; only then is a full buffer
+    /// written.
     pub fn add(self: *Writer, w: *StripeWrite, piece: Piece) !void {
         std.debug.assert(piece.stream_len == 0);
-        var h = w.dir.header();
-        const len = piece.bytes.len;
-        const approx = dir_fmt.roundToApproxSize(len, h.sector_size);
+        const approx = dir_fmt.roundToApproxSize(piece.bytes.len, w.dir.header().sector_size);
         if (approx > agg_size) return error.FragmentTooLarge;
-        const g = w.stripe.geometry;
-        if (w.pos + approx > agg_size) {
+        var waiting = true;
+        while (true) {
+            while (w.queue.items.len != 0) {
+                const e = w.queue.items[0];
+                if (!fits(w, dir_fmt.roundToApproxSize(e.doc().len, w.dir.header().sector_size))) break;
+                _ = w.queue.orderedRemove(0);
+                self.copyEvacuated(w, e) catch |err| {
+                    self.gpa.free(e.bytes);
+                    return err;
+                };
+            }
+            if (waiting and w.queue.items.len == 0 and fits(w, approx)) {
+                try self.copyPiece(w, piece, approx);
+                waiting = false;
+            }
+            const pending = waiting or w.queue.items.len != 0;
+            if (pending and w.pos == 0) {
+                // Nothing fits before the stripe's end.
+                lockLive(w);
+                defer unlockLive(w);
+                try w.dir.wrap(self.opts.fault == .wrap_keeping_phase);
+                w.wraps += 1;
+                if (w.evac) |t| try t.wrapped(w.dir);
+                continue;
+            }
+            if (try self.evacuateOne(w)) continue;
+            if (!pending) return;
             try self.flush(w);
-            h = w.dir.header();
         }
-        if (@as(u64, @intCast(h.write_pos)) + w.pos + approx > g.skip + g.len) {
-            try self.flush(w);
-            lockLive(w);
-            defer unlockLive(w);
-            try w.dir.wrap(self.opts.fault == .wrap_keeping_phase);
-            w.wraps += 1;
-            h = w.dir.header();
-        }
+    }
 
+    fn fits(w: *const StripeWrite, approx: u64) bool {
+        const g = w.stripe.geometry;
+        return w.pos + approx <= agg_size and @as(u64, @intCast(w.dir.header().write_pos)) + w.pos + approx <= g.skip + g.len;
+    }
+
+    fn copyPiece(self: *Writer, w: *StripeWrite, piece: Piece, approx: u64) !void {
+        const h = w.dir.header();
+        const len = piece.bytes.len;
         const out = w.buf[@intCast(w.pos)..][0..len];
         @memcpy(out, piece.bytes);
         var d = doc_fmt.Doc.decode(.md5, out);
@@ -954,6 +1063,49 @@ pub const Writer = struct {
         try w.pending.append(self.gpa, .{ .at = w.pos, .approx = approx, .dir_key = piece.dir_key, .head = piece.head, .update = piece.update, .owner = piece.owner, .filed = piece.filed });
         w.pos += approx;
         w.docs += 1;
+    }
+
+    /// `_copy_evacuator_to_aggregation`: the Doc as read, with the
+    /// header's serials. Takes `e.bytes`.
+    fn copyEvacuated(self: *Writer, w: *StripeWrite, e: evacuate.Evacuator) !void {
+        const h = w.dir.header();
+        const approx = dir_fmt.roundToApproxSize(e.doc().len, h.sector_size);
+        const new = w.evac.?.copy(e, h, @as(u64, @intCast(h.write_pos)) + w.pos);
+        @memcpy(w.buf[@intCast(w.pos)..][0..@intCast(approx)], e.bytes[0..@intCast(approx)]);
+        try w.pending.append(self.gpa, .{ .at = w.pos, .approx = approx, .dir_key = e.key, .head = e.overwrite.head(), .update = null, .owner = 0, .filed = null, .evac = e, .new = new });
+        w.pos += approx;
+        w.docs += 1;
+    }
+
+    /// `evac_range` over the space the buffer will take and
+    /// `EVACUATION_SIZE` after it (entries of the other phase), and past the
+    /// stripe's end, from its start (the current phase): reads the next
+    /// block's Doc and queues it if it is to be written again. Returns
+    /// whether there was a block.
+    fn evacuateOne(self: *Writer, w: *StripeWrite) !bool {
+        const t = w.evac orelse return false;
+        const h = w.dir.header();
+        const g = w.stripe.geometry;
+        const stripe_end = g.skip + g.len;
+        const wp: u64 = @intCast(h.write_pos);
+        const end = wp + w.pos + evacuation_size;
+        var b = t.range(wp, end, @intCast((h.phase ^ 1) & 1));
+        if (b == null and end > stripe_end) b = t.range(g.start, g.start + (end - stripe_end), @intCast(h.phase & 1));
+        const blk = b orelse return false;
+        const buf = try self.gpa.alloc(u8, @intCast(t.readLen(blk)));
+        const got = w.file.readPositionalAll(self.io, buf, evacuate.docOffset(g, blk.dir)) catch |err| {
+            self.gpa.free(buf);
+            return err;
+        };
+        @memset(buf[got..], 0);
+        if (try t.readDone(w.dir, blk, buf)) |e| {
+            // `evacuateWrite`: after the other evacuators.
+            w.queue.append(self.gpa, e) catch |err| {
+                self.gpa.free(e.bytes);
+                return err;
+            };
+        }
+        return true;
     }
 
     /// Writes the buffer at `write_pos` (`flush_aggregate_write_buffer`),
@@ -981,7 +1133,24 @@ pub const Writer = struct {
             // ATS's warning, from `freelist_clean`.
             std.debug.print("cyclone: cache directory overflow on '{s}', purging: {d} heads purged\n", .{ w.stripe.span.path, w.dir.purged - purged });
         };
-        for (w.pending.items) |p| {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        var reader_ctx: FileReader = .{ .io = self.io, .file = w.file };
+        for (w.pending.items, 0..) |*p, i| {
+            if (p.evac) |ev| {
+                // `evacuateDocDone`, the Docs after it still to be freed
+                // by `deinit` if this fails.
+                defer {
+                    self.gpa.free(ev.bytes);
+                    p.evac = null;
+                }
+                errdefer for (w.pending.items[i + 1 ..]) |*q| if (q.evac) |x| {
+                    self.gpa.free(x.bytes);
+                    q.evac = null;
+                };
+                try w.evac.?.done(w.dir, ev, p.new, reader_ctx.reader(), arena.allocator());
+                continue;
+            }
             var e: dir_fmt.Dir = .empty;
             // `offset_to_vol_offset`: 512-byte blocks from the content
             // start, plus one.
@@ -994,10 +1163,13 @@ pub const Writer = struct {
             const slot = dir_fmt.Slot.of(&p.dir_key, g.segments, g.buckets);
             if (p.filed) |f| f.* = .{ .dir = e, .cycle = h.cycle };
             if (p.update) |u| {
+                // `od->first_dir`, which the evacuator moves with the head;
+                // `od->single_doc_dir`, copied from it before, it does not.
+                const first_dir = if (w.evac) |t| t.relocate(u.old) else u.old;
                 if (u.read) |sdd| {
                     // `openReadVecWrite`: the head only over the old one
                     // (`must_overwrite`), then the moved entry, unchecked.
-                    _ = try w.dir.overwriteOnly(slot, e, u.old);
+                    _ = try w.dir.overwriteOnly(slot, e, first_dir);
                     if (u.moved) |k| if (self.opts.fault != .no_move)
                         try w.dir.insert(dir_fmt.Slot.of(&k, g.segments, g.buckets), sdd);
                 } else {
@@ -1005,13 +1177,15 @@ pub const Writer = struct {
                     // old one, then the moved resident alternate, a copy
                     // of the old head's entry under its own tag, if still
                     // valid.
-                    _ = try w.dir.overwrite(slot, e, u.old);
+                    _ = try w.dir.overwrite(slot, e, first_dir);
                     if (u.moved) |k| if (w.dir.valid(u.old) and self.opts.fault != .no_move)
                         try w.dir.insert(dir_fmt.Slot.of(&k, g.segments, g.buckets), u.old);
                 }
             } else try w.dir.insert(slot, e);
         }
         w.pending.clearRetainingCapacity();
+        // `aggWriteDone`: a scan once `write_pos` nears `scan_pos`.
+        if (w.evac) |t| try t.written(w.dir);
         w.written += w.pos;
         w.flushes += 1;
         @memset(w.buf[0..@intCast(w.pos)], 0);
@@ -1184,6 +1358,152 @@ test "an empty body is a head Doc with no data, keyed with the earliest key" {
 }
 
 /// The cached object `p` leaves, as `planUpdate` takes it.
+/// An object of data fragments and a vector, all pinned, laid out on the
+/// previous lap ahead of the write position in a span kept in memory, for
+/// the evacuation tests.
+const EvacTest = struct {
+    a: std.mem.Allocator,
+    g: stripe_fmt.Geometry,
+    dir: Directory,
+    span: []u8,
+    plan: Plan,
+    /// The pieces' entries, in plan order (earliest, fragments, vector).
+    old: []dir_fmt.Dir,
+    table: evacuate.Table,
+    first: CacheKey,
+
+    fn init(a: std.mem.Allocator, pin_until: u32, now: u32) !EvacTest {
+        const g = stripe_fmt.Geometry.compute(0, 64 * 1024 * 1024, 8000);
+        const raw = try a.alloc(u8, @intCast(g.dirLen()));
+        @memset(raw, 0);
+        // The header's `sector_size`.
+        std.mem.writeInt(u32, raw[64..68], 4096, .little);
+        var dir: Directory = .{ .geometry = g, .source = .a, .raw = raw };
+        // Phase 1 from the content start: the old object is ahead, phase 0.
+        try dir.wrap(false);
+        const first = try CacheKey.parseHex(.md5, "6117b096ce440d4367364eb2c033047a");
+        const earliest = try CacheKey.parseHex(.md5, "41ee2d64af0fd23db183b2a4cc84226d");
+        const body = try a.alloc(u8, 3500);
+        for (body, 0..) |*b, i| b.* = @truncate(i);
+        const p = try plan(a, first, earliest, testAlternate(), body, .{ .target_fragment_size = 1072 });
+        const span = try a.alloc(u8, 1024 * 1024);
+        @memset(span, 0);
+        const old = try a.alloc(dir_fmt.Dir, p.pieces.len);
+        for (p.pieces, old, 0..) |piece, *e, i| {
+            // 64 KB apart, from 256 KB on.
+            const at = (256 + 64 * i) * 1024;
+            var d = doc_fmt.Doc.decode(.md5, piece.bytes);
+            d.len = @intCast(piece.bytes.len);
+            d.pinned = pin_until;
+            d.encode(span[at..][0..piece.bytes.len]);
+            @memcpy(span[at + 72 ..][0 .. piece.bytes.len - 72], piece.bytes[72..]);
+            e.* = .empty;
+            e.setOffset(at / dir_fmt.cache_block_size + 1);
+            e.setApproxSize(dir_fmt.roundToApproxSize(piece.bytes.len, 4096));
+            e.setHead(piece.head);
+            e.setPinned(true);
+            try dir.insert(dir_fmt.Slot.of(&piece.dir_key, g.segments, g.buckets), e.*);
+            e.setTag(@truncate(piece.dir_key.slice32(2)));
+        }
+        return .{ .a = a, .g = g, .dir = dir, .span = span, .plan = p, .old = old, .table = try evacuate.Table.init(a, g, now), .first = first };
+    }
+
+    fn read(ctx: *anyopaque, offset: u64, buf: []u8) anyerror!void {
+        const t: *EvacTest = @ptrCast(@alignCast(ctx));
+        @memcpy(buf, t.span[@intCast(offset - t.g.start)..][0..buf.len]);
+    }
+
+    /// Evacuates the table's blocks in `[start, start + upto)` one at a
+    /// time, as the writer does: each Doc copied to the next place from the
+    /// content start, then the write position advanced past them all and
+    /// each filed. Returns how many.
+    fn evacuateUpTo(t: *EvacTest, upto: u64) !usize {
+        const Done = struct { ev: evacuate.Evacuator, new: dir_fmt.Dir };
+        var done: std.ArrayList(Done) = .empty;
+        var pos: u64 = 0;
+        while (t.table.range(t.g.start, t.g.start + upto, 0)) |b| {
+            const buf = try t.a.alloc(u8, @intCast(t.table.readLen(b)));
+            try read(t, evacuate.docOffset(t.g, b.dir), buf);
+            const ev = try t.table.readDone(&t.dir, b, buf) orelse continue;
+            const h = t.dir.header();
+            const new = t.table.copy(ev, h, @as(u64, @intCast(h.write_pos)) + pos);
+            const approx = dir_fmt.roundToApproxSize(ev.doc().len, 4096);
+            @memcpy(t.span[@intCast(@as(u64, @intCast(h.write_pos)) + pos - t.g.start)..][0..@intCast(approx)], ev.bytes[0..@intCast(approx)]);
+            try done.append(t.a, .{ .ev = ev, .new = new });
+            pos += approx;
+        }
+        t.dir.advance(pos);
+        for (done.items) |d| try t.table.done(&t.dir, d.ev, d.new, .{ .ctx = t, .readFn = read }, t.a);
+        return done.items.len;
+    }
+
+    /// The entry the directory gives `key`'s Doc now.
+    fn lookup(t: *EvacTest, key: CacheKey) !?dir_fmt.Dir {
+        const hit = try t.dir.probe(dir_fmt.Slot.of(&key, t.g.segments, t.g.buckets), null) orelse return null;
+        return hit.dir;
+    }
+};
+
+test "evacuation: the vector, the earliest fragment and its fragments, all moved and filed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t = try EvacTest.init(arena.allocator(), 2000, 1000);
+    const n = t.plan.pieces.len;
+    try testing.expect(n >= 4);
+    // The scan's work: the pinned heads, the vector and the earliest fragment.
+    for (t.plan.pieces, t.old) |piece, e| if (piece.head) try t.table.forceEvacuateHeadForTest(e);
+    try testing.expectEqual(n, try t.evacuateUpTo(1024 * 1024));
+    try testing.expectEqual(1, t.table.stats.fixed_up);
+    try testing.expectEqual(0, t.table.lookaside.items.len);
+    for (t.plan.pieces, t.old) |piece, old| {
+        const now = (try t.lookup(piece.dir_key)).?;
+        // Moved to this lap, at the start; nothing else about it changed.
+        try testing.expectEqual(1, now.phase());
+        try testing.expect(now.offset() < old.offset());
+        try testing.expectEqual(old.head(), now.head());
+        try testing.expect(now.pinned());
+        try testing.expectEqual(old.approxSize(), now.approxSize());
+        const d = doc_fmt.Doc.decode(.md5, t.span[@intCast((now.offset() - 1) * 512)..][0..72]);
+        try testing.expect(d.first_key.eql(&t.first));
+    }
+    // A writer holding the vector's old entry is pointed at the new one.
+    const v = t.old[n - 1];
+    try testing.expectEqual((try t.lookup(t.first)).?.offset(), t.table.relocate(v).offset());
+}
+
+test "evacuation: an earliest fragment waits in the lookaside until its fragments are evacuated" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t = try EvacTest.init(arena.allocator(), 2000, 1000);
+    const earliest = doc_fmt.Doc.decode(.md5, t.plan.pieces[0].bytes).key;
+    try t.table.forceEvacuateHeadForTest(t.old[0]);
+    // Only as far as the earliest fragment and the next one.
+    _ = try t.evacuateUpTo((256 + 64 + 1) * 1024);
+    try testing.expectEqual(0, t.table.stats.fixed_up);
+    try testing.expectEqual(1, t.table.lookaside.items.len);
+    // The directory still has the old entry, which a restart is left with;
+    // a reader finds the new one in the lookaside meanwhile.
+    try testing.expectEqual(t.old[0].offset(), (try t.lookup(earliest)).?.offset());
+    const moved = t.table.lookasideProbe(&t.dir, &earliest).?;
+    try testing.expectEqual(1, moved.phase());
+    // The rest: filed once their data adds up to the alternate's size.
+    _ = try t.evacuateUpTo(1024 * 1024);
+    try testing.expectEqual(1, t.table.stats.fixed_up);
+    try testing.expectEqual(0, t.table.lookaside.items.len);
+    try testing.expectEqual(moved.offset(), (try t.lookup(earliest)).?.offset());
+}
+
+test "evacuation: a pinned head whose pin has expired is not written again" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t = try EvacTest.init(arena.allocator(), 999, 1000);
+    for (t.plan.pieces, t.old) |piece, e| if (piece.head) try t.table.forceEvacuateHeadForTest(e);
+    try testing.expectEqual(0, try t.evacuateUpTo(1024 * 1024));
+    try testing.expectEqual(2, t.table.stats.expired);
+    const n = t.plan.pieces.len;
+    try testing.expectEqual(t.old[n - 1].offset(), (try t.lookup(t.first)).?.offset());
+}
+
 fn existingFrom(a: std.mem.Allocator, p: Plan, offset: u64) !Existing {
     const head = p.pieces[p.pieces.len - 1].bytes;
     var d = doc_fmt.Doc.decode(.md5, head);

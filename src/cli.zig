@@ -8,6 +8,23 @@ const CacheKey = @import("key.zig").CacheKey;
 const select = @import("select.zig");
 const default_avg_obj_size = @import("format/stripe.zig").default_avg_obj_size;
 
+/// `--permit-pinning 0|1`: proxy.config.cache.permit.pinning of the ATS
+/// that runs on the cache, for the tools that write.
+pub fn parsePinning(text: []const u8) @import("insert.zig").Pinning {
+    if (std.mem.eql(u8, text, "0")) return .off;
+    if (std.mem.eql(u8, text, "1")) return .on;
+    fatal("--permit-pinning: 0 or 1, as proxy.config.cache.permit.pinning, not '{s}'", .{text});
+}
+
+/// What evacuation did on a stripe, for the writing tools' stripe lines.
+pub fn printEvacuation(out: *std.Io.Writer, st: @import("evacuate.zig").Stats) !void {
+    try out.print("; pinned: {d} evacuated", .{st.evacuated});
+    if (st.expired != 0) try out.print(", {d} expired (written over)", .{st.expired});
+    if (st.fixed_up != 0) try out.print(", {d} earliest fragments refiled", .{st.fixed_up});
+    if (st.dropped != 0) try out.print(", {d} lost (no vector)", .{st.dropped});
+    if (st.skipped != 0) try out.print(", {d} skipped", .{st.skipped});
+}
+
 /// Walks argv one option at a time.
 pub const ArgIterator = struct {
     args: []const [:0]const u8,

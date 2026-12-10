@@ -139,10 +139,13 @@ selects, or added at the end, the oldest evicted beyond `--max-alts`
 `--headers-only`, the file is a response head alone: new headers for the
 cached alternate the request selects, as ATS writes them after a
 revalidation answered 304 (the body stays; merging the 304 into the cached
-response is the caller's). It refuses an empty
-body, more than a stripe holds less 20 MB in one run, and writing over a
-pinned object (ATS would evacuate it; cyclone does not). Like ATS, it writes over a stripe's oldest objects and wraps at its
-end; the objects overwritten are lost. The
+response is the caller's). It refuses more than a stripe holds less 20 MB
+in one run. Like ATS, it writes over a stripe's oldest objects and wraps
+at its end; the objects overwritten are lost, but pinned ones
+(cache.config `pin-in-cache`): with `--permit-pinning 1` those are
+evacuated ahead of the write as ATS evacuates them, with 0 written over as
+ATS's are, and without the option a write that would reach one is
+refused. The
 same rules apply as for deleting: stop ATS first, and mind shared-memory
 directories.
 

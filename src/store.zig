@@ -14,8 +14,10 @@
 //!   buffer (`Owned.writer`). A streamed store (`storeStreamed`) takes the
 //!   lock only to add each fragment and its head, so stores to one stripe
 //!   go on at once, their Docs sharing the buffer. It probes the key,
-//!   checks the Docs fit (`Writer.reserve`: no pinned entry in the way, no
-//!   Doc over 4 MB), then writes its Docs and flushes the last buffer, so
+//!   checks the Docs fit (`Writer.reserve`: no pinned entry in the way
+//!   unless pinning is said, no Doc over 4 MB), then writes its Docs,
+//!   evacuating pinned objects ahead of them with `--permit-pinning 1`
+//!   (`evacuate.zig`), and flushes the last buffer, so
 //!   the object is readable when `put` returns. A URL cached already gets
 //!   a new alternate as ATS adds one (`insert.planStore`): its head Doc is
 //!   rewritten with the whole vector and its entry overwritten in place. Entries are filed only once their buffer is written,

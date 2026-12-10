@@ -24,6 +24,7 @@ pub const conditional = @import("conditional.zig");
 pub const dir_edit = @import("dir_edit.zig");
 pub const delete = @import("delete.zig");
 pub const insert = @import("insert.zig");
+pub const evacuate = @import("evacuate.zig");
 pub const recover = @import("recover.zig");
 pub const response = @import("response.zig");
 pub const store = @import("store.zig");

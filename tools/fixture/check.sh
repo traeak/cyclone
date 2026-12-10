@@ -752,4 +752,20 @@ else
   echo "skip  stores at once (needs ATS_PREFIX)"
 fi
 
+# 24. Pinned objects in the space a write overwrites (check-evacuate.sh):
+#     ATS with permit.pinning 1 evacuates them (evac_range); cyc-insert
+#     and cyclone-d with --permit-pinning 1 evacuate the same Docs, skip
+#     the same expired pins, and ATS serves what it served after its own
+#     writes; with 0, both write over them; without the option, refused.
+#     Negative control: nothing evacuated. Needs ATS and the wrapped
+#     fixture.
+if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
+  out=$("$(dirname "$0")/check-evacuate.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  n=$(echo "$out" | sed -n 's/^ahead, ATS with pinning 1: \([0-9]*\) evacuated.*/\1/p')
+  check "pinned objects evacuated as ATS evacuates them (${n:-?} Docs)" "0 problems" "$(echo "$out" | tail -1)"
+else
+  echo "skip  pinned objects evacuated (needs ATS_PREFIX and $wfix)"
+fi
+
 exit $fail

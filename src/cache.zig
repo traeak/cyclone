@@ -95,6 +95,10 @@ pub const Candidate = struct {
     /// Whether ATS would read it as a head or earliest fragment
     /// (`dir_agg_valid`).
     agg_valid: bool,
+    /// Found in the writer's lookaside (`dir_lookaside_probe`), not in the
+    /// bucket: an evacuated earliest fragment not yet filed. ATS looks
+    /// there for an earliest fragment alone.
+    lookaside: bool = false,
     /// Null when the Doc could not be read.
     verdict: ?doc.Verdict = null,
     doc: ?doc.Doc = null,
@@ -113,6 +117,7 @@ pub const Probe = struct {
     /// the one ATS would read (`Directory::probe` order).
     pub fn hit(p: Probe, want: Want) ?Candidate {
         for (p.candidates) |c| {
+            if (c.lookaside and want != .earliest) continue;
             if (c.valid and c.verdict == want.verdict() and (c.agg_valid or want == .fragment)) return c;
         }
         return null;
@@ -284,6 +289,17 @@ pub const Cache = struct {
                 });
             }
             p.chain_error = chain.err;
+            if (s.live) |l| if (l.evac) |t| if (t.lookasideProbe(&l.dir, key)) |d| {
+                try candidates.append(arena, .{
+                    .index = 0,
+                    .dir = d,
+                    .offset = dir.contentOffset(s, d),
+                    .valid = true,
+                    .mark = .of(h),
+                    .agg_valid = dir.entryAggValidUnder(h, s.geometry, d),
+                    .lookaside = true,
+                });
+            };
         }
         for (candidates.items) |*c| {
             if (doc.readHeader(self.io, s.span.file, self.config.hash_type, c.offset)) |h| {

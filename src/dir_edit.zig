@@ -188,6 +188,34 @@ pub const Directory = struct {
         return block >= @divFloor(h.agg_pos - start, dir_fmt.cache_block_size);
     }
 
+    /// `Directory::probe` (CacheDir.cc): the first valid entry with
+    /// `slot`'s tag in its bucket, after the one at index `after` (an
+    /// index it returned before: `last_collision`), or null. A chain too
+    /// long gives null, as ATS abandons the probe.
+    pub fn probe(self: *const Directory, slot: Slot, after: ?u16) error{CorruptChain}!?struct { index: u16, dir: Dir } {
+        const s = slot.segment;
+        const b: u16 = @intCast(slot.bucket * dir_fmt.depth);
+        if (self.entry(s, b).offset() == 0) return null;
+        var collision = after;
+        var e: u16 = b;
+        var steps: u64 = 0;
+        while (true) {
+            steps += 1;
+            if (steps > self.maxBucketDepth()) return null;
+            if (e >= self.segmentEntries()) return error.CorruptChain;
+            const d = self.entry(s, e);
+            if (d.tag() == slot.tag) {
+                if (collision) |c| {
+                    // Resumed by position: the entry handed back before is
+                    // skipped whatever its validity now.
+                    if (c == e) collision = null;
+                } else if (self.valid(d)) return .{ .index = e, .dir = d };
+            }
+            if (d.next() == 0) return null;
+            e = d.next();
+        }
+    }
+
     /// Every valid pinned entry whose Doc starts in `[from, to)` (span
     /// byte offsets), or null.
     pub fn pinnedIn(self: *const Directory, from: u64, to: u64) ?Dir {
