@@ -77,9 +77,8 @@ scenario() {
   for l in $prior; do
     set -- $(get "$num" "$l")
     [ "$1" = 200 ] || problem "$name: ATS answered $1 for $l"
-    sleep 0.3
+    settle
   done
-  sleep 1
   stop_ats "$tmp/$name.pre.ts"
   for d in ats cyc; do
     mkdir -p "$tmp/$name.$d"
@@ -91,7 +90,7 @@ scenario() {
   when_to_revalidate=3
   set -- $(get "$num" "$last")
   [ "$1" = 200 ] || problem "$name: ATS answered $1 for $last"
-  sleep 1
+  settle
   stop_ats "$tmp/$name.ats.ts"
   describe "$tmp/$name.ats" "$num" "$tmp/$name.atsd"
   # cyclone stores the same response.
@@ -175,7 +174,7 @@ export PROXY_CONFIG_CACHE_LIMITS_HTTP_MAX_ALTS=5
 start_ats "$tmp/moved.cyc" "$tmp/fwd1.ts"
 set -- $(get 101 y)
 [ "$1" = 200 ] || problem "forward: ATS answered $1 for y"
-sleep 1
+settle
 stop_ats "$tmp/fwd1.ts"
 for l in s m y; do origin_sha 101 "$l" > "$tmp/fwd.sha.$l"; done
 origin_down

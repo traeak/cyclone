@@ -145,7 +145,7 @@ start_ats "$tmp/ats" "$tmp/ats.ts"
 status=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: origin.test" "http://127.0.0.1:$proxy_port/${url#http://*/}")
 [ "$status" = 200 ] || problem "ATS answered $status for $url"
 # Written to disk with the directory at shutdown.
-sleep 2
+settle
 stop_ats "$tmp/ats.ts"
 overflow=$(grep -h "cache directory overflow" "$logdir/diags.log" || true)
 if [ -n "$overflow" ]; then echo "ATS: ${overflow#*: }"; else problem "ATS logged no directory overflow"; fi
@@ -252,7 +252,7 @@ while [ $i -le 5 ]; do echo "http://127.0.0.1:$origin_port/small/$((910000 + i))
 while read -r u; do
   curl -s -o /dev/null -H "Host: origin.test" "http://127.0.0.1:$proxy_port/${u#http://*/}"
 done < "$tmp/more.urls"
-sleep 2
+settle
 stop_ats "$tmp/cyc.ts"
 kill "$origin_pid" 2>/dev/null || true
 wait "$origin_pid" 2>/dev/null || true

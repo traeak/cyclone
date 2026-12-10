@@ -10,7 +10,11 @@
 origin_up() {
   python3 -I "$here/origin.py" "$origin_port" &
   origin_pid=$!
-  sleep 0.5
+  for _ in $(seq 200); do
+    curl -s -o /dev/null "http://127.0.0.1:$origin_port/" && return 0
+    sleep 0.02
+  done
+  problem "the test origin did not start (is port $origin_port in use?)"
 }
 origin_down() {
   kill "$origin_pid" 2>/dev/null || true

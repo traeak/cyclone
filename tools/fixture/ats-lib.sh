@@ -81,11 +81,25 @@ EOF
   PROXY_CONFIG_HTTP_CACHE_WHEN_TO_REVALIDATE=${when_to_revalidate:-3} \
     "$prefix/bin/traffic_server" --run-root="$rr/runroot.yaml" > "$2" 2>&1 &
   ts_pid=$!
-  for _ in $(seq 100); do
+  for _ in $(seq 400); do
     curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" && return 0
-    sleep 0.2
+    sleep 0.05
   done
   problem "ATS did not start: $(tail -5 "$2")"
+}
+# settle: waits until the running ATS has no cache operation under way:
+# every proxy.process.cache.*.active gauge at 0 (a CacheVC counts until it
+# is freed, free_CacheVCCommon, after its write is done). So a write a
+# response started is finished before the next request or a stop.
+settle() {
+  for _ in $(seq 500); do
+    if "$prefix/bin/traffic_ctl" --run-root="$rr/runroot.yaml" metric match 'proxy\.process\.cache\.[a-z]*\.active$' 2> /dev/null |
+      awk 'NF == 2 { n++ } $2 != 0 { busy = 1 } END { exit (busy || n == 0) }'; then
+      return 0
+    fi
+    sleep 0.02
+  done
+  problem "ATS's cache operations did not finish in 10 s"
 }
 stop_ats() { # LOG [cleared]: keeps recovery's lines in LOG.recovery; with
   # "cleared", recovery clearing the whole directory is expected

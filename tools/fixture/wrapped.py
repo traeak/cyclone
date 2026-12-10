@@ -46,24 +46,61 @@ def run(argv):
 
 
 def snapshot(bin_dir, spans, urls):
+    """What `cyc-doc object --json` and `--body` give for each URL, asked
+    of one read-only cyclone-d (the same reports, from one process: a
+    cyc-doc per URL loads the directories each time)."""
+    import http.client, os, socket, tempfile, time, urllib.parse
     out = {}
-    for url in urls:
-        r = run([f"{bin_dir}/cyc-doc", "object", *shlex.split(spans), "--json", url])
-        info = {"hit": False, "sha": None, "docs": []}
-        if r.stdout:
-            d = json.loads(r.stdout)
-            if d.get("found"):
-                info["docs"].append({"at": d["head_offset"], "agg": True})
-                for f in d.get("fragments") or []:
+    if not urls:
+        return out
+    # A short path: unix socket paths are limited to 107 bytes.
+    sockdir = tempfile.mkdtemp(dir="/tmp")
+    sock = os.path.join(sockdir, "s")
+    d = subprocess.Popen([f"{bin_dir}/cyclone-d", *shlex.split(spans), "--unix", sock],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    class Conn(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.connect(sock)
+
+    try:
+        for _ in range(200):
+            if os.path.exists(sock) or d.poll() is not None:
+                break
+            time.sleep(0.02)
+        if d.poll() is not None:
+            sys.exit("cyclone-d did not start: " + d.stderr.read().decode(errors="replace"))
+        c = Conn("x", timeout=60)
+
+        def get(path, url):
+            c.request("GET", path + "?url=" + urllib.parse.quote(url, safe=""))
+            r = c.getresponse()
+            return r.status, r.read()
+
+        for url in urls:
+            info = {"hit": False, "sha": None, "docs": []}
+            _, body = get("/v1/object", url)
+            obj = json.loads(body)
+            if obj.get("found"):
+                info["docs"].append({"at": obj["head_offset"], "agg": True})
+                for f in obj.get("fragments") or []:
                     if f.get("in_head") or f.get("offset") is None:
                         continue
                     info["docs"].append({"at": f["offset"], "agg": f["index"] == 0})
-            if d.get("complete"):
-                b = run([f"{bin_dir}/cyc-doc", "object", *shlex.split(spans), "--body", url])
-                if b.returncode == 0:
+            if obj.get("complete"):
+                status, data = get("/v1/body", url)
+                if status == 200:
                     info["hit"] = True
-                    info["sha"] = hashlib.sha256(b.stdout).hexdigest()
-        out[url] = info
+                    info["sha"] = hashlib.sha256(data).hexdigest()
+            out[url] = info
+        c.close()
+    finally:
+        d.terminate()
+        d.wait()
+        if os.path.exists(sock):
+            os.unlink(sock)
+        os.rmdir(sockdir)
     return out
 
 

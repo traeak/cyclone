@@ -131,9 +131,8 @@ scenario() {
   for l in $prior; do
     set -- $(get "$num" "$l")
     [ "$1" = 200 ] || problem "$name: ATS answered $1 for $l"
-    sleep 0.3
+    settle
   done
-  sleep 1
   stop_ats "$tmp/$name.pre.ts"
   # The steps' max_alts, when it differs from the one the prior languages
   # were cached at.
@@ -165,7 +164,7 @@ scenario() {
     set -- $(get "$num" "$l")
     no_store=
     [ "$1" = 200 ] || problem "$name step $s: ATS answered $1 for $l"
-    sleep 1
+    settle
     stop_ats "$tmp/$name.$s.ats.ts"
     describe "$tmp/$name.ats" "$num" "$tmp/$name.$s.atsd"
     if [ "$op" = d ]; then

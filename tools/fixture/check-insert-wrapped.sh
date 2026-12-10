@@ -98,8 +98,7 @@ compare "cyclone after the insert ($lost recorded objects overwritten)" "$tmp/a.
 # removed the rest. Bytes changed only in the directory copies and the
 # space written.
 "$bin/cyc-doc" dir $(spans_of "$tmp/a") --entries --json > "$tmp/a.dir.json"
-cmp -l "$fix/spans/span0.db" "$tmp/a/span0.db" | awk '{print $1 - 1}' > "$tmp/a.diff" || true
-out=$(python3 -I - "$tmp/a.dir.json" "$tmp/before.json" "$tmp/a.json" "$tmp/a.diff" <<'PY'
+out=$(python3 -I - "$tmp/a.dir.json" "$tmp/before.json" "$tmp/a.json" "$fix/spans/span0.db" "$tmp/a/span0.db" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))[0]
 before, h = json.load(open(sys.argv[2])), json.load(open(sys.argv[3]))
@@ -108,10 +107,33 @@ if bad:
     print(f"{len(bad)} entries no longer trusted that ATS would have cleaned, first at {bad[0]['offset']}")
 written = [(before["write_pos"], h["end"]), (h["start"], h["write_pos"])]
 dirs = (min(before["copy"], h["copy"]), h["start"])
-outside = [o for o in map(int, open(sys.argv[4]).read().split())
-           if not (dirs[0] <= o < dirs[1] or any(lo <= o < hi for lo, hi in written))]
-if outside:
-    print(f"{len(outside)} bytes changed outside the directories and the space written, first at {outside[0]}")
+# The spans compared a block at a time; within a block that differs, only
+# the parts outside the allowed ranges byte by byte.
+allowed = sorted(written + [dirs])
+count, first = 0, None
+with open(sys.argv[4], "rb") as fa, open(sys.argv[5], "rb") as fb:
+    off = 0
+    while True:
+        x, y = fa.read(1 << 20), fb.read(1 << 20)
+        if not x and not y:
+            break
+        if x != y:
+            pos, end = off, off + max(len(x), len(y))
+            for lo, hi in allowed + [(end, end)]:
+                if lo > pos:
+                    seg_end = min(lo, end)
+                    a, b = x[pos - off:seg_end - off], y[pos - off:seg_end - off]
+                    if a != b:
+                        for i, (u, v) in enumerate(zip(a, b)):
+                            if u != v:
+                                count += 1
+                                first = pos + i if first is None else first
+                pos = max(pos, hi)
+                if pos >= end:
+                    break
+        off += max(len(x), len(y))
+if count:
+    print(f"{count} bytes changed outside the directories and the space written, first at {first}")
 PY
 )
 if [ -n "$out" ]; then problem "$out"; else echo "directory: only stale entries ATS also leaves; bytes changed only where written"; fi
