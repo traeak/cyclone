@@ -46,7 +46,11 @@
 //!   live directory, as `cyc-delete` removes them from a copy, under the
 //!   store lock like a store; the next sync writes the directory.
 //!
-//! Not yet: a buffer shared by concurrent stores, streamed bodies.
+//! - **Streamed bodies** (`putStream`): planned and checked before the
+//!   first byte is read, then read into the buffer fragment by fragment; a
+//!   source that fails drops that store alone (`abort`).
+//!
+//! Not yet: a buffer shared by concurrent stores.
 
 const std = @import("std");
 const Io = std.Io;
@@ -221,6 +225,34 @@ pub const Store = struct {
         else
             try response.alternateFor(arena, url_text, raw, request, now);
         if (!headers_only and built.body.len == 0) return error.EmptyBody;
+        return self.store(arena, key, built.alt, .{ .bytes = built.body }, null, headers_only, sel, now);
+    }
+
+    /// As `put`, the response given as its head and a body of `body_len`
+    /// bytes still to come from `source`. Everything is planned and checked
+    /// before the first body byte is read; the data fragments are then
+    /// read into the aggregation buffer as they are written, so a store
+    /// holds a fragment or two in memory, not the body. A body that rides
+    /// in the head Doc (no data fragments: at most `MAX_FRAG_SIZE`) is read
+    /// whole first. A source that fails or ends early is
+    /// `error.BodyIncomplete`: nothing of the store stays in the buffer,
+    /// and the earliest fragment's entry, if already filed, is removed, as
+    /// ATS's `openWriteCloseDir` removes it for a write closed with an
+    /// error; the stripe goes on.
+    pub fn putStream(self: *Store, arena: std.mem.Allocator, url_text: []const u8, head: []const u8, source: *Io.Reader, body_len: u64, request: []const http.Field, sel: @import("select.zig").Config, now: i64) !Stored {
+        const key = url_mod.cacheKey(url_text, .md5, .{}) catch return error.BadUrl;
+        const built = try response.alternateForHead(arena, url_text, head, request, now);
+        if (built.content_length) |n| if (n != body_len) return error.LengthMismatch;
+        if (body_len == 0) return error.EmptyBody;
+        if ((try insert.split(arena, body_len, self.opts.insert)).len == 0) {
+            const body = try arena.alloc(u8, @intCast(body_len));
+            source.readSliceAll(body) catch return error.BodyIncomplete;
+            return self.store(arena, key, built.alt, .{ .bytes = body }, null, false, sel, now);
+        }
+        return self.store(arena, key, built.alt, .{ .stream = body_len }, source, false, sel, now);
+    }
+
+    fn store(self: *Store, arena: std.mem.Allocator, key: CacheKey, alt: http.Alternate, body: insert.Body, source: ?*Io.Reader, headers_only: bool, sel: @import("select.zig").Config, now: i64) !Stored {
         const earliest = insert.randomEarliestKey(self.io, key);
 
         self.lock.lockUncancelable(self.io);
@@ -236,9 +268,9 @@ pub const Store = struct {
         if (probe.chain_error != null) return error.CorruptChain;
         const so: insert.StoreOptions = .{ .update = self.opts.update, .select = sel, .now = now };
         const plan = if (headers_only)
-            try insert.planHeaders(arena, self.cache, s, probe, key, earliest, built.alt, self.opts.insert, so)
+            try insert.planHeaders(arena, self.cache, s, probe, key, earliest, alt, self.opts.insert, so)
         else
-            try insert.planStore(arena, self.cache, s, probe, key, earliest, built.alt, built.body, self.opts.insert, so);
+            try insert.planStoreBody(arena, self.cache, s, probe, key, earliest, alt, body, self.opts.insert, so);
         var synced_first = false;
         self.writer.forget(s);
         try self.writer.reserve(s, d, plan.pieces);
@@ -251,8 +283,10 @@ pub const Store = struct {
             try self.writer.reserve(s, d, plan.pieces);
         }
 
-        // From here a failure leaves the stripe to recovery.
-        const done = self.write(o, plan.pieces) catch |err| {
+        // From here a failure leaves the stripe to recovery, but for the
+        // source's: that store alone is dropped.
+        const done = self.write(o, plan.pieces, source, if (body == .stream) earliest else null) catch |err| {
+            if (err == error.BodyIncomplete) return err;
             o.fail(self.io, err);
             return err;
         };
@@ -302,18 +336,43 @@ pub const Store = struct {
     /// Writes the Docs (`Writer` takes the stripe's lock to change the
     /// directory: the new head's entry and a moved resident alternate's
     /// in one hold). Returns the bytes written.
-    fn write(self: *Store, o: *Owned, pieces: []const insert.Piece) !u64 {
+    fn write(self: *Store, o: *Owned, pieces: []const insert.Piece, source: ?*Io.Reader, watch: ?CacheKey) !u64 {
         const s = o.stripe;
         const d = &o.live.dir;
         const w = try self.writer.begin(s, d);
+        w.watch = watch;
+        w.watched = null;
+        defer {
+            w.watch = null;
+            w.watched = null;
+        }
         var bytes: u64 = 0;
         for (pieces) |p| {
-            try self.writer.add(w, p);
-            bytes += p.bytes.len;
+            self.writer.addFrom(w, p, source) catch |err| {
+                if (err != error.SourceFailed) return err;
+                try self.abort(o, w);
+                return error.BodyIncomplete;
+            };
+            bytes += p.len();
         }
         try self.writer.flush(w);
         self.writer.forget(s);
         return bytes;
+    }
+
+    /// A streamed store's source failed: its Docs still in the buffer
+    /// dropped, and its earliest fragment's entry removed if filed
+    /// (`openWriteCloseDir`: `closed < 0 && fragment`). Fragments filed
+    /// after it stay, unreachable, as after ATS's aborted write.
+    fn abort(self: *Store, o: *Owned, w: *insert.StripeWrite) !void {
+        self.writer.discard(w);
+        self.writer.forget(o.stripe);
+        if (self.opts.insert.fault == .keep_aborted) return;
+        const e = w.watched orelse return;
+        const g = o.stripe.geometry;
+        o.live.lock.lockUncancelable(self.io);
+        defer o.live.lock.unlock(self.io);
+        _ = try o.live.dir.remove(@import("format/dir.zig").Slot.of(&w.watch.?, g.segments, g.buckets), e.offset());
     }
 
     /// The periodic sync (`CacheSync`): every stripe whose directory

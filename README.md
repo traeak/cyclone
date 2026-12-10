@@ -167,7 +167,7 @@ bytes per directory entry, as ATS does), and answers:
 The alternate is chosen from the request's own header fields, so a proxy can
 pass its client's Accept-Encoding and the like through. It stops gracefully on
 SIGTERM. With `--writable` it also stores objects: `PUT /v1/object?url=U`
-with a whole HTTP/1.x response as the body (and `&req-header=NAME:VALUE`
+with a whole HTTP/1.x response as the body, streamed to the span as it arrives (and `&req-header=NAME:VALUE`
 for the stored request's fields), written as `cyc-insert` writes it, readable as soon as the `PUT` returns; `PATCH` with a response head alone writes new headers for a cached alternate (`cyc-insert --headers-only`); `DELETE /v1/object?url=U` (or `/v1/object/KEY`) removes an object as `cyc-delete` does; and the directories written back
 every 60 seconds and on SIGTERM. See [docs/service.md](docs/service.md) for the options, every route,
 and its limits.

@@ -24,7 +24,8 @@ It takes the same span options as the tools (`--span`, `--seed`, `--skip`,
 | `--shutdown-timeout S` | on SIGTERM or SIGINT, how long requests in flight may take to finish (default 10) |
 | `--access-log` | one line per request on stderr: method, target, status, bytes, time |
 | `--writable` | store objects (`PUT`), new headers (`PATCH`) and deletes (`DELETE`); see "Storing objects" |
-| `--max-put BYTES` | the longest `PUT` body taken (default 64 MiB); longer gets 413 |
+| `--max-put BYTES` | the longest `PUT` body taken; longer gets 413 (default 0: no limit but the stripe's, a store over a lap less 20 MB refused with 409) |
+| `--body-timeout S` | a `PUT` body read waiting longer for the client ends the store with 400 (default 30; 0: never) |
 | `--max-alts N` | with `--writable`, `proxy.config.cache.limits.http.max_alts` (default 5): alternates a URL keeps before the oldest is evicted |
 | `--alt-rewrite-max-size BYTES` | with `--writable`, `proxy.config.cache.alt_rewrite_max_size` (default 4096) |
 | `--sync-interval S` | with `--writable`, write the directories changed every S seconds, as ATS's `proxy.config.cache.dir.sync_frequency` (default 60; 0: only on stopping, or when needed) |
@@ -267,8 +268,26 @@ How it writes (`src/store.zig`):
 - A write that fails part way leaves its stripe failed: it takes no more
   stores and its directory is not written, so the next start recovers it
   as after a crash.
-- Not yet: stores to different stripes at once, streamed bodies, and
-  alternate deletes. Readers in other processes are not planned: the
+- Bodies are streamed: the response head is read first (at most 64 KB),
+  the store planned and checked (a refusal answers with the body unread),
+  then each data fragment is read from the connection straight into the
+  aggregation buffer as it is written. A store holds the buffer and the
+  request's head in memory, not the body: an 80 MB store keeps
+  cyclone-d's peak memory under 10 MB. A body small enough to ride in the
+  head Doc (no data fragments; at most 4 MB) is read whole first. A
+  `PATCH` (a head alone) is read whole, at most 64 KB.
+- A body that ends early (the client gone, or silent for
+  `--body-timeout`) drops that store alone, 400: its Docs still in the
+  buffer are discarded, and if its earliest fragment was already filed,
+  that entry is removed, as ATS's `openWriteCloseDir` removes it for a
+  write closed with an error. Fragments filed after it stay, unreachable,
+  as after ATS's aborted write. The stripe goes on.
+- A store holds the store lock while its body arrives: other stores,
+  `PATCH`, `DELETE` and the periodic sync wait for the slowest upload,
+  bounded by `--body-timeout`. On SIGTERM, uploads under way are cut off
+  (their side of the connection shut down) and dropped.
+- Not yet: stores to different stripes at once, and alternate
+  deletes. Readers in other processes are not planned: the
   shared page they would have checked was dropped (PLAN.md, Step 3 D).
 
 Verified by `tools/fixture/check-store.sh` (check 17) against ATS master on

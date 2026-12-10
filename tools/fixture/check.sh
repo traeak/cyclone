@@ -646,7 +646,10 @@ EOF
   #     exactly the recorded objects that must survive, and serves none
   #     when the directories are not written (negative control); objects
   #     removed by DELETE are misses at once, and ATS serves none of them
-  #     once a sync wrote the directory (still all of them when none did).
+  #     once a sync wrote the directory (still all of them when none did);
+  #     bodies are streamed (80 MB stored in under 32 MB of memory), and
+  #     uploads cut off, stalled or crashed in mid-body drop that store
+  #     alone, as ATS's aborted write.
   out=$("$(dirname "$0")/check-store.sh" "$wfix" ${ATS_PREFIX:-} 2>&1) || true
   ats=$(echo "$out" | sed -n 's/^ATS after the stores (\(.*\)):.*/\1/p')
   echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true

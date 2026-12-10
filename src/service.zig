@@ -142,8 +142,8 @@ pub const Service = struct {
     store: ?*store_mod.Store = null,
 
     /// Stores `raw`, a whole HTTP/1.x response, as the cached response to
-    /// a GET of `url_text` (provisional: the body comes whole, not
-    /// streamed). Answers 201 with where it went, 400 for a response or URL
+    /// a GET of `url_text` (in memory; `putStream` reads it as it is
+    /// written). Answers 201 with where it went, 400 for a response or URL
     /// it cannot store, 409 for one refused without any change, 503 once
     /// the stripe has failed, 405 when read-only. With `headers_only`,
     /// `raw` is a response head alone: new headers for the cached
@@ -151,7 +151,23 @@ pub const Service = struct {
     /// URL is not cached or no alternate is selected.
     pub fn put(svc: *Service, arena: std.mem.Allocator, url_text: []const u8, raw: []const u8, request: []const Field, now: i64, headers_only: bool) !Response {
         const st = svc.store orelse return jsonError(arena, 405, "read-only: start cyclone-d with --writable to store objects", .{});
-        const r = st.put(arena, url_text, raw, request, svc.select_config, now, headers_only) catch |err| return switch (err) {
+        const r = st.put(arena, url_text, raw, request, svc.select_config, now, headers_only) catch |err| return storeError(arena, url_text, err);
+        return storedJson(arena, r, if (headers_only) 200 else 201);
+    }
+
+    /// As `put`, the response given as its `head` and a body of `body_len`
+    /// bytes to be read from `source` as it is written (`Store.putStream`).
+    /// A source that fails or ends early is 400; the store is dropped and
+    /// the stripe goes on.
+    pub fn putStream(svc: *Service, arena: std.mem.Allocator, url_text: []const u8, head: []const u8, source: *std.Io.Reader, body_len: u64, request: []const Field, now: i64) !Response {
+        const st = svc.store orelse return jsonError(arena, 405, "read-only: start cyclone-d with --writable to store objects", .{});
+        const r = st.putStream(arena, url_text, head, source, body_len, request, svc.select_config, now) catch |err| return storeError(arena, url_text, err);
+        return storedJson(arena, r, 201);
+    }
+
+    fn storeError(arena: std.mem.Allocator, url_text: []const u8, err: anyerror) !Response {
+        return switch (err) {
+            error.BodyIncomplete => jsonError(arena, 400, "the body ended before its length, or was not read in time; nothing stored", .{}),
             error.NotCached => jsonError(arena, 404, "not cached: new headers need the cached object (ATS fails such an update)", .{}),
             error.NoAlternate => jsonError(arena, 404, "the request selects none of the cached alternates", .{}),
             error.EmptyObject => jsonError(arena, 409, "refused: the headers say the body is empty (Content-Length 0, or 204); ATS writes that as an empty Doc, which is not ported", .{}),
@@ -174,9 +190,12 @@ pub const Service = struct {
                 return jsonError(arena, 503, "storing failed: {s}; the stripe takes no more writes until a restart recovers it", .{@errorName(err)});
             },
         };
+    }
+
+    fn storedJson(arena: std.mem.Allocator, r: store_mod.Stored, status: u16) !Response {
         var key_buf: [64]u8 = undefined;
         const key_hex = try std.fmt.bufPrint(&key_buf, "{f}", .{r.key});
-        return json(arena, if (headers_only) 200 else 201, .{
+        return json(arena, status, .{
             .key = key_hex,
             .stripe = try std.fmt.allocPrint(arena, "{d}:{d}", .{ r.span_index, r.block_index }),
             .docs = r.docs,

@@ -24,6 +24,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const net = Io.net;
 const service = @import("service.zig");
+const response = @import("response.zig");
 const Field = @import("format/http.zig").Field;
 
 pub const Options = struct {
@@ -32,9 +33,18 @@ pub const Options = struct {
     /// Set when the server is shutting down: responses then close the
     /// connection instead of keeping it alive.
     stopping: ?*const std.atomic.Value(bool) = null,
-    /// The largest PUT body read; a longer one gets 413.
-    max_put: u64 = 64 * 1024 * 1024,
+    /// The largest PUT body taken; a longer one gets 413. 0: no limit but
+    /// the stripe's (a store over a lap less 20 MB is refused, 409). The
+    /// body is streamed, not held in memory.
+    max_put: u64 = 0,
+    /// How long a PUT body read may wait for the client, in seconds: a
+    /// store holds the store lock while its body arrives. 0: no limit.
+    body_timeout: u32 = 30,
 };
+
+/// The longest PATCH body (a response head alone) and the longest response
+/// head in a PUT body.
+const max_head = 64 * 1024;
 
 const read_buffer_len = 16 * 1024;
 const write_buffer_len = 64 * 1024;
@@ -87,7 +97,7 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
     var resp: service.Response = undefined;
     var reuse = keep_alive;
     if (method == .PUT or method == .PATCH) {
-        resp = try put(svc, io, arena, target, request, body_buffer, options, method == .PATCH, &reuse);
+        resp = try put(svc, io, arena, target, request, body_buffer, socket, options, method == .PATCH, &reuse);
     } else if (method == .DELETE) {
         // A body, if any, is not read.
         if (request.head.content_length orelse 0 != 0 or request.head.transfer_encoding != .none) reuse = false;
@@ -123,7 +133,7 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
 /// response as the body; PATCH (`headers_only`) the same with a response
 /// head alone, new headers for a cached alternate. `reuse` is cleared when
 /// the body is left unread.
-fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const u8, request: *std.http.Server.Request, body_buffer: []u8, options: Options, headers_only: bool, reuse: *bool) !service.Response {
+fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const u8, request: *std.http.Server.Request, body_buffer: []u8, socket: net.Socket.Handle, options: Options, headers_only: bool, reuse: *bool) !service.Response {
     const q = std.mem.indexOfScalar(u8, target, '?');
     const path = target[0 .. q orelse target.len];
     const query = if (q) |i| target[i + 1 ..] else "";
@@ -154,13 +164,52 @@ fn put(svc: *service.Service, io: Io, arena: std.mem.Allocator, target: []const 
         reuse.* = false;
         return plain(arena, 411, "a PUT or PATCH needs a Content-Length\n");
     };
-    if (n > options.max_put) {
+    if (headers_only and n > max_head) {
+        reuse.* = false;
+        return plain(arena, 413, try std.fmt.allocPrint(arena, "a PATCH takes a response head alone, at most {d} bytes\n", .{max_head}));
+    }
+    if (options.max_put != 0 and n > options.max_put) {
         reuse.* = false;
         return plain(arena, 413, try std.fmt.allocPrint(arena, "longer than --max-put ({d} bytes)\n", .{options.max_put}));
     }
     const reader = request.readerExpectContinue(body_buffer) catch return error.WriteFailed;
-    const raw = try reader.readAlloc(arena, @intCast(n));
-    return svc.put(arena, url.?, raw, fields.items, Io.Clock.real.now(io).toSeconds(), headers_only);
+    const now = Io.Clock.real.now(io).toSeconds();
+    if (headers_only) {
+        const raw = try reader.readAlloc(arena, @intCast(n));
+        return svc.put(arena, url.?, raw, fields.items, now, true);
+    }
+
+    // The response's head, line by line; its body is read as it is written.
+    recvTimeout(socket, options.body_timeout);
+    defer recvTimeout(socket, 0);
+    var head: std.ArrayList(u8) = .empty;
+    while (true) {
+        const line = reader.takeDelimiterInclusive('\n') catch |err| {
+            reuse.* = false;
+            return switch (err) {
+                error.StreamTooLong => plain(arena, 400, try std.fmt.allocPrint(arena, "a header line of the response longer than {d} bytes\n", .{body_buffer.len})),
+                error.EndOfStream => plain(arena, 400, "no empty line after the response's header fields\n"),
+                error.ReadFailed => plain(arena, 400, "the body ended early, or was not sent in time\n"),
+            };
+        };
+        if (head.items.len + line.len > max_head) {
+            reuse.* = false;
+            return plain(arena, 400, try std.fmt.allocPrint(arena, "a response head over {d} bytes\n", .{max_head}));
+        }
+        try head.appendSlice(arena, line);
+        if (response.endsHead(line)) break;
+    }
+    const resp = try svc.putStream(arena, url.?, head.items, reader, n - head.items.len, fields.items, now);
+    // Refused before the body was read, or cut short.
+    if (resp.status != 201) reuse.* = false;
+    return resp;
+}
+
+/// SO_RCVTIMEO: a read waiting longer than `seconds` fails (0: never).
+fn recvTimeout(socket: net.Socket.Handle, seconds: u32) void {
+    if (builtin.os.tag != .linux) return;
+    const tv: std.os.linux.timeval = .{ .sec = seconds, .usec = 0 };
+    _ = std.os.linux.setsockopt(socket, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(std.os.linux.timeval));
 }
 
 const help =

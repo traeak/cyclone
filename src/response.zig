@@ -5,7 +5,12 @@ const std = @import("std");
 const http = @import("format/http.zig");
 const url = @import("url.zig");
 
-pub const Built = struct { alt: http.Alternate, body: []const u8 };
+pub const Built = struct {
+    alt: http.Alternate,
+    body: []const u8,
+    /// The response's Content-Length, if it has one.
+    content_length: ?u64 = null,
+};
 
 /// The alternate for a GET of `url_text` answered with `raw`, a whole
 /// HTTP/1.x response (status line, fields, empty line, body), and the
@@ -55,7 +60,16 @@ fn build(arena: std.mem.Allocator, url_text: []const u8, resp: Response, extra: 
             .marshal_len = 0,
         },
         .body = resp.body,
+        .content_length = resp.content_length,
     };
+}
+
+/// Where a response head given line by line ends: `line` (with its LF) is
+/// the empty line that closes it. `parseResponse` then finds the same end
+/// in the head, or refuses it (`error.NoHeaderEnd`) as it would the whole
+/// response.
+pub fn endsHead(line: []const u8) bool {
+    return std.mem.eql(u8, line, "\n") or std.mem.eql(u8, line, "\r\n");
 }
 
 /// The URL as ATS's parser keeps it in a request (`url_parse_http`): the
@@ -81,7 +95,7 @@ fn requestUrl(arena: std.mem.Allocator, text: []const u8, u: url.Url) !http.Url 
     };
 }
 
-const Response = struct { header: http.Header, body: []const u8 };
+const Response = struct { header: http.Header, body: []const u8, content_length: ?u64 };
 
 /// A raw HTTP/1.x response: status line, fields, empty line, body.
 fn parseResponse(arena: std.mem.Allocator, raw: []const u8, head_only: bool) !Response {
@@ -130,5 +144,6 @@ fn parseResponse(arena: std.mem.Allocator, raw: []const u8, head_only: bool) !Re
             .fields = fields.items,
         },
         .body = body,
+        .content_length = content_length,
     };
 }

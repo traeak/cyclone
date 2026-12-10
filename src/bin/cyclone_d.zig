@@ -59,7 +59,10 @@ const usage =
     \\                      does; refused while another process has a span open,
     \\                      or when recovery would clear a stripe. On SIGTERM or
     \\                      SIGINT the directories are written once requests end
-    \\  --max-put BYTES     the longest PUT body taken (default 64 MiB)
+    \\  --max-put BYTES     the longest PUT body taken (default 0: no limit but the
+    \\                      stripe's; bodies are streamed to the span, not held)
+    \\  --body-timeout S    a PUT body read waiting longer for the client fails
+    \\                      the store (default 30; 0: never)
     \\  --max-alts N        proxy.config.cache.limits.http.max_alts (default 5)
     \\  --alt-rewrite-max-size BYTES
     \\                      proxy.config.cache.alt_rewrite_max_size (default 4096)
@@ -182,6 +185,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--max-put")) {
             const text = it.value(arg);
             options.max_put = std.fmt.parseInt(u64, text, 10) catch cli.fatal("bad --max-put '{s}'", .{text});
+        } else if (std.mem.eql(u8, arg, "--body-timeout")) {
+            const text = it.value(arg);
+            options.body_timeout = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --body-timeout '{s}'", .{text});
         } else {
             cli.fatal("unknown argument '{s}'\n\n{s}", .{ arg, usage });
         }

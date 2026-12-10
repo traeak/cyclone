@@ -336,5 +336,108 @@ else
   problem "control no_directory: ATS served $served of 5 objects whose directory was never written"
 fi
 
+# 5. Streamed bodies (with ATS). Uploads cut off (the client closing
+# after 6 MB of a 20 MB body, past the first buffer written: a new URL and
+# a recorded one) are 400, the daemon and stripe go on, and no head-flagged
+# entry of the new URL's object is left (ATS's openWriteCloseDir removes
+# the earliest fragment's); an upload stalled past --body-timeout is 400
+# after it; a body over a lap, announced with Expect: 100-continue, is
+# refused (409) after its head alone. An 80 MB object (past the old 64 MiB
+# limit) is stored and read back, with cyclone-d's peak memory under 32 MB;
+# then a 3 MB one. After a stop, ATS serves the two stored and the recorded
+# objects that must survive, and neither cut-off URL with a new body.
+# Then a crash in the middle of a body: cyclone-d killed (-9) while an
+# upload waits; ATS's recovery is cyclone's prediction. Negative control:
+# with the earliest entry kept (fault keep_aborted), the entry is found.
+cutput() { python3 -I "$here/cut.py" "$dport" "$@"; }
+head_entries() { # URL: valid head-flagged entries whose Doc names URL's key
+  k=$(curl -s "http://127.0.0.1:$dport/v1/key?url=$(enc "$1")" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["key"])')
+  curl -s "http://127.0.0.1:$dport/v1/dir?docs=1&heads=1&valid=1" | python3 -I -c '
+import json, sys
+k = sys.argv[1]
+print(sum(1 for l in sys.stdin if (json.loads(l).get("doc") or {}).get("first_key") == k))' "$k"
+}
+big=80000000
+head -c "$big" /dev/urandom > "$tmp/big.body"
+{ printf 'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nCache-Control: max-age=86400\r\n\r\n' "$big"; cat "$tmp/big.body"; } > "$tmp/big"
+want_big=$(sha256sum < "$tmp/big.body" | cut -d' ' -f1)
+cut_url=$origin/put/cut
+old_url=$(grep '/large/' "$tmp/recorded" | head -1)
+copy "$tmp/s"
+w header "$bin" "$(spans_of "$tmp/s")" > "$tmp/s.before.json"
+D_ARGS="--body-timeout 2" start_d "$tmp/s" "$tmp/s.log"
+set -- $(cutput "$(enc "$cut_url")" 20000000 6000000 close)
+[ "$1" = 400 ] || problem "streamed: an upload cut off after 6 MB answered $1, not 400"
+set -- $(cutput "$(enc "$old_url")" 20000000 6000000 close)
+[ "$1" = 400 ] || problem "streamed: an upload over a recorded URL cut off answered $1, not 400"
+left=$(head_entries "$cut_url")
+[ "$left" = 0 ] || problem "streamed: $left head entries of the cut-off object left (openWriteCloseDir removes the earliest fragment's)"
+set -- $(cutput "$(enc "$origin/put/stall")" 20000000 3000000 stall)
+if [ "$1" != 400 ] || [ "${2%.*}" -lt 2 ] || [ "${2%.*}" -ge 10 ]; then
+  problem "streamed: a stalled upload answered $1 after $2 s (want 400 after the 2 s --body-timeout)"
+fi
+set -- $(cutput "$(enc "$origin/put/huge")" 1000000000 0 expect)
+[ "$1" = 409 ] || problem "streamed: a body over a lap, its head alone sent, answered $1, not 409"
+code=$(curl -s -o "$tmp/big.json" -w '%{http_code}' -X PUT --data-binary @"$tmp/big" "http://127.0.0.1:$dport/v1/object?url=$(enc "$origin/put/big")" || echo 000)
+got=$(curl -s "http://127.0.0.1:$dport/v1/body?url=$(enc "$origin/put/big")" | sha256sum | cut -d' ' -f1)
+hwm=$(sed -n 's/^VmHWM:[[:space:]]*\([0-9]*\) kB/\1/p' "/proc/$d_pid/status")
+[ "$code" = 201 ] && [ "$got" = "$want_big" ] || problem "streamed: the 80 MB object: PUT $code, read back $got (want 201, $want_big)"
+[ "$hwm" -lt 32768 ] || problem "streamed: cyclone-d's peak memory $hwm kB after an 80 MB store"
+set -- $(sh "$tmp/put1.sh" "$dport" "$tmp" 1 "$(enc "$origin/put/1")")
+[ "$2 $3" = "201 200" ] || problem "streamed: a store after the cut-off ones: PUT $2, read $3"
+stop_d "$tmp/s.log"
+w header "$bin" "$(spans_of "$tmp/s")" > "$tmp/s.json"
+printf '%s\n%s\n%s\n%s\n' "$origin/put/big" "$origin/put/1" "$cut_url" "$origin/put/stall" | cat "$tmp/recorded" - > "$tmp/all"
+predict "$tmp/s" stream
+ats "$tmp/s" stream
+recovered stream
+# The recorded object a cut-off upload went to: as `expect` says (kept,
+# or overwritten), and never with other bytes (compare).
+w expect "$tmp/snap.json" "$tmp/s.before.json" "$tmp/s.json" "$tmp/stream.ts.recovery" > "$tmp/stream.want" 2> /dev/null
+printf '%s\t%s\n' "$origin/put/big" "$want_big" >> "$tmp/stream.want"
+grep -F "$origin/put/1	" "$tmp/new" >> "$tmp/stream.want"
+compare "ATS after streamed stores and cut-off uploads (cyclone-d's peak memory ${hwm} kB for 80 MB)" "$tmp/stream.want" "$tmp/stream.got" || true
+rm -rf "$tmp/s"
+
+# A crash with an upload in the middle of its body.
+copy "$tmp/k"
+start_d "$tmp/k" "$tmp/k.log"
+sh "$tmp/put1.sh" "$dport" "$tmp" 2 "$(enc "$origin/put/2")" > /dev/null
+cutput "$(enc "$cut_url")" 20000000 6000000 hold > "$tmp/hold.out" 2>&1 &
+hold_pid=$!
+for _ in $(seq 50); do
+  if grep -q sent "$tmp/hold.out"; then break; fi
+  sleep 0.1
+done
+sleep 1
+kill -KILL "$d_pid"
+{ wait "$d_pid"; } 2> /dev/null || true
+d_pid=
+kill "$hold_pid" 2> /dev/null || true
+{ wait "$hold_pid"; } 2> /dev/null || true
+printf '%s\n%s\n' "$origin/put/2" "$cut_url" | cat "$tmp/recorded" - > "$tmp/all"
+predict "$tmp/k" crashbody
+ats "$tmp/k" crashbody
+recovered crashbody
+if [ "$(grep -F "$cut_url	" "$tmp/crashbody.got" | cut -f2)" = 200 ]; then
+  problem "streamed: after a crash in the middle of a body ATS serves the cut-off object"
+else
+  echo "crash in the middle of a body: the cut-off object not served"
+fi
+rm -rf "$tmp/k"
+
+# Negative control: the earliest fragment's entry kept.
+copy "$tmp/c"
+CYCLONE_INSERT_FAULT=keep_aborted start_d "$tmp/c" "$tmp/c.log"
+cutput "$(enc "$cut_url")" 20000000 6000000 close > /dev/null
+kept=$(head_entries "$cut_url")
+stop_d "$tmp/c.log"
+if [ "$kept" = 1 ]; then
+  echo "control keep_aborted: the cut-off object's earliest entry found"
+else
+  problem "control keep_aborted: $kept head entries of the cut-off object; the check would not see one left"
+fi
+rm -rf "$tmp/c"
+
 echo "$problems problems"
 [ "$problems" = 0 ]

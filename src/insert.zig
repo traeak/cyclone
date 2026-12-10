@@ -86,6 +86,9 @@ pub const Fault = enum {
     /// cyclone-d: a periodic sync writes the directory as it is when the
     /// write starts, not the copy it took (check 18's control).
     sync_live_directory,
+    /// cyclone-d: a streamed store cut short leaves its earliest fragment's
+    /// entry (`openWriteCloseDir` ignored).
+    keep_aborted,
 };
 
 /// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a
@@ -110,6 +113,31 @@ pub const Piece = struct {
     /// A new head for a cached object: the entry it takes the place of
     /// (`Directory::overwrite`), and the resident alternate to refile.
     update: ?HeadUpdate = null,
+    /// A data fragment whose body is streamed (`Body.stream`): `bytes` is
+    /// its Doc header alone, and these bytes follow from the source given
+    /// to `Writer.addFrom`.
+    stream_len: u64 = 0,
+
+    /// The Doc's length.
+    pub fn len(p: Piece) u64 {
+        return p.bytes.len + p.stream_len;
+    }
+};
+
+/// An object's body: in memory, or `stream` bytes still to come from the
+/// source the pieces are written from (`Writer.addFrom`). A streamed body
+/// must go to data fragments (`split` gives some): one that rides in the
+/// head Doc is needed whole when the head is made.
+pub const Body = union(enum) {
+    bytes: []const u8,
+    stream: u64,
+
+    pub fn len(b: Body) u64 {
+        return switch (b) {
+            .bytes => |x| x.len,
+            .stream => |n| n,
+        };
+    }
 };
 
 /// What `openWriteCloseHeadDone` does to the directory for a vector
@@ -194,6 +222,11 @@ pub fn split(arena: std.mem.Allocator, n: u64, opts: Options) ![]u64 {
 /// The Docs of one object: `alt` (request, response and times) with body
 /// `body`, filed under `first_key`, its data keyed from `earliest_key`.
 pub fn plan(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: []const u8, opts: Options) !Plan {
+    return planBody(arena, first_key, earliest_key, alt, .{ .bytes = body }, opts);
+}
+
+/// `plan` for a body in memory or streamed.
+pub fn planBody(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: Body, opts: Options) !Plan {
     var d = try dataPieces(arena, first_key, earliest_key, alt, body, opts);
     const vector = try marshal.encodeVector(arena, &.{d.alternate}, opts.marshal);
     try d.pieces.append(arena, try headPiece(arena, first_key, earliest_key, vector, body, d.single, null));
@@ -213,6 +246,11 @@ pub fn plan(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKe
 /// own, in which case it is copied into the new head
 /// (`rewrite_resident_alt`).
 pub fn planUpdate(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: []const u8, opts: Options, existing: Existing, replace: ?usize, uo: UpdateOptions) !Plan {
+    return planUpdateBody(arena, first_key, earliest_key, alt, .{ .bytes = body }, opts, existing, replace, uo);
+}
+
+/// `planUpdate` for a body in memory or streamed.
+pub fn planUpdateBody(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: Body, opts: Options, existing: Existing, replace: ?usize, uo: UpdateOptions) !Plan {
     var d = try dataPieces(arena, first_key, earliest_key, alt, body, opts);
     var alts: std.ArrayList(http.Alternate) = .empty;
     try alts.appendSlice(arena, existing.alternates);
@@ -273,11 +311,16 @@ pub const StoreOptions = struct {
 /// Refused, as ATS fails the write (`ECACHE_BAD_META_DATA`): a head Doc
 /// without a vector that decodes.
 pub fn planStore(arena: std.mem.Allocator, cache: *Cache, s: *Stripe, probe: cache_mod.Probe, first_key: CacheKey, earliest_key: CacheKey, given: http.Alternate, body: []const u8, opts: Options, so: StoreOptions) !Plan {
+    return planStoreBody(arena, cache, s, probe, first_key, earliest_key, given, .{ .bytes = body }, opts, so);
+}
+
+/// `planStore` for a body in memory or streamed.
+pub fn planStoreBody(arena: std.mem.Allocator, cache: *Cache, s: *Stripe, probe: cache_mod.Probe, first_key: CacheKey, earliest_key: CacheKey, given: http.Alternate, body: Body, opts: Options, so: StoreOptions) !Plan {
     const alt = try normalizeRequest(arena, given, so.select);
-    const existing = (try existingFor(arena, cache, s, probe)) orelse return plan(arena, first_key, earliest_key, alt, body, opts);
+    const existing = (try existingFor(arena, cache, s, probe)) orelse return planBody(arena, first_key, earliest_key, alt, body, opts);
     const request: []const http.Field = if (alt.request) |r| r.fields else &.{};
     const chosen = try select.select(arena, so.select, request, existing.alternates, so.now);
-    return planUpdate(arena, first_key, earliest_key, alt, body, opts, existing, chosen.index, so.update);
+    return planUpdateBody(arena, first_key, earliest_key, alt, body, opts, existing, chosen.index, so.update);
 }
 
 /// The head Doc for new headers of an alternate cached already (`alt`: its
@@ -361,7 +404,7 @@ pub fn planHeaderUpdate(arena: std.mem.Allocator, first_key: CacheKey, earliest_
     }
     result.moved = move_resident;
     const vector = try marshal.encodeVector(arena, alts, opts.marshal);
-    var head = try headPiece(arena, first_key, earliest_key, vector, &.{}, false, resident);
+    var head = try headPiece(arena, first_key, earliest_key, vector, .{ .bytes = &.{} }, false, resident);
     head.update = .{ .old = existing.entry, .moved = if (move_resident) single_doc_key else null };
     const pieces = try arena.alloc(Piece, 1);
     pieces[0] = head;
@@ -408,12 +451,14 @@ const Resident = struct { key: CacheKey, data: []const u8 };
 /// or with the whole body, keyed with it (`update_document_key`); or with
 /// an old resident body, keyed with its key, its length as `total_len`
 /// (`rewrite_resident_alt` in `_copy_writer_to_aggregation`).
-fn headPiece(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, vector: []const u8, body: []const u8, single: bool, resident: ?Resident) !Piece {
+fn headPiece(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, vector: []const u8, body: Body, single: bool, resident: ?Resident) !Piece {
     const dl = doc_fmt.headerLen(.md5);
-    const data: []const u8 = if (resident) |r| r.data else if (single) body else &.{};
+    // A body in the head is in memory (`Body`).
+    if (single and resident == null and body == .stream) return error.StreamedSingleFragment;
+    const data: []const u8 = if (resident) |r| r.data else if (single) body.bytes else &.{};
     const bytes = try arena.alloc(u8, dl + vector.len + data.len);
     const key = if (resident) |r| r.key else if (single) earliest_key else earliest_key.prev();
-    const total: u64 = if (resident) |r| r.data.len else body.len;
+    const total: u64 = if (resident) |r| r.data.len else body.len();
     docHeader(first_key, key, @intCast(vector.len), total).encode(bytes);
     @memcpy(bytes[dl..][0..vector.len], vector);
     @memcpy(bytes[dl + vector.len ..], data);
@@ -428,9 +473,9 @@ const DataPieces = struct {
 };
 
 /// The alternate as the vector records it, and the data fragments.
-fn dataPieces(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: []const u8, opts: Options) !DataPieces {
-    if (body.len == 0) return error.EmptyBody;
-    const frags = try split(arena, body.len, opts);
+fn dataPieces(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: Body, opts: Options) !DataPieces {
+    if (body.len() == 0) return error.EmptyBody;
+    const frags = try split(arena, body.len(), opts);
     const offsets = try arena.alloc(u64, if (frags.len == 0) 0 else frags.len - 1);
     var pos: u64 = 0;
     for (frags[0..offsets.len], offsets) |f, *o| {
@@ -442,7 +487,7 @@ fn dataPieces(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: Cache
     a.id = -1;
     a.rid = -1;
     a.object_key = earliest_key;
-    a.object_size = @intCast(body.len);
+    a.object_size = @intCast(body.len());
     a.frag_offsets = offsets;
 
     const dl = doc_fmt.headerLen(.md5);
@@ -450,12 +495,13 @@ fn dataPieces(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: Cache
     var key = earliest_key;
     var at: u64 = 0;
     for (frags, 0..) |f, i| {
-        const bytes = try arena.alloc(u8, dl + f);
+        const streamed = body == .stream;
+        const bytes = try arena.alloc(u8, if (streamed) dl else dl + f);
         // ATS writes the bytes received so far as a data fragment's
         // total_len; here, the body through this fragment.
         docHeader(first_key, key, 0, at + f).encode(bytes);
-        @memcpy(bytes[dl..], body[at..][0..f]);
-        try pieces.append(arena, .{ .bytes = bytes, .dir_key = key, .head = i == 0 });
+        if (!streamed) @memcpy(bytes[dl..], body.bytes[at..][0..f]);
+        try pieces.append(arena, .{ .bytes = bytes, .dir_key = key, .head = i == 0, .stream_len = if (streamed) f else 0 });
         at += f;
         key = key.next();
     }
@@ -540,6 +586,11 @@ pub const StripeWrite = struct {
     docs: u64 = 0,
     flushes: u64 = 0,
     wraps: u32 = 0,
+    /// A key whose entry, once filed, is kept in `watched`: a streamed
+    /// store's earliest fragment, removed if the store is cut short
+    /// (`openWriteCloseDir`).
+    watch: ?CacheKey = null,
+    watched: ?dir_fmt.Dir = null,
 };
 
 pub const Writer = struct {
@@ -582,7 +633,7 @@ pub const Writer = struct {
         const from: u64 = @intCast(h.write_pos);
         var c = self.cursors.get(s) orelse Cursor{ .write_pos = from, .pos = 0 };
         for (pieces) |p| {
-            const approx = dir_fmt.roundToApproxSize(p.bytes.len, h.sector_size);
+            const approx = dir_fmt.roundToApproxSize(p.len(), h.sector_size);
             if (approx > agg_size) return error.FragmentTooLarge;
             if (c.pos + approx > agg_size) {
                 c.write_pos += c.pos;
@@ -643,8 +694,16 @@ pub const Writer = struct {
     /// stripe's end; in that case writing then starts over at the stripe's
     /// start (`agg_wrap`).
     pub fn add(self: *Writer, w: *StripeWrite, piece: Piece) !void {
+        return self.addFrom(w, piece, null);
+    }
+
+    /// `add`, a streamed piece's data read from `source` straight into the
+    /// buffer. A failed read is `error.SourceFailed`, with nothing of the
+    /// piece kept; the buffer then still holds the run's earlier Docs
+    /// (`discard` drops them).
+    pub fn addFrom(self: *Writer, w: *StripeWrite, piece: Piece, source: ?*Io.Reader) !void {
         var h = w.dir.header();
-        const len = piece.bytes.len;
+        const len: usize = @intCast(piece.len());
         const approx = dir_fmt.roundToApproxSize(len, h.sector_size);
         if (approx > agg_size) return error.FragmentTooLarge;
         const g = w.stripe.geometry;
@@ -662,7 +721,14 @@ pub const Writer = struct {
         }
 
         const out = w.buf[@intCast(w.pos)..][0..len];
-        @memcpy(out, piece.bytes);
+        @memcpy(out[0..piece.bytes.len], piece.bytes);
+        if (piece.stream_len != 0) {
+            const src = source orelse return error.NoSource;
+            src.readSliceAll(out[piece.bytes.len..]) catch {
+                @memset(out, 0);
+                return error.SourceFailed;
+            };
+        }
         var d = doc_fmt.Doc.decode(.md5, out);
         d.len = @intCast(len);
         d.sync_serial = h.sync_serial;
@@ -713,6 +779,9 @@ pub const Writer = struct {
             e.setPinned(false);
             w.dir.purge_shifted = self.opts.fault == .purge_shifted;
             const slot = dir_fmt.Slot.of(&p.dir_key, g.segments, g.buckets);
+            if (w.watch) |k| if (k.eql(&p.dir_key)) {
+                w.watched = e;
+            };
             if (p.update) |u| {
                 // `openWriteCloseHeadDone`: the head in place of the old
                 // one, then the moved resident alternate, a copy of the
@@ -726,6 +795,15 @@ pub const Writer = struct {
         w.written += w.pos;
         w.flushes += 1;
         @memset(w.buf[0..@intCast(w.pos)], 0);
+        w.pos = 0;
+    }
+
+    /// Drops the Docs in the buffer not written yet, and their entries, as
+    /// if never added: after a streamed store's source failed.
+    pub fn discard(self: *Writer, w: *StripeWrite) void {
+        _ = self;
+        @memset(w.buf, 0);
+        w.pending.clearRetainingCapacity();
         w.pos = 0;
     }
 
