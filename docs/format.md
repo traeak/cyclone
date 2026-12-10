@@ -703,8 +703,9 @@ ATS stores that request, so in the fixture `/vary/1`'s `br` and
 `identity` requests share one alternate, stored without Accept-Encoding.
 The kept alternates are encoded again (see "Writing alternates"), not
 copied. Header-only updates after a 304 and alternate deletes are below.
-Not ported: the vector rewrite a read does when an alternate's body is
-missing (`openReadStartEarliest`), which only a reader triggers.
+The vector rewrite a read does when an alternate's body is missing
+(`openReadStartEarliest`) is below ("A read that finds no first
+fragment").
 
 From the source only, not reached by a check: the moved entry skipped
 when the old head is no longer valid (a wrap overwrote it during the
@@ -768,8 +769,10 @@ data: `updateVector` with `f.update` set and `total_len` 0.
   empty body: copied (it is under 4096), or, when the next write is a new
   alternate small enough to ride in its own head, its entry moved.
 - **Empty objects.** New headers saying the body is empty (Content-Length
-  0, or not a number, or a 204) make ATS write an empty Doc
-  (`f.allow_empty_doc`) instead; cyclone refuses them.
+  0, or not a number, or a 204) set `f.allow_empty_doc`; for an empty
+  alternate (an empty object revalidated) see "Empty objects" below.
+  Such headers for an alternate that has a body, which ATS would empty
+  (its fragment offsets dropped), are refused: no check reaches them.
 
 cyclone takes the merged head, not the 304: the merge is the
 transaction's, and a proxy in front of `cyclone-d` does it (PLAN.md,
@@ -804,10 +807,56 @@ with its own Doc's. ATS's own copy shows a header-only update each time
 `X-Rev`), `cyc-doc` reads every alternate of it whole, and ATS serves
 cyclone's copy as its own (status, body, `X-Rev`) with the origin
 refusing. `cyclone-d`'s `PATCH` gives a copy ATS serves too. A URL not
-cached, a request selecting no alternate, empty headers and bytes after
-the head are refused, by `PATCH` (404, 404, 409, 400) and by `cyc-insert`
+cached, a request selecting no alternate, headers emptying an alternate
+that has a body and bytes after the head are refused, by `PATCH` (404, 404, 409, 400) and by `cyc-insert`
 (the span unchanged byte for byte). Negative controls: without the moved entry, and with the 304 stored as a whole
 response (its fragments written again), the object differs.
+
+### Empty objects (`f.allow_empty_doc`)
+
+ATS master caches a response with an empty body (Content-Length 0, a 204,
+or no length and no bytes; `CacheVC::set_http_info`, `do_io_write` with
+0 bytes, `do_io_close`), since "Cache empty chunked responses" (#13410).
+`openWriteClose` sends such a write, with `total_len` 0, to `updateVector`
+instead of aborting it, and the head Doc carries no data:
+
+- **A new object, or a new alternate.** The head Doc is keyed with
+  `earliest_key`, as one holding its body (`update_document_key`: `doc->
+  data_len() || f.allow_empty_doc`), with `total_len` 0; the alternate's
+  object key is `earliest_key` and its size 0, no fragment offsets. A
+  resident body of the old head is refiled under its key, never copied
+  (no fragment was written).
+- **An empty body replacing an alternate** (`f.update`). The alternate
+  keeps its object key: `set_http_info` gives it `update_key`, and only a
+  write of data turns it into `earliest_key` (`CacheVC::die`: `f.update &&
+  total_len`). So the head Doc's key (`earliest_key`) is not the
+  alternate's. If that alternate's body was the head's, it is neither
+  copied nor moved (`update_key == od->single_doc_key`); another resident
+  body under `alt_rewrite_max_size` is copied into the head
+  (`rewrite_resident_alt`: `f.update && !total_len`), which then takes
+  its key.
+- **New headers for an empty alternate** (a 304 for an empty object):
+  the same, the head Doc keyed with `earliest_key`, not the key before it.
+- **Reading.** An alternate of size 0 is read from the head alone, its
+  first fragment never looked for (`openReadStartHead`: `doc_len == 0`),
+  so it is never dropped from the vector by a read.
+
+cyclone does the same in `cyc-insert`, `cyclone-d`'s `PUT` and `PATCH`
+(`dataPieces`, `planUpdateBody`, `planHeaderUpdate` in
+`src/insert.zig`). Verified against ATS master by check 21 (an empty
+object alone; after `s`, `l`; before `s`; replacing an empty alternate,
+the head's own and not; `cyclone-d`'s `PUT`, again as a replacement, and
+`PATCH`, each read back live, and ATS serving the copy) and check 22 (a
+304 for an empty alternate in three layouts; another alternate's update
+and delete with the empty one resident; the empty one deleted last; an
+alternate with a body replaced by an empty 200, `X-Empty` to the origin:
+the head's own, a fragmented one with a small body copied in, and one
+with a larger body's entry moved): the objects and directory copies as
+ATS's, and ATS serving cyclone's copies alike, the empty alternates as
+200s with no body. Negative controls: the replacement keyed with the new
+earliest key (`empty_new_key`), and the head keyed as a vector alone
+(`empty_prev_key`, for a store and for a 304). Unrefereed: a 204, and a
+body-less response with no length (the origin sends neither).
 
 ### Deleting one alternate
 

@@ -695,12 +695,14 @@ EOF
   #     (moved and rewritten resident bodies, max_alts evictions,
   #     revalidated alternates replaced in place), leaving the object as
   #     ATS left it, offsets included; ATS serves exactly the alternates
-  #     kept, and cyclone-d's PUT does the same. Negative controls: no
-  #     moved entry, and the wrong max_alts. Needs ATS.
+  #     kept, and cyclone-d's PUT does the same. Empty objects (a head Doc
+  #     with no data) in six layouts, and an empty PUT. Negative controls:
+  #     no moved entry, the wrong max_alts, an empty replacement re-keyed.
+  #     Needs ATS.
   if [ -n "${ATS_PREFIX:-}" ]; then
     out=$("$(dirname "$0")/check-alternates.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
     echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
-    check "alternates added to a cached object as ATS adds them (8 cases)" "0 problems" "$(echo "$out" | tail -1)"
+    check "alternates added to a cached object as ATS adds them (8 cases, 6 empty)" "0 problems" "$(echo "$out" | tail -1)"
   else
     echo "skip  alternates added to a cached object (needs ATS_PREFIX)"
   fi
@@ -716,14 +718,17 @@ EOF
   #     cyclone-d's DELETE ...&alternate=1 a copy ATS serves. Then the
   #     vector rewritten by a read whose alternate lost its first fragment
   #     (the stripe lapped up to it): cyc-delete --read leaves ATS's
-  #     object in six cases, and cyclone-d's GET a copy ATS serves.
-  #     Negative controls: no moved entry, the 304 stored as a whole
-  #     response, the whole object removed, the deleted alternate's body
-  #     kept, the read's refiling by the writer's test. Needs ATS.
+  #     object in six cases, and cyclone-d's GET a copy ATS serves. Then
+  #     empty alternates updated and deleted, and alternates replaced by
+  #     an empty response (nine cases). Negative
+  #     controls: no moved entry, the 304 stored as a whole response, the
+  #     whole object removed, the deleted alternate's body kept, the
+  #     read's refiling by the writer's test, an empty alternate's head
+  #     keyed as a vector alone. Needs ATS.
   if [ -n "${ATS_PREFIX:-}" ]; then
     out=$("$(dirname "$0")/check-revalidate.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
     echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
-    check "new headers after a 304 (4 cases), alternates deleted (5) and vectors rewritten by reads (6) as ATS writes them" "0 problems" "$(echo "$out" | tail -1)"
+    check "new headers after a 304 (4 cases), alternates deleted (5) and vectors rewritten by reads (6), empty alternates (9) as ATS writes them" "0 problems" "$(echo "$out" | tail -1)"
   else
     echo "skip  new headers after a 304, alternate deletes (needs ATS_PREFIX)"
   fi

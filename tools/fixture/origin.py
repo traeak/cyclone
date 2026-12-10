@@ -16,13 +16,16 @@ checked against body_for().
                the size: s 1500 bytes (under alt_rewrite_max_size), m 6000
                (one fragment, over it), l 3 MB and up (several fragments),
                h 16 MB and up (its fragments span more than ATS's startup
-               recovery clears past the write position), anything else 1200
+               recovery clears past the write position), e 0 (an empty
+               object), anything else 1200
   /rev/N       as /alts/N, with an ETag and an X-Rev field counting the
                origin's responses; a request whose If-None-Match names the
                ETag gets a 304 (with Date, ETag, Cache-Control, Vary and
                X-Rev), which ATS turns into a header-only update; a request
                with X-No-Store gets a 200 with Cache-Control: no-store
-               instead, so ATS revalidating an alternate deletes it
+               instead, so ATS revalidating an alternate deletes it, and
+               one with X-Empty a cacheable 200 with no body, which ATS
+               stores in its place
   /query?...   same path, the query makes the key differ
 
 A request with X-Refuse gets a 503 and nothing else: a check asking ATS
@@ -50,7 +53,7 @@ def body_len(path, selector=""):
     kind, _, n = path.strip("/").partition("/")
     n = int(n) if n.isdigit() else 0
     if kind in ("alts", "rev"):
-        return {"s": 1500, "m": 6000, "l": 3 * 1024 * 1024 + n * 4099, "h": 16 * 1024 * 1024 + n * 4099}.get(first_language(selector), 1200)
+        return {"s": 1500, "m": 6000, "l": 3 * 1024 * 1024 + n * 4099, "h": 16 * 1024 * 1024 + n * 4099, "e": 0}.get(first_language(selector), 1200)
     if kind == "small":
         return (n * 1373) % 20000 + 1
     if kind == "large":
@@ -95,6 +98,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             selector = ""
         body = body_for(self.path, selector)
+        if rev and self.headers.get("X-Empty") is not None:
+            body = b""
         etag = '"%s"' % hashlib.sha256(body).hexdigest()[:16]
         no_store = rev and self.headers.get("X-No-Store") is not None
         if rev and not no_store and self.headers.get("If-None-Match") == etag:

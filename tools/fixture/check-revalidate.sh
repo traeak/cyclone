@@ -17,6 +17,10 @@
 #           header-only update: the head moved, the alternate's object
 #           key and fragment offsets unchanged, a new X-Rev.
 #   n:LANG  ATS caches a new language (as check 21), cyc-insert stores it.
+#   z:LANG  ATS revalidates LANG with X-Empty, the origin answers a
+#           cacheable 200 with no body, and ATS stores it in LANG's place
+#           (f.update, total_len 0, f.allow_empty_doc); cyc-insert stores
+#           the same response (ATS's request fields, times and head key).
 #   d:LANG  ATS revalidates LANG with X-No-Store, the origin answers 200
 #           no-store, and ATS deletes the alternate (CacheAction_t::DELETE:
 #           updateVector with no alternate); cyc-delete --alternate deletes
@@ -63,6 +67,18 @@
 #  13 readlast h; r:h           the last one: the head entry removed
 #  14 readresc h s; c:h         as 10 and 11, the fragment's entry cleared
 #  15 readvecc h l; c:h         by recovery instead
+#  16 emptyh   e; h:e           an empty object (e, Content-Length 0)
+#                               revalidated: its head, no data, keyed with
+#                               the earliest key (f.allow_empty_doc)
+#  17 emptyh2  s e; h:e         the same with s's entry moved before
+#  18 emptyh3  e s; h:e         s resident: its body copied into the head
+#  19 emptyhs  s e; h:s         e's empty body, resident, "copied"
+#  20 emptyd   s e; d:s         likewise for a delete
+#  21 emptydl  e; d:e           the last one deleted
+#  22 emptyz   s; z:s           s's resident body replaced by none: the
+#                               alternate keeps its object key
+#  23 emptyz2  s l; z:l         a fragmented one: s's body copied in
+#  24 emptyz3  l m; z:l         m's body over 4096 bytes: its entry moved
 # A deleted or dropped language must not be served from ATS's copy.
 #
 # Then cyclone-d --writable takes scenario 1's head with a PATCH, and ATS
@@ -80,7 +96,8 @@
 # for the deletes, scenario 6 with the whole object removed, scenario 7
 # with no_move, scenario 5 with keep_deleted_resident; for the reads,
 # scenario 10 with no_move and scenario 11 refiling by the writer's test
-# (read_move_single). (For
+# (read_move_single); for empty objects, scenario 16 with the head keyed
+# as a vector alone (empty_prev_key). (For
 # scenario 1 the two coincide: a body that rides in the head, given the
 # alternate's own key, makes the same head Doc.)
 #
@@ -238,7 +255,7 @@ scenario() {
   num=$((n + 200))
   echo "$num" > "$tmp/$name.num"
   export PROXY_CONFIG_CACHE_LIMITS_HTTP_MAX_ALTS=$max
-  gone=
+  gone= emptied=
   pre=$tmp/$name.pre
   mkdir -p "$pre"
   cp --sparse=always "$tmp/base/span0.db" "$pre/span0.db"
@@ -278,6 +295,10 @@ scenario() {
     oic= want=200
     case $op in
       h) when_to_revalidate=2 ;;
+      z)
+        when_to_revalidate=2 empty_body=1
+        emptied="$emptied $l"
+        ;;
       d | r | c)
         if [ "$op" = d ]; then when_to_revalidate=2 no_store=1; else oic=1 want=504; fi
         langs=$(echo " $langs " | sed "s/ $l / /; s/^ *//; s/ *$//")
@@ -288,7 +309,7 @@ scenario() {
     start_ats "$tmp/$name.ats" "$tmp/$name.$s.ats.ts"
     when_to_revalidate=3
     set -- $(get "$num" "$l" $oic)
-    no_store=
+    no_store= empty_body=
     [ "$1" = "$want" ] || problem "$name step $s: ATS answered $1 for $l, not $want"
     settle
     stop_ats "$tmp/$name.$s.ats.ts"
@@ -371,7 +392,7 @@ print("" if o.get("gone") or o["head"]["data_len"] else o["head"]["key"])' "$tmp
   # cyclone's reading of ATS's copy: every alternate whole, the origin's body.
   unread=
   for l in $langs; do
-    want=$(origin_sha "$num" "$l")
+    want=$(want_sha "$num" "$l")
     got=$("$bin/cyc-doc" object $(spans_of "$tmp/$name.ats") "$(url_of "$num")" --req-header "Accept-Language: $l" --body | sha256sum | cut -d' ' -f1)
     [ "$got" = "$want" ] || unread="$unread $l"
   done
@@ -379,7 +400,7 @@ print("" if o.get("gone") or o["head"]["data_len"] else o["head"]["key"])' "$tmp
   # ATS serves both copies, the origin refusing (see get): cyclone's as
   # ATS's. A language deleted is asked for too: ATS's copy must not serve
   # it.
-  for l in $langs; do origin_sha "$num" "$l" > "$tmp/$name.sha.$l"; done
+  for l in $langs; do want_sha "$num" "$l" > "$tmp/$name.sha.$l"; done
   for d in ats cyc; do
     start_ats "$tmp/$name.$d" "$tmp/$name.$d.serve.ts"
     : > "$tmp/$name.$d.gets"
@@ -395,6 +416,14 @@ print("" if o.get("gone") or o["head"]["data_len"] else o["head"]["key"])' "$tmp
   done < "$tmp/$name.ats.gets"
   cmp -s "$tmp/$name.ats.gets" "$tmp/$name.cyc.gets" || unserved="$unserved cyclone's: $(tr '\n' ' ' < "$tmp/$name.cyc.gets")(ATS's: $(tr '\n' ' ' < "$tmp/$name.ats.gets"))"
   echo "$unserved" > "$tmp/$name.bad"
+}
+# want_sha N LANG: the body a language's alternate holds after the steps:
+# none once a z: step emptied it, else the origin's.
+want_sha() {
+  case " $emptied " in
+    *" $2 "*) printf '' | sha256sum | cut -d' ' -f1 ;;
+    *) origin_sha "$1" "$2" ;;
+  esac
 }
 # expect NAME "WHAT...": the scenario matched ATS at every step, with
 # cyc-insert reporting each WHAT (one per step, in order).
@@ -437,6 +466,15 @@ job readzero run readzero 5 "h l" "h:l r:h" "h:l: alternate 1 of 2 (replacing 1)
 job readlast run readlast 5 "h" "r:h" "r:h: 0 left, head entry removed;"
 job readresc run readresc 5 "h s" "c:h" "c:h: 1 left, old head refiled;"
 job readvecc run readvecc 5 "h l" "c:h" "c:h: 1 left, old head refiled;"
+job emptyh run emptyh 5 "e" "h:e" "h:e: alternate 0 of 1 (replacing 0);"
+job emptyh2 run emptyh2 5 "s e" "h:e" "h:e: alternate 1 of 2 (replacing 1);"
+job emptyh3 run emptyh3 5 "e s" "h:e" "h:e: alternate 0 of 2 (replacing 0), resident body rewritten;"
+job emptyhs run emptyhs 5 "s e" "h:s" "h:s: alternate 0 of 2 (replacing 0), resident body rewritten;"
+job emptyd run emptyd 5 "s e" "d:s" "d:s: 1 left, resident body rewritten;"
+job emptydl run emptydl 5 "e" "d:e" "d:e: 0 left, head entry removed;"
+job emptyz run emptyz 5 "s" "z:s" "z:s: alternate 0 of 1 (replacing 0);"
+job emptyz2 run emptyz2 5 "s l" "z:l" "z:l: alternate 1 of 2 (replacing 1), resident body rewritten;"
+job emptyz3 run emptyz3 5 "l m" "z:l" "z:l: alternate 0 of 2 (replacing 0), resident body refiled;"
 
 # Negative controls, as jobs too.
 control() {
@@ -481,6 +519,14 @@ control5() {
     problem "control: keep_deleted_resident still matches ATS's alternate delete"
   fi
 }
+control8() {
+  scenario control8 5 "e" "h:e" empty_prev_key
+  if [ -n "$(cat "$tmp/control8.diffs")" ]; then
+    echo "control: new headers for an empty alternate with the head keyed as a vector alone differ from ATS"
+  else
+    problem "control: empty_prev_key still matches ATS's header-only update of an empty alternate"
+  fi
+}
 control6() {
   scenario control6 5 "h s" "r:h" no_move
   if [ -n "$(cat "$tmp/control6.diffs")" ]; then
@@ -497,7 +543,7 @@ control7() {
     problem "control: read_move_single still matches ATS's vector rewrite on a read"
   fi
 }
-for c in control control2 control3 control4 control5 control6 control7; do job "$c" "$c"; done
+for c in control control2 control3 control4 control5 control6 control7 control8; do job "$c" "$c"; done
 jobs_wait
 
 # cyclone-d --writable: scenario 1's head with a PATCH (its own keys).
@@ -514,8 +560,9 @@ live_rev=$(tr -d '\r' < "$tmp/patch.hdrs" | sed -n 's/^X-Rev: //p')
 none=$(curl -s -o /dev/null -w '%{http_code}' -X PATCH --data-binary @"$tmp/rewrite.1.resp" \
   "http://127.0.0.1:$dport/v1/object?url=$(url_of 299 | sed -e 's/:/%3A/g' -e 's|/|%2F|g')&req-header=Accept-Language%3As" || echo 000)
 # Refusals, after which the alternate reads as the PATCH left it: a request
-# that selects no alternate (404), headers saying the body is empty (409:
-# ATS writes an empty Doc), bytes after the head (400).
+# that selects no alternate (404), headers saying the body of an
+# alternate that has one is empty (409: ATS would empty it, which no check
+# reaches), bytes after the head (400).
 python3 -I - "$tmp/rewrite.1.resp" "$tmp/empty.resp" "$tmp/tail.resp" <<'PY'
 import re, sys
 head = open(sys.argv[1], "rb").read()
@@ -550,11 +597,11 @@ elif [ -n "$refused" ]; then
 elif [ "$1" != 200 ] || [ "$2" != "$(cat "$tmp/rewrite.sha.s")" ] || [ "$3" != "$want_rev" ]; then
   problem "cyclone-d: ATS on its copy answered $1 with X-Rev $3 (want 200, $want_rev)"
 else
-  echo "cyclone-d: a PATCH writes the new headers (the resident body rewritten), read back live with X-Rev $want_rev; a URL not cached and a request selecting no alternate are refused (404), empty headers (409), a body given (400), the alternate unchanged; ATS serves the copy alike"
+  echo "cyclone-d: a PATCH writes the new headers (the resident body rewritten), read back live with X-Rev $want_rev; a URL not cached and a request selecting no alternate are refused (404), headers emptying an alternate with a body (409), a body given (400), the alternate unchanged; ATS serves the copy alike"
 fi
 
 # cyc-insert's refusals change nothing on the span: a URL not cached, no
-# alternate selected, empty headers, a body given.
+# alternate selected, headers emptying an alternate with a body, a body given.
 cp --sparse=always "$tmp/rewrite.cyc/span0.db" "$tmp/refuse.db"
 mkdir -p "$tmp/refuse"
 mv "$tmp/refuse.db" "$tmp/refuse/span0.db"
@@ -574,7 +621,7 @@ cmp -s "$tmp/refuse/span0.db" "$tmp/refuse.orig" || bad="$bad the span changed;"
 if [ -n "$bad" ]; then
   problem "cyc-insert --headers-only refusals:$bad"
 else
-  echo "cyc-insert --headers-only: a URL not cached, no alternate selected, empty headers and a body given are refused, the span byte for byte unchanged"
+  echo "cyc-insert --headers-only: a URL not cached, no alternate selected, headers emptying an alternate with a body and a body given are refused, the span byte for byte unchanged"
 fi
 
 # cyc-delete --alternate's refusals change nothing: a URL not cached, a

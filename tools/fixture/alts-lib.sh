@@ -107,16 +107,19 @@ kind=alts
 hdr=Accept-Language
 # get N VALUE [only-if-cached]: through ATS; prints "STATUS SHA256 X-REV"
 # (X-Rev "-" when absent). With no_store set, the request carries
-# X-No-Store (the origin then answers no-store; see origin.py).
+# X-No-Store (the origin then answers no-store; see origin.py); with
+# empty_body set, X-Empty (an empty 200).
 get() {
-  python3 -I - "$proxy_port" "$1" "$2" "${3:-}" "$kind" "$hdr" "${no_store:-}" <<'PY'
+  python3 -I - "$proxy_port" "$1" "$2" "${3:-}" "$kind" "$hdr" "${no_store:-}" "${empty_body:-}" <<'PY'
 import hashlib, http.client, sys
-port, n, lang, oic, kind, hdr, no_store = sys.argv[1:8]
+port, n, lang, oic, kind, hdr, no_store, empty = sys.argv[1:9]
 h = {"Host": "origin.test", hdr: lang}
 if oic:
     h["Cache-Control"] = "only-if-cached"
 if no_store:
     h["X-No-Store"] = "1"
+if empty:
+    h["X-Empty"] = "1"
 if oic:
     h["X-Refuse"] = "1"
 c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=30)
@@ -268,8 +271,16 @@ if sys.argv[5]:
     if o["head"]["data_len"] == 0:
         print("--head-key", o["head"]["key"])
 else:
-    open(sys.argv[3], "wb").write(head.encode() + open(sys.argv[2], "rb").read())
-    print("--earliest-key", a["object_key"])
+    body = open(sys.argv[2], "rb").read()
+    open(sys.argv[3], "wb").write(head.encode() + body)
+    # An empty body replacing an alternate keeps its object key (ATS
+    # re-keys it only once data is written, CacheVC::die); the write's
+    # earliest key is the head Doc's (update_document_key), unless a
+    # resident body was rewritten into it, which hides it.
+    if not body and o["head"]["data_len"] == 0:
+        print("--earliest-key", o["head"]["key"])
+    elif body:
+        print("--earliest-key", a["object_key"])
 print("--time", a["request_sent_time"], "--response-time", a["response_received_time"])
 # The client's own field, before ATS normalized it away (scenario 8).
 if sys.argv[4]:

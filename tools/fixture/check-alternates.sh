@@ -23,15 +23,23 @@
 #   7 update0   s, m, then s revalidated: s replaced, m moves
 #   8 vary      /vary/N: gzip, then br, which ATS stores normalized (no
 #               Accept-Encoding); cyclone is given the client's br
+#   9-14        empty objects (e, Content-Length 0: a head Doc with no
+#               data, f.allow_empty_doc): e alone; s, then e; l, then e;
+#               e, then s; s and e, then e revalidated (200): it keeps
+#               its object key, the head keyed with the earliest key; e
+#               and s, then e revalidated: s's body copied into the head
 #
 # The directory copies in use are compared byte for byte too (entries,
 # chain links, free list heads).
 #
 # Then ATS caches one more language into scenario 1's copy and serves all
 # of them after a restart; cyclone-d --writable stores scenario 1's
-# response with a PUT, and ATS serves that copy too. Negative control:
+# response with a PUT, then an empty one (e), and ATS serves that copy
+# too. Negative control:
 # scenario 1 without the moved entry (CYCLONE_INSERT_FAULT=no_move) differs
-# from ATS's, and ATS no longer serves s.
+# from ATS's, and ATS no longer serves s; scenario 13 with the empty
+# replacement given the new earliest key (empty_new_key) differs too, and
+# scenario 9 with its head keyed as a vector alone (empty_prev_key).
 #
 # usage: tools/fixture/check-alternates.sh WRAPPED_FIXTURE ATS_PREFIX
 # Ends with "N problems". KEEP=1 keeps the scratch directory.
@@ -168,6 +176,14 @@ vary() {
   run vary 5 "gzip" br 0 "alternate 1 of 2, resident body refiled"
 }
 job vary vary
+# Empty objects (e: Content-Length 0), which ATS writes as a head Doc with
+# no data (f.allow_empty_doc).
+job emptynew run emptynew 5 "" e 0 ""
+job emptyres run emptyres 5 "s" e 0 "alternate 1 of 2, resident body refiled"
+job emptyfrag run emptyfrag 5 "l" e 0 "alternate 1 of 2"
+job emptyfirst run emptyfirst 5 "e" s 0 "alternate 1 of 2, resident body refiled"
+job emptyupd run emptyupd 5 "s e" e 1 "alternate 1 of 2 (replacing 1)"
+job emptyupd2 run emptyupd2 5 "e s" e 1 "alternate 0 of 2 (replacing 0), resident body rewritten"
 # Negative controls, as jobs too.
 control() {
   scenario control 5 "s" m 0 no_move
@@ -185,8 +201,26 @@ control2() {
     problem "control: max_alts 5 still matches ATS's max_alts 2"
   fi
 }
+control3() {
+  scenario control3 5 "s e" e 1 empty_new_key
+  if [ -n "$(cat "$tmp/control3.diffs")" ]; then
+    echo "control: an empty replacement given the new earliest key as its object key differs from ATS"
+  else
+    problem "control: empty_new_key still matches ATS"
+  fi
+}
+control4() {
+  scenario control4 5 "" e 0 empty_prev_key
+  if [ -n "$(cat "$tmp/control4.diffs")" ]; then
+    echo "control: an empty object's head keyed as a vector alone differs from ATS"
+  else
+    problem "control: empty_prev_key still matches ATS's empty object"
+  fi
+}
 job control control
 job control2 control2
+job control3 control3
+job control4 control4
 jobs_wait
 
 # Forward: ATS caches another language into scenario 1's cyclone copy,
@@ -229,10 +263,40 @@ put2=$(curl -s -o "$tmp/put2.json" -w '%{http_code}' -X PUT --data-binary @"$tmp
 if [ "$put2" != 201 ] || [ "$(python3 -I -c 'import json, sys; o = json.load(open(sys.argv[1])); print(o["alternate"], o["alternates"], o["replaced"])' "$tmp/put2.json")" != "1 2 1" ]; then
   problem "cyclone-d: a second PUT for m: $put2 $(cat "$tmp/put2.json")"
 fi
+# An empty response (e): a third alternate, read back live as an empty
+# 200, a hit.
+printf 'HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: public, max-age=86400\r\nVary: Accept-Language\r\n\r\n' > "$tmp/empty.resp"
+put3=$(curl -s -o "$tmp/put3.json" -w '%{http_code}' -X PUT --data-binary @"$tmp/empty.resp" \
+  "http://127.0.0.1:$dport/v1/object?url=$q&req-header=Accept-Language%3Ae" || echo 000)
+origin_sha 101 e > "$tmp/fwd.sha.e"
+got_e=$(curl -s -D "$tmp/e.hdrs" -o "$tmp/e.body" -w '%{http_code}' -H "Accept-Language: e" "http://127.0.0.1:$dport/v1/body?url=$q" || echo 000)
+if [ "$put3" != 201 ] || [ "$(python3 -I -c 'import json, sys; o = json.load(open(sys.argv[1])); print(o["alternate"], o["alternates"])' "$tmp/put3.json")" != "2 3" ]; then
+  problem "cyclone-d: a PUT of an empty response: $put3 $(cat "$tmp/put3.json")"
+elif [ "$got_e" != 200 ] || [ -s "$tmp/e.body" ] || ! tr -d '\r' < "$tmp/e.hdrs" | grep -qi '^X-Cyclone-Cache: hit$'; then
+  problem "cyclone-d: the empty alternate read back as $got_e, $(wc -c < "$tmp/e.body") bytes: $(tr -d '\r' < "$tmp/e.hdrs" | tr '\n' ';')"
+fi
+# Again: e replaced by an empty response keeps its object key, the head
+# Doc's key another; then new headers for it (PATCH). Each read back as
+# an empty hit.
+empty_hit() { # WHAT
+  code=$(curl -s -D "$tmp/e.hdrs" -o "$tmp/e.body" -w '%{http_code}' -H "Accept-Language: e" "http://127.0.0.1:$dport/v1/body?url=$q" || echo 000)
+  if [ "$code" != 200 ] || [ -s "$tmp/e.body" ] || ! tr -d '\r' < "$tmp/e.hdrs" | grep -qi '^X-Cyclone-Cache: hit$'; then
+    problem "cyclone-d: after $1 the empty alternate read back as $code, $(wc -c < "$tmp/e.body") bytes"
+  fi
+}
+put4=$(curl -s -o "$tmp/put4.json" -w '%{http_code}' -X PUT --data-binary @"$tmp/empty.resp" \
+  "http://127.0.0.1:$dport/v1/object?url=$q&req-header=Accept-Language%3Ae" || echo 000)
+[ "$put4" = 201 ] && [ "$(python3 -I -c 'import json, sys; o = json.load(open(sys.argv[1])); print(o["alternate"], o["replaced"])' "$tmp/put4.json")" = "2 2" ] ||
+  problem "cyclone-d: a second empty PUT: $put4 $(cat "$tmp/put4.json")"
+empty_hit "a second empty PUT"
+patch=$(curl -s -o "$tmp/patch.json" -w '%{http_code}' -X PATCH --data-binary @"$tmp/empty.resp" \
+  "http://127.0.0.1:$dport/v1/object?url=$q&req-header=Accept-Language%3Ae" || echo 000)
+[ "$patch" = 200 ] || problem "cyclone-d: a PATCH of the empty alternate: $patch $(cat "$tmp/patch.json")"
+empty_hit "a PATCH"
 stop_d "$tmp/put.log"
 start_ats "$tmp/put" "$tmp/put.ts"
 pb=
-for l in s m; do
+for l in s m e; do
   set -- $(get 101 "$l" oic)
   [ "$1" = 200 ] && [ "$2" = "$(cat "$tmp/fwd.sha.$l")" ] || pb="$pb $l:$1"
 done
@@ -245,7 +309,7 @@ elif [ "$(python3 -I -c 'import json, sys; o = json.load(open(sys.argv[1])); pri
 elif [ -n "$pb" ]; then
   problem "cyclone-d: ATS on its copy did not serve:$pb"
 else
-  echo "cyclone-d: a PUT adds the alternate (1 of 2, the resident body refiled), both read back live, a second PUT replaces it, and ATS serves both"
+  echo "cyclone-d: a PUT adds the alternate (1 of 2, the resident body refiled), both read back live, a second PUT replaces it, an empty response is a third read back live (stored again and given new headers, each read back), and ATS serves all three"
 fi
 
 echo "$problems problems"

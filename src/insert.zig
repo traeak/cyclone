@@ -105,6 +105,14 @@ pub const Fault = enum {
     /// writer's test (`single_fragment()`), not the read's (`total_len >
     /// 0`).
     read_move_single,
+    /// An empty body replacing an alternate takes the write's earliest
+    /// key as its object key, as a write of data would (`CacheVC::die`
+    /// ignored).
+    empty_new_key,
+    /// An empty object's head Doc (stored, or given new headers) keyed as
+    /// a vector written alone (the key before the earliest key), as if
+    /// `allow_empty_doc` were not set.
+    empty_prev_key,
 };
 
 /// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a
@@ -265,7 +273,7 @@ pub fn plan(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKe
 pub fn planBody(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: Body, opts: Options) !Plan {
     var d = try dataPieces(arena, first_key, earliest_key, alt, body, opts);
     const vector = try marshal.encodeVector(arena, &.{d.alternate}, opts.marshal);
-    try d.pieces.append(arena, try headPiece(arena, first_key, earliest_key, vector, body, d.single, null));
+    try d.pieces.append(arena, try headPiece(arena, first_key, earliest_key, vector, body, headSingle(d, body, opts), null));
     return .{ .pieces = d.pieces.items, .alternate = d.alternate };
 }
 
@@ -296,9 +304,15 @@ pub fn planUpdateBody(arena: std.mem.Allocator, first_key: CacheKey, earliest_ke
     var result: UpdateResult = .{ .index = 0, .count = 0, .replaced = replace, .evicted = false, .moved = false, .rewritten = false };
     // `get_alternate_index`: the replaced alternate by its object key.
     var index: ?usize = null;
+    // An empty body replacing an alternate (`f.update` with `total_len` 0
+    // and `f.allow_empty_doc`): the alternate keeps its object key, as
+    // `set_http_info` gives it `update_key` and only a write of data
+    // (`CacheVC::die`) gives it the earliest key.
+    const empty_update = replace != null and body.len() == 0;
     if (replace) |r| {
         index = altIndex(alts.items, existing.alternates[r].object_key);
         if (existing.alternates[r].object_key.eql(&single_doc_key)) move_resident = false;
+        if (empty_update and opts.fault != .empty_new_key) d.alternate.object_key = existing.alternates[r].object_key;
     }
     if (uo.max_alts > 1 and alts.items.len >= uo.max_alts and index == null) {
         if (move_resident and altIndex(alts.items, single_doc_key) == 0) move_resident = false;
@@ -313,8 +327,10 @@ pub fn planUpdateBody(arena: std.mem.Allocator, first_key: CacheKey, earliest_ke
     if (move_resident) {
         // ATS checks `have_res_alt` (the head's key is `single_doc_key`),
         // true here by construction; and a fragment written, which is a
-        // body not carried by the head.
-        if (existing.data.len < uo.alt_rewrite_max_size and !d.single) {
+        // body not carried by the head, or an update with no data
+        // (`f.update && !total_len`: an empty body replacing another
+        // alternate).
+        if (existing.data.len < uo.alt_rewrite_max_size and (!d.single or empty_update)) {
             move_resident = false;
             result.rewritten = true;
             resident = .{ .key = single_doc_key, .data = existing.data };
@@ -322,7 +338,7 @@ pub fn planUpdateBody(arena: std.mem.Allocator, first_key: CacheKey, earliest_ke
     }
     result.moved = move_resident;
     const vector = try marshal.encodeVector(arena, alts.items, opts.marshal);
-    var head = try headPiece(arena, first_key, earliest_key, vector, body, d.single, resident);
+    var head = try headPiece(arena, first_key, earliest_key, vector, body, headSingle(d, body, opts), resident);
     head.update = .{ .old = existing.entry, .moved = if (move_resident) single_doc_key else null };
     try d.pieces.append(arena, head);
     return .{ .pieces = d.pieces.items, .alternate = d.alternate, .update = result };
@@ -409,12 +425,18 @@ fn existingFor(arena: std.mem.Allocator, cache: *Cache, s: *Stripe, probe: cache
 /// (`move_resident_alt`). Nothing is evicted: the alternate is in the
 /// vector. Merging the 304's fields into the cached response
 /// (`merge_and_update_headers_for_cache_update`) is the caller's.
-/// Refused (`error.EmptyObject`): new headers saying the body is empty
-/// (Content-Length 0, or 204), which ATS writes as an empty Doc
-/// (`f.allow_empty_doc`), not ported.
+/// New headers saying the body is empty (`emptyObject`: an empty object
+/// revalidated) set `f.allow_empty_doc`: the alternate's size is 0, its
+/// resident body, if the head holds it, is neither copied nor moved
+/// (`update_key == od->single_doc_key` clears `move_resident_alt`), and a
+/// head Doc with no data is keyed with the earliest key itself
+/// (`update_document_key`). Refused (`error.EmptyObject`): such headers
+/// for an alternate with a body, which ATS would empty (its fragment
+/// offsets dropped); no check reaches that.
 pub fn planHeaderUpdate(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, opts: Options, existing: Existing, target: usize, uo: UpdateOptions) !Plan {
-    if (emptyObject(alt)) return error.EmptyObject;
     const old = existing.alternates[target];
+    const empty = emptyObject(alt);
+    if (empty and old.object_size != 0) return error.EmptyObject;
     var a = alt;
     a.id = -1;
     a.rid = -1;
@@ -431,6 +453,7 @@ pub fn planHeaderUpdate(arena: std.mem.Allocator, first_key: CacheKey, earliest_
     // own alternate (`total_len` is 0).
     var move_resident = existing.doc.singleFragment();
     const single_doc_key = existing.doc.key;
+    if (empty and old.object_key.eql(&single_doc_key)) move_resident = false;
     var result: UpdateResult = .{ .index = index, .count = alts.len, .replaced = target, .evicted = false, .moved = false, .rewritten = false };
     var resident: ?Resident = null;
     if (move_resident and existing.data.len < uo.alt_rewrite_max_size) {
@@ -440,7 +463,8 @@ pub fn planHeaderUpdate(arena: std.mem.Allocator, first_key: CacheKey, earliest_
     }
     result.moved = move_resident;
     const vector = try marshal.encodeVector(arena, alts, opts.marshal);
-    var head = try headPiece(arena, first_key, earliest_key, vector, .{ .bytes = &.{} }, false, resident);
+    // An empty object's head is keyed as one holding its (empty) body.
+    var head = try headPiece(arena, first_key, earliest_key, vector, .{ .bytes = &.{} }, empty and opts.fault != .empty_prev_key, resident);
     head.update = .{ .old = existing.entry, .moved = if (move_resident) single_doc_key else null };
     const pieces = try arena.alloc(Piece, 1);
     pieces[0] = head;
@@ -607,7 +631,10 @@ pub fn randomHeadKey(io: Io, first_key: CacheKey) CacheKey {
 /// `set_http_info`'s test for an empty object: a Content-Length of 0, or a
 /// 204. A Content-Length that is not a number counts as 0, as ATS's
 /// `value_get_int64` reads it.
-fn emptyObject(alt: http.Alternate) bool {
+/// Headers saying the body is empty, as `CacheVC::set_http_info` reads
+/// them for `f.allow_empty_doc`: a Content-Length of 0 (or one
+/// `value_get_int64` reads as 0), or a 204.
+pub fn emptyObject(alt: http.Alternate) bool {
     const resp = alt.response orelse return false;
     if (resp.status == 204) return true;
     for (resp.fields) |f| if (std.ascii.eqlIgnoreCase(f.name, "Content-Length")) {
@@ -635,6 +662,12 @@ pub fn normalizeRequest(arena: std.mem.Allocator, alt: http.Alternate, cfg: sele
 fn altIndex(alts: []const http.Alternate, key: CacheKey) ?usize {
     for (alts, 0..) |a, i| if (a.object_key.eql(&key)) return i;
     return null;
+}
+
+/// The head Doc is keyed as one holding the body (fault `empty_prev_key`
+/// aside, for an empty one).
+fn headSingle(d: DataPieces, body: Body, opts: Options) bool {
+    return d.single and !(body.len() == 0 and opts.fault == .empty_prev_key);
 }
 
 /// An old resident body carried into the new head Doc.
@@ -667,7 +700,9 @@ const DataPieces = struct {
 
 /// The alternate as the vector records it, and the data fragments.
 fn dataPieces(arena: std.mem.Allocator, first_key: CacheKey, earliest_key: CacheKey, alt: http.Alternate, body: Body, opts: Options) !DataPieces {
-    if (body.len() == 0) return error.EmptyBody;
+    // An empty body is no fragment: the head Doc holds no data and is
+    // keyed with the earliest key (`f.allow_empty_doc`,
+    // `update_document_key`).
     const frags = try split(arena, body.len(), opts);
     const offsets = try arena.alloc(u64, if (frags.len == 0) 0 else frags.len - 1);
     var pos: u64 = 0;
@@ -1134,11 +1169,18 @@ test "a fragment over MAX_FRAG_SIZE is written in pieces" {
     try testing.expectEqual(0, (try split(a, max_frag_size, opts)).len);
 }
 
-test "an empty body is refused" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const k: CacheKey = .{ .hash_type = .md5 };
-    try testing.expectError(error.EmptyBody, plan(arena.allocator(), k, k, testAlternate(), "", .{}));
+test "an empty body is a head Doc with no data, keyed with the earliest key" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const p = try plan(t.arena.allocator(), t.first, UpdateTest.key(1), testAlternate(), "", .{});
+    try testing.expectEqual(1, p.pieces.len);
+    try testing.expect(p.pieces[0].head);
+    const h = UpdateTest.head(p);
+    try testing.expect(h.key.eql(&UpdateTest.key(1)));
+    try testing.expectEqual(0, h.total_len);
+    try testing.expectEqual(0, UpdateTest.headData(p).len);
+    try testing.expect(p.alternate.object_key.eql(&UpdateTest.key(1)));
+    try testing.expectEqual(0, p.alternate.object_size);
 }
 
 /// The cached object `p` leaves, as `planUpdate` takes it.
@@ -1383,7 +1425,52 @@ test "a header-only update of one alternate keeps another's resident body" {
     try testing.expect(keys[0].eql(&UpdateTest.key(1)) and keys[1].eql(&UpdateTest.key(2)));
 }
 
-test "a header-only update saying the body is empty is refused" {
+test "an empty body replacing an alternate keeps its object key" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    var buf: [8]CacheKey = undefined;
+    // s, then e (the resident body's entry moves), then e again: e's own
+    // resident (empty) body is neither copied nor moved, and the head
+    // holds no data, keyed with the write's earliest key.
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "hello", .{});
+    const p1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "", .{}, try existingFrom(a, p0, 100), null, .{});
+    try testing.expect(p1.update.?.moved);
+    try testing.expect(UpdateTest.head(p1).key.eql(&UpdateTest.key(2)));
+    const p = try planUpdate(a, t.first, UpdateTest.key(3), testAlternate(), "", .{}, try existingFrom(a, p1, 200), 1, .{});
+    try testing.expect(!p.update.?.moved and !p.update.?.rewritten);
+    try testing.expect(UpdateTest.head(p).key.eql(&UpdateTest.key(3)));
+    try testing.expectEqual(0, UpdateTest.headData(p).len);
+    var keys = try t.objectKeys(p, &buf);
+    try testing.expect(keys[0].eql(&UpdateTest.key(1)) and keys[1].eql(&UpdateTest.key(2)));
+    // e, then s (resident), then e again: s's body is copied into the
+    // head (`f.update && !total_len`), which keeps its key.
+    const q0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "", .{});
+    const q1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "hello", .{}, try existingFrom(a, q0, 100), null, .{});
+    const q = try planUpdate(a, t.first, UpdateTest.key(3), testAlternate(), "", .{}, try existingFrom(a, q1, 200), 0, .{});
+    try testing.expect(q.update.?.rewritten);
+    try testing.expect(UpdateTest.head(q).key.eql(&UpdateTest.key(2)));
+    try testing.expectEqualStrings("hello", UpdateTest.headData(q));
+    keys = try t.objectKeys(q, &buf);
+    try testing.expect(keys[0].eql(&UpdateTest.key(1)) and keys[1].eql(&UpdateTest.key(2)));
+}
+
+test "new headers for an empty alternate: its head keyed with the earliest key" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "hello", .{});
+    const p1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "", .{}, try existingFrom(a, p0, 100), null, .{});
+    const p = try planHeaderUpdate(a, t.first, UpdateTest.key(3), revalidated(&.{.{ .name = "Content-Length", .value = "0" }}), .{}, try existingFrom(a, p1, 200), 1, .{});
+    const u = p.update.?;
+    try testing.expect(!u.moved and !u.rewritten);
+    try testing.expect(UpdateTest.head(p).key.eql(&UpdateTest.key(3)));
+    try testing.expectEqual(0, UpdateTest.headData(p).len);
+    try testing.expect(p.alternate.object_key.eql(&UpdateTest.key(2)));
+    try testing.expectEqual(0, p.alternate.object_size);
+}
+
+test "a header-only update saying the body is empty is refused for an alternate with a body" {
     var t = try UpdateTest.init();
     defer t.arena.deinit();
     const a = t.arena.allocator();

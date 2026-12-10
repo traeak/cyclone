@@ -264,7 +264,6 @@ pub const Store = struct {
             try response.alternateForHead(arena, url_text, raw, request, now)
         else
             try response.alternateFor(arena, url_text, raw, request, now);
-        if (!headers_only and built.body.len == 0) return error.EmptyBody;
         return self.store(arena, key, built.alt, .{ .bytes = built.body }, headers_only, sel, now);
     }
 
@@ -283,7 +282,6 @@ pub const Store = struct {
         const key = url_mod.cacheKey(url_text, .md5, .{}) catch return error.BadUrl;
         const built = try response.alternateForHead(arena, url_text, head, request, now);
         if (built.content_length) |n| if (n != body_len) return error.LengthMismatch;
-        if (body_len == 0) return error.EmptyBody;
         if ((try insert.split(arena, body_len, self.opts.insert)).len == 0) {
             const body = try arena.alloc(u8, @intCast(body_len));
             source.readSliceAll(body) catch return error.BodyIncomplete;

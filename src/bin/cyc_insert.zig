@@ -80,8 +80,9 @@ const usage =
     \\  --earliest-key HEX  the first data fragment's key (default: random); only
     \\                      with one object, for comparing layouts with ATS's
     \\  --head-key HEX      with --headers-only: the key of a head Doc written as the
-    \\                      vector alone (the earliest key is the one after it); only
-    \\                      with one object, for comparing layouts with ATS's
+    \\                      vector alone (the earliest key is the one after it, or,
+    \\                      for an empty object, this one); only with one object,
+    \\                      for comparing layouts with ATS's
     \\  --dry-run           show what would be written; write nothing
     \\  --shm-prefix NAME   proxy.config.cache.shm.name_prefix, to look for ATS's
     \\                      shared-memory directories (default: ats)
@@ -120,6 +121,7 @@ pub fn main(init: std.process.Init) !void {
     var when: ?i64 = null;
     var response_time: ?i64 = null;
     var earliest: ?cyclone.CacheKey = null;
+    var head_key: ?cyclone.CacheKey = null;
     var opts: insert.Options = .{};
     var update: insert.UpdateOptions = .{};
     var req_fields: std.ArrayList(http.Field) = .empty;
@@ -160,14 +162,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--targeted-cache-control")) {
             try targeted.append(arena, it.value(arg));
         } else if (std.mem.eql(u8, arg, "--earliest-key")) {
-            if (earliest != null) cli.fatal("--earliest-key and --head-key: one or the other", .{});
+            if (earliest != null or head_key != null) cli.fatal("--earliest-key and --head-key: one or the other", .{});
             earliest = cyclone.CacheKey.parseHex(.md5, it.value(arg)) catch cli.fatal("--earliest-key: not a 32-digit hex key", .{});
         } else if (std.mem.eql(u8, arg, "--head-key")) {
-            if (earliest != null) cli.fatal("--earliest-key and --head-key: one or the other", .{});
-            const k = cyclone.CacheKey.parseHex(.md5, it.value(arg)) catch cli.fatal("--head-key: not a 32-digit hex key", .{});
-            // `update_document_key`: a vector written alone is keyed with
-            // the key before the write's earliest key.
-            earliest = k.next();
+            if (earliest != null or head_key != null) cli.fatal("--earliest-key and --head-key: one or the other", .{});
+            head_key = cyclone.CacheKey.parseHex(.md5, it.value(arg)) catch cli.fatal("--head-key: not a 32-digit hex key", .{});
         } else if (std.mem.eql(u8, arg, "--request-header")) {
             const text = it.value(arg);
             const colon = std.mem.indexOfScalar(u8, text, ':') orelse cli.fatal("--request-header: expected 'NAME: VALUE'", .{});
@@ -181,7 +180,7 @@ pub fn main(init: std.process.Init) !void {
     if (common.spans.items.len == 0) cli.fatal("no --span given\n\n{s}", .{usage});
     if (positional.items.len == 0 or positional.items.len % 2 != 0) cli.fatal("expected URL RESPONSE_FILE pairs\n\n{s}", .{usage});
     if (common.hash_type != .md5) cli.fatal("only MD5 cache keys are supported: the alternate layout of FIPS builds is unverified", .{});
-    if (earliest != null and positional.items.len != 2) cli.fatal("--earliest-key and --head-key need exactly one object", .{});
+    if ((earliest != null or head_key != null) and positional.items.len != 2) cli.fatal("--earliest-key and --head-key need exactly one object", .{});
     if (headers_only and replace) cli.fatal("--headers-only and --replace: an update needs the cached object", .{});
     opts.marshal.targeted_cache_control = targeted.items;
     // Only for the negative controls of tools/fixture/check-insert.sh.
@@ -212,11 +211,16 @@ pub fn main(init: std.process.Init) !void {
             error.BodyGiven => "--headers-only: bytes after the response head",
             else => @errorName(err),
         } });
-        if (!headers_only and alt.body.len == 0) cli.fatal("{s}: empty body: ATS does not cache an object without one", .{in.path});
         in.alt = alt.alt;
         if (response_time) |t| in.alt.response_received_time = t;
         in.body = alt.body;
-        in.earliest = earliest orelse insert.randomEarliestKey(io, in.key);
+        // `update_document_key`: a head Doc with no data is keyed with the
+        // key before the write's earliest key, unless the object is empty
+        // (`allow_empty_doc`), when it is keyed with the earliest key.
+        in.earliest = if (head_key) |k|
+            (if (insert.emptyObject(in.alt)) k else k.next())
+        else
+            earliest orelse insert.randomEarliestKey(io, in.key);
     }
 
     if (!dry_run) try cyclone.offline.checkSafe(arena, io, common.spans.items, shm_prefix, "inserting", "insertions");
@@ -253,7 +257,7 @@ pub fn main(init: std.process.Init) !void {
             error.BadVector => "the cached object's head Doc has no alternates that decode (ATS fails such a write)",
             error.NotCached => "not cached: new headers need the cached object (ATS fails such an update)",
             error.NoAlternate => "the stored request selects none of the cached alternates",
-            error.EmptyObject => "the headers say the body is empty (Content-Length 0, or 204): ATS writes that as an empty Doc, which is not ported",
+            error.EmptyObject => "new headers saying the body is empty (Content-Length 0, or 204) for an alternate that has one; ATS would empty it, which is not checked against ATS, so not done",
             error.RunTooLong => "more than the stripe holds less 20 MB in this run (ATS's recovery would clear the run's start)",
             error.PinnedInRange => "a pinned object is in the space this would overwrite; ATS would evacuate it, and this does not",
             error.WouldOverwriteCopyInUse => "the stripe's next sync would overwrite the directory copy in use",

@@ -221,8 +221,10 @@ under its own key. The head given is the merged one; merging the 304 into
 the cached response is the caller's, as it is ATS's transaction's. The
 answer is 200 with the same fields as a `PUT`'s; 404 when the URL is not
 cached or no alternate is selected; 409 for headers that say the body is
-empty (Content-Length 0, or a 204), which ATS writes as an empty Doc
-instead.
+empty (Content-Length 0, or a 204) for an alternate that has one (ATS
+would empty it; no check reaches that). An empty response (Content-Length
+0) is stored with a `PUT` like any other, as ATS caches it: a head Doc
+with no data (docs/format.md, "Empty objects").
 
 ```
 curl -X DELETE 'http://127.0.0.1:8090/v1/object?url=http%3A%2F%2Fexample.com%2Fa.js'
