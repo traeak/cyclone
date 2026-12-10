@@ -374,6 +374,50 @@ pub const Service = struct {
 
         const res = try arena.create(report.ObjectResult);
         res.* = try report.readObject(arena, svc.cache, key, req.target, svc.query(req, range));
+        const dropped = try svc.rewriteVector(arena, req, key, range, res);
+        const resp = try svc.bodyRead(arena, req, key, range, res);
+        if (dropped.len == 0) return resp;
+        // The alternates dropped, as ATS's read drops them.
+        var list: std.ArrayList(u8) = .empty;
+        for (dropped, 0..) |d, i| try list.print(arena, "{s}{d}", .{ if (i == 0) "" else ",", d });
+        const fields = try arena.alloc(Field, resp.fields.len + 1);
+        @memcpy(fields[0..resp.fields.len], resp.fields);
+        fields[resp.fields.len] = .{ .name = "X-Cyclone-Dropped", .value = list.items };
+        var out = resp;
+        out.fields = fields;
+        return out;
+    }
+
+    /// With a store, for a read that selects (no `alt`): while the
+    /// alternate selected has lost its earliest fragment, what ATS's read
+    /// does (`Store.readRewrite`): the alternate dropped from the vector,
+    /// then the read from the start, which selects again. Returns the
+    /// alternates dropped, by the index each had then.
+    fn rewriteVector(svc: *Service, arena: std.mem.Allocator, req: Request, key: *const CacheKey, range: ?object.RangeSpec, res: *report.ObjectResult) ![]const usize {
+        const st = svc.store orelse return &.{};
+        if (req.alt != null) return &.{};
+        var dropped: std.ArrayList(usize) = .empty;
+        while (res.outcome == .read and earliestMissing(res.chain.?) and dropped.items.len < 64) {
+            const q = svc.query(req, range);
+            const done = st.readRewrite(arena, key.*, req.fields, q.select_config, q.now, res.report.selected orelse break) catch |err| {
+                std.debug.print("cyclone-d: {s}: the vector rewrite failed: {s}\n", .{ req.target, @errorName(err) });
+                break;
+            } orelse break;
+            try dropped.append(arena, done.dropped);
+            res.* = try report.readObject(arena, svc.cache, key, req.target, q);
+        }
+        return dropped.items;
+    }
+
+    /// The probe for the alternate's earliest fragment found nothing
+    /// (ATS's `openReadStartEarliest`), as opposed to a later fragment.
+    fn earliestMissing(c: object.Chain) bool {
+        if (c.fragments.len == 0) return false;
+        const f = c.fragments[0];
+        return f.index == 0 and f.offset == null and !f.in_head;
+    }
+
+    fn bodyRead(svc: *Service, arena: std.mem.Allocator, req: Request, key: *const CacheKey, range: ?object.RangeSpec, res: *report.ObjectResult) !Response {
         switch (res.outcome) {
             .read, .unsatisfiable => {},
             .miss => return jsonErrorCache(arena, 404, "miss", &res.report),

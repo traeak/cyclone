@@ -32,6 +32,9 @@ const usage =
     \\
     \\KEY is a cache key in hex; U a cache-key URL, percent-encoded. Without alt,
     \\the alternate is chosen as ATS would for the request's own header fields.
+    \\With --writable, a body read so chosen whose alternate has lost its first
+    \\data fragment drops it from the object's vector, as ATS's read does, and
+    \\chooses again (X-Cyclone-Dropped).
     \\
     \\options:
     \\

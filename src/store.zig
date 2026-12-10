@@ -421,6 +421,59 @@ pub const Store = struct {
         return r;
     }
 
+    /// A read's vector rewrite done (`readRewrite`).
+    pub const ReadRewritten = struct {
+        /// The alternate dropped, by its old index, and how many are left.
+        dropped: usize,
+        left: usize,
+        /// None left: the head entry removed, nothing written.
+        head_removed: bool,
+        /// The old head's entry copied to its own key.
+        moved: bool,
+    };
+
+    /// What ATS's read of `key`'s object does when the alternate a GET
+    /// with `request` selects, `selected` (as the read chose it), has lost
+    /// its earliest fragment (`insert.planReadRewrite`,
+    /// `openReadStartEarliest`): the alternate dropped from the vector and
+    /// the rest written in a new head Doc, or the head's entry removed
+    /// with none left. Null when nothing is done: a store of the key is
+    /// under way (ATS's `open_write` fails, and the read just misses), or
+    /// the alternate selected now differs or is whole. Under the stripe's
+    /// lock from planning to filing, as `deleteAlternate`.
+    pub fn readRewrite(self: *Store, arena: std.mem.Allocator, key: CacheKey, request: []const http.Field, sel: @import("select.zig").Config, now: i64, selected: usize) !?ReadRewritten {
+        const head_key = insert.randomHeadKey(self.io, key);
+        const ref = self.cache.home(&key);
+        const s = try self.cache.stripe(ref.span_index, ref.block_index);
+        const o = self.owned.get(s) orelse return error.NotOwned;
+        self.lockControl(o, false);
+        defer self.unlockControl(o, false);
+        self.lockStripe(o);
+        defer self.unlockStripe(o);
+        if (o.failure(self.io) != null) return error.StripeFailed;
+        if (o.writing.contains(keyId(key))) return null;
+        const probe = try self.cache.probe(arena, s, &key);
+        if (probe.chain_error != null) return error.CorruptChain;
+        const so: insert.StoreOptions = .{ .update = self.opts.update, .select = sel, .now = now };
+        const r = insert.planReadRewriteSelected(arena, self.cache, s, probe, key, head_key, request, self.opts.insert, so) catch |err| switch (err) {
+            error.NotCached, error.NoAlternate => return null,
+            else => return err,
+        };
+        if (r.selected != selected) return null;
+        const plan = r.plan orelse return null;
+        const u = plan.update.?;
+        const done: ReadRewritten = .{ .dropped = r.selected, .left = u.count, .head_removed = plan.remove_head != null, .moved = u.moved };
+        if (plan.remove_head) |e| {
+            const g = s.geometry;
+            o.live.lock.lockUncancelable(self.io);
+            defer o.live.lock.unlock(self.io);
+            _ = try o.live.dir.remove(@import("format/dir.zig").Slot.of(&key, g.segments, g.buckets), e.offset());
+            return done;
+        }
+        _ = try self.writePlan(o, plan.pieces);
+        return done;
+    }
+
     /// Removes `key`'s object, as ATS's `Cache::remove` does
     /// (`delete.removeHeads`): its head entries leave the live directory
     /// under the stripe's lock, so a reader either finds the object or

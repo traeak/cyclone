@@ -37,6 +37,17 @@ const usage =
     \\request that selects no alternate. Output then:
     \\  KEY  STRIPE  alternate I deleted: N left[, ...]|... URL
     \\
+    \\With --read, each input is a cache-key URL, and what ATS's read of it
+    \\does when the alternate the request selects has lost its first data
+    \\fragment is done: the alternate leaves the vector, and a new head Doc
+    \\with the rest is written (openReadStartEarliest's \"rewrite the
+    \\vector\"). Nothing is evicted and no body copied into it; when the old
+    \\head Doc's total_len is above 0, its entry is copied to its own key.
+    \\Dropping the last one removes the head entry and writes nothing. ATS
+    \\then selects again from what is left, and reads from the start, which
+    \\may drop another: run it again for that. Output then:
+    \\  KEY  STRIPE  alternate I dropped: N left[, ...]|alternate I whole: nothing written|... URL
+    \\
     \\options:
     \\
 ++ cli.Common.help ++
@@ -45,16 +56,18 @@ const usage =
     \\  --shm-prefix NAME   proxy.config.cache.shm.name_prefix, to look for ATS's
     \\                      shared-memory directories (default: ats)
     \\  --alternate         delete one alternate (see above)
+    \\  --read              drop the alternate a read finds without its first
+    \\                      fragment (see above)
     \\  --request-header 'NAME: VALUE'
-    \\                      with --alternate: a field of the request that selects
-    \\                      it (repeatable)
-    \\  --time T            with --alternate: the time (Unix seconds) selection
-    \\                      ages alternates at (default: now)
+    \\                      with --alternate or --read: a field of the request
+    \\                      that selects it (repeatable)
+    \\  --time T            with --alternate or --read: the time (Unix seconds)
+    \\                      selection ages alternates at (default: now)
     \\  --max-alts N        proxy.config.cache.limits.http.max_alts (default 5)
     \\  --alt-rewrite-max-size N
     \\                      proxy.config.cache.alt_rewrite_max_size (default 4096)
-    \\  --head-key KEY      with --alternate and one URL: the new head Doc's key
-    \\                      (default: random, as ATS's)
+    \\  --head-key KEY      with --alternate or --read and one URL: the new head
+    \\                      Doc's key (default: random, as ATS's)
     \\
     \\Exit status: 0 when every input was handled (removed or not found), 1 when
     \\any failed, 2 on a usage error or when nothing could be written.
@@ -76,7 +89,8 @@ pub fn main(init: std.process.Init) !void {
     var req_fields: std.ArrayList(http.Field) = .empty;
     var when: ?i64 = null;
     var update: insert.UpdateOptions = .{};
-    var earliest: ?cyclone.CacheKey = null;
+    var read = false;
+    var head_key: ?cyclone.CacheKey = null;
 
     var it: cli.ArgIterator = .init(args);
     var from_stdin = false;
@@ -94,6 +108,8 @@ pub fn main(init: std.process.Init) !void {
             shm_prefix = it.value(arg);
         } else if (std.mem.eql(u8, arg, "--alternate")) {
             alternate = true;
+        } else if (std.mem.eql(u8, arg, "--read")) {
+            read = true;
         } else if (std.mem.eql(u8, arg, "--request-header")) {
             const text = it.value(arg);
             const colon = std.mem.indexOfScalar(u8, text, ':') orelse cli.fatal("--request-header: expected 'NAME: VALUE'", .{});
@@ -105,10 +121,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--alt-rewrite-max-size")) {
             update.alt_rewrite_max_size = std.fmt.parseInt(u32, it.value(arg), 10) catch cli.fatal("--alt-rewrite-max-size: not a number", .{});
         } else if (std.mem.eql(u8, arg, "--head-key")) {
-            const k = cyclone.CacheKey.parseHex(.md5, it.value(arg)) catch cli.fatal("--head-key: not a 32-digit hex key", .{});
-            // `update_document_key`: a vector written alone is keyed with
-            // the key before the write's earliest key.
-            earliest = k.next();
+            head_key = cyclone.CacheKey.parseHex(.md5, it.value(arg)) catch cli.fatal("--head-key: not a 32-digit hex key", .{});
         } else if (std.mem.eql(u8, arg, "-")) {
             from_stdin = true;
         } else if (std.mem.startsWith(u8, arg, "--")) {
@@ -128,10 +141,11 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (!alternate and (req_fields.items.len != 0 or when != null or earliest != null))
-        cli.fatal("--request-header, --time and --head-key are for --alternate", .{});
-    if (earliest != null and (from_stdin or inputs.items.len != 1)) cli.fatal("--head-key needs exactly one URL", .{});
-    if (alternate and common.hash_type != .md5) cli.fatal("--alternate: only MD5 cache keys are supported", .{});
+    if (alternate and read) cli.fatal("--alternate and --read: give one", .{});
+    if (!alternate and !read and (req_fields.items.len != 0 or when != null or head_key != null))
+        cli.fatal("--request-header, --time and --head-key are for --alternate and --read", .{});
+    if (head_key != null and (from_stdin or inputs.items.len != 1)) cli.fatal("--head-key needs exactly one URL", .{});
+    if ((alternate or read) and common.hash_type != .md5) cli.fatal("--alternate, --read: only MD5 cache keys are supported", .{});
 
     var out_buf: [8192]u8 = undefined;
     var out_file: Io.File.Writer = .init(.stdout(), io, &out_buf);
@@ -156,7 +170,7 @@ pub fn main(init: std.process.Init) !void {
     var deleter: cyclone.delete.Deleter = .{ .gpa = gpa, .io = io, .cache = &cache };
     defer deleter.deinit();
 
-    if (alternate) {
+    if (alternate or read) {
         var fault: insert.Fault = .none;
         // Only for the negative controls of tools/fixture/check-revalidate.sh.
         if (init.environ_map.get("CYCLONE_INSERT_FAULT")) |f| {
@@ -164,7 +178,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("cyc: warning: CYCLONE_INSERT_FAULT={s}: writing a broken cache on purpose\n", .{f});
         }
         const so: insert.StoreOptions = .{ .update = update, .now = when orelse Io.Clock.real.now(io).toSeconds() };
-        const failed = try deleteAlternates(gpa, io, arena, &cache, &deleter, spans, inputs.items, req_fields.items, earliest, .{ .fault = fault }, so, dry_run, out);
+        const failed = try deleteAlternates(gpa, io, arena, &cache, &deleter, spans, inputs.items, req_fields.items, head_key, read, .{ .fault = fault }, so, dry_run, out);
         try out.flush();
         if (failed) std.process.exit(1);
         return;
@@ -231,18 +245,23 @@ pub fn main(init: std.process.Init) !void {
 /// `--alternate`: every URL's alternate planned first (a refusal changes
 /// nothing), then the head entries removed and the new heads written, then
 /// the directories. Returns whether any URL was refused.
-fn deleteAlternates(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.delete.Deleter, spans: []const cyclone.Span, urls: []const []const u8, extra: []const http.Field, head_earliest: ?cyclone.CacheKey, opts: insert.Options, so: insert.StoreOptions, dry_run: bool, out: *Io.Writer) !bool {
+/// --alternate, or with `read` --read.
+fn deleteAlternates(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.delete.Deleter, spans: []const cyclone.Span, urls: []const []const u8, extra: []const http.Field, head_key: ?cyclone.CacheKey, read: bool, opts: insert.Options, so: insert.StoreOptions, dry_run: bool, out: *Io.Writer) !bool {
     var writer: insert.Writer = .{ .gpa = gpa, .io = io, .opts = opts };
     defer writer.deinit();
-    const Planned = struct { key: cyclone.CacheKey, stripe: *cyclone.Stripe, plan: ?insert.Plan, refused: ?[]const u8 };
+    const Planned = struct { key: cyclone.CacheKey, stripe: *cyclone.Stripe, plan: ?insert.Plan, selected: usize, refused: ?[]const u8 };
     const planned = try arena.alloc(Planned, urls.len);
     for (urls, planned, 0..) |text, *p, i| {
         const key = cyclone.url.cacheKey(text, .md5, .{}) catch cli.fatal("{s}: not a URL that parses", .{text});
         for (planned[0..i]) |prev| if (prev.key.eql(&key)) cli.fatal("{s}: given twice", .{text});
         const ref = cache.home(&key);
         const s = try cache.stripe(ref.span_index, ref.block_index);
-        p.* = .{ .key = key, .stripe = s, .plan = null, .refused = null };
-        p.refused = planOne(arena, cache, deleter, &writer, s, key, text, extra, head_earliest orelse insert.randomEarliestKey(io, key), opts, so, p) catch |err| switch (err) {
+        p.* = .{ .key = key, .stripe = s, .plan = null, .selected = 0, .refused = null };
+        // `update_document_key`: a vector written alone after a write is
+        // keyed with the key before the write's earliest key; after a read,
+        // at random.
+        const hk = head_key orelse if (read) insert.randomHeadKey(io, key) else insert.randomEarliestKey(io, key).prev();
+        p.refused = planOne(arena, cache, deleter, &writer, s, key, text, extra, hk, read, opts, so, p) catch |err| switch (err) {
             error.NotCached => "not cached",
             error.NoAlternate => "the request selects none of the cached alternates",
             error.BadVector => "the cached object's head Doc has no alternates that decode (ATS fails such a write)",
@@ -262,12 +281,16 @@ fn deleteAlternates(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, ca
             try out.print("refused: {s}\t{s}\n", .{ why, text });
             continue;
         }
-        const plan = p.plan.?;
+        const plan = p.plan orelse {
+            try out.print("alternate {d} whole: nothing written\t{s}\n", .{ p.selected, text });
+            continue;
+        };
         const u = plan.update.?;
-        try out.print("alternate {d} {s}: {d} left", .{ u.replaced.?, if (dry_run) "would be deleted" else "deleted", u.count });
+        const verb = if (read) (if (dry_run) "would be dropped" else "dropped") else if (dry_run) "would be deleted" else "deleted";
+        try out.print("alternate {d} {s}: {d} left", .{ u.replaced.?, verb, u.count });
         if (plan.remove_head != null) try out.writeAll(", head entry removed");
         if (u.evicted) try out.writeAll(" (alternate 0 evicted)");
-        if (u.moved) try out.writeAll(", resident body refiled");
+        if (u.moved) try out.writeAll(if (read) ", old head refiled" else ", resident body refiled");
         if (u.rewritten) try out.writeAll(", resident body rewritten");
         try out.print("\t{s}\n", .{text});
     }
@@ -306,12 +329,20 @@ fn deleteAlternates(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, ca
     return failed;
 }
 
-fn planOne(arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.delete.Deleter, writer: *insert.Writer, s: *cyclone.Stripe, key: cyclone.CacheKey, text: []const u8, extra: []const http.Field, earliest: cyclone.CacheKey, opts: insert.Options, so: insert.StoreOptions, p: anytype) !?[]const u8 {
+fn planOne(arena: std.mem.Allocator, cache: *cyclone.Cache, deleter: *cyclone.delete.Deleter, writer: *insert.Writer, s: *cyclone.Stripe, key: cyclone.CacheKey, text: []const u8, extra: []const http.Field, head_key: cyclone.CacheKey, read: bool, opts: insert.Options, so: insert.StoreOptions, p: anytype) !?[]const u8 {
     if (s.chosen == null) return error.NoUsableDirectory;
     const probe = try cache.probe(arena, s, &key);
     if (probe.chain_error != null) return error.CorruptChain;
     const request = try cyclone.response.requestFields(arena, text, extra);
-    const plan = try insert.planAltDeleteSelected(arena, cache, s, probe, key, earliest, request, opts, so);
+    if (read) {
+        const r = try insert.planReadRewriteSelected(arena, cache, s, probe, key, head_key, request, opts, so);
+        p.selected = r.selected;
+        const plan = r.plan orelse return null;
+        if (plan.pieces.len != 0) try writer.reserve(s, try deleter.directory(s), plan.pieces);
+        p.plan = plan;
+        return null;
+    }
+    const plan = try insert.planAltDeleteSelected(arena, cache, s, probe, key, head_key.next(), request, opts, so);
     if (plan.pieces.len != 0) try writer.reserve(s, try deleter.directory(s), plan.pieces);
     p.plan = plan;
     return null;

@@ -358,6 +358,30 @@ pub const Directory = struct {
         return false;
     }
 
+    /// `Directory::overwrite` with `must_overwrite` (its default, as
+    /// `openReadVecWrite` calls it): `to_part` over the entry for `slot`
+    /// that matches `old`, and nothing when there is none. Returns whether
+    /// one was.
+    pub fn overwriteOnly(self: *Directory, slot: Slot, to_part: Dir, old: Dir) error{CorruptChain}!bool {
+        const s = slot.segment;
+        const b: u16 = @intCast(slot.bucket * dir_fmt.depth);
+        if (self.entry(s, b).isEmpty()) return false;
+        var e: u16 = b;
+        var steps: u64 = 0;
+        while (true) {
+            steps += 1;
+            if (steps > self.maxBucketDepth() or e >= self.segmentEntries()) return error.CorruptChain;
+            const d = self.entry(s, e);
+            if (d.tag() == slot.tag and d.offset() == old.offset() and d.phase() == old.phase()) {
+                self.fill(slot, e, to_part);
+                self.overwritten += 1;
+                return true;
+            }
+            if (d.next() == 0) return false;
+            e = d.next();
+        }
+    }
+
     /// `dir_assign_data` and `dir_set_tag`: `to_part` into entry `e`, which
     /// keeps its own `next`.
     fn fill(self: *Directory, slot: Slot, e: u16, to_part: Dir) void {
@@ -926,5 +950,24 @@ test "overwrite replaces the entry with the old offset and phase, in its place" 
     // Not there (other phase): filed at the tail, as insert does.
     try testing.expect(!try d.overwrite(slot, headAt(500), other));
     try testing.expectEqualSlices(u64, &.{ 100, 400, 300, 500 }, chainOffsets(&d, 1, &buf));
+    try testing.expectEqual(1, d.overwritten);
+}
+
+test "overwriteOnly replaces the entry as overwrite does, and files nothing when it is gone" {
+    var raw: [3 * 8192 + 16 * 10]u8 = undefined;
+    var d = testDirectory(&raw);
+    const slot: Slot = .{ .segment = 0, .bucket = 1, .tag = 9 };
+    try d.insert(slot, headAt(100));
+    try d.insert(slot, headAt(200));
+    var buf: [16]u64 = undefined;
+    try testing.expect(try d.overwriteOnly(slot, headAt(400), headAt(200)));
+    try testing.expectEqualSlices(u64, &.{ 100, 400 }, chainOffsets(&d, 1, &buf));
+    var other = headAt(100);
+    other.setPhase(1);
+    // `must_overwrite`: not there, so not filed (overwrite would insert it).
+    try testing.expect(!try d.overwriteOnly(slot, headAt(500), other));
+    try testing.expect(!try d.overwriteOnly(.{ .segment = 0, .bucket = 2, .tag = 9 }, headAt(500), headAt(100)));
+    try testing.expectEqualSlices(u64, &.{ 100, 400 }, chainOffsets(&d, 1, &buf));
+    try testing.expectEqual(0, chainOffsets(&d, 2, &buf).len);
     try testing.expectEqual(1, d.overwritten);
 }

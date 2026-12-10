@@ -865,6 +865,79 @@ and a delete during an upload of the URL is 409. Negative controls: the
 whole object removed instead, no moved entry, and the deleted
 alternate's resident body kept: each differs from ATS.
 
+### A read that finds no first fragment
+
+ATS's read of an alternate whose body is not in the head Doc reads its
+first data fragment before answering (`openReadStartHead` goes to
+`openReadStartEarliest`). When no entry for that fragment's key passes
+`dir_agg_valid` (gone; overwritten, the write position past it; or less
+than `AGG_SIZE`, 4 MB, ahead of `agg_pos`, where a running ATS's next
+writes go), the read "rewrites the vector", unless another writer has
+the object (`open_write` fails, and the read just misses):
+
+- **The vector.** The alternate the read selected is removed, by its
+  index. If none is left, the head's entry is removed and nothing
+  written; the read misses.
+- **No `updateVector`.** The head Doc is written straight away
+  (`do_write_call`, then `openReadVecWrite`): nothing is evicted at
+  `max_alts`, and no resident body is copied into the new head
+  (`write_len` 0). Its `total_len` is 0, and its key is random:
+  `earliest_key` is cleared, so `update_document_key` draws one whose
+  tag differs from `first_key`'s.
+- **The old head's entry** is copied to the old head Doc's own key
+  (`move_resident_alt`) when that Doc's `total_len` is above 0, the test
+  here, where a writer tests `single_fragment()`. So it is copied for a
+  head holding a resident body, and also for a vector-only head written
+  with a fragmented alternate, whose `total_len` is that alternate's
+  size: an entry under a key no alternate has, pointing at a Doc with no
+  body. It is not copied for a head left by a header-only update
+  (`total_len` 0). The entry copied is the read's `dir`: the last one the
+  probe for the first fragment returned, or the head's when it returned
+  none; and it is filed without the validity check a writer makes. The
+  probe returns a tag collision, and the fragment's own entry when it is
+  within the 4 MB ahead of `agg_pos`: the old head's key then points at
+  that fragment, so the alternate refiled there is lost too.
+- **Filing.** The new head goes over the old one only if that entry is
+  still there (`overwrite` with `must_overwrite`); a writer would insert
+  it anyway.
+- **Then** ATS selects again from what is left (`SelectFromAlternates`)
+  and, if one fits, reads from the start, which may rewrite the vector
+  again; if none fits, the read misses (`ECACHE_ALT_MISS`).
+
+`cyc-delete --read` does this offline for the alternate a GET with the
+given request fields selects (`planReadRewrite` in `src/insert.zig`; one
+rewrite per run, nothing when the alternate has its first fragment), and
+`cyclone-d --writable` on a `body` read that chooses its alternate,
+again until one is whole or none fits. Not ported: the removal of an
+entry whose Doc does not have `DOC_MAGIC` (ATS's read removes it, then
+probes again); the rewrite on a read whose range is unsatisfiable
+(cyclone answers 416 without probing); and the rewrite's place at the
+front of ATS's aggregation queue (`f.evac_vector`), which only orders
+Docs of writes in flight at once.
+
+Verified by check 22 against ATS master. `cyc-insert` laps the stripe
+until a 16 MB alternate's first fragment is lost to a read while the head
+and the other alternates' first fragments are not: the write position
+past the fragment, or (two more cases) short of it by less than the 8 MB
+ATS's startup recovery clears past the write position. ATS reads it
+(only-if-cached: 504 after the rewrite) on one copy and `cyc-delete
+--read` rewrites the other with ATS's head key, and the object, its
+entries and the directory copy are ATS's in six cases: a resident body
+in the head (refiled), a vector-only head with a fragmented alternate's
+`total_len` (refiled all the same), each both ways; a head after a
+header-only update (nothing refiled); and the last alternate (the head
+entry removed). ATS serves cyclone's copies as its own. `cyclone-d`'s GET of the lapped
+copy drops the alternate (`X-Cyclone-Dropped`) and misses, the rest read
+back live and served by ATS; during an upload of the URL it drops
+nothing. Negative controls: no refiled entry (`no_move`), and refiling
+by `single_fragment()` (`read_move_single`): each differs from ATS. Two
+paths have no fixture case. The fragment's own entry refiled (the
+fragment within 4 MB ahead of `agg_pos`) arises only in a running
+process: across a restart, recovery has cleared that entry. And the
+selection again that serves another alternate after a rewrite needs two
+alternates one request fits, where with `Vary` a stored request must
+match exactly.
+
 ## Alternates (`HTTPInfo`)
 
 An HTTP head Doc's header (`hlen` bytes) is a `CacheHTTPInfoVector`: one

@@ -12,8 +12,10 @@ in; docs/format.md is the on-disk format with ATS source references.
   on. Only two things write: `dir_edit.zig` writes directory copies, the
   way ATS's own sync writes them, and `insert.zig` writes Docs past a
   stripe's `write_pos`, the way ATS's aggregation writes do, wrapping as
-  `agg_wrap` does. Everything else opens spans read-only and must stay
-  that way. A new kind of write needs the same standard: ATS itself
+  `agg_wrap` does. In `cyclone-d --writable` a GET can write too: a read
+  that finds no first fragment rewrites the vector, as ATS's does
+  (`Store.readRewrite`); `object` reads and reads with `alt` never write.
+  Everything else opens spans read-only and must stay that way. A new kind of write needs the same standard: ATS itself
   started on cyclone's output must accept it (see `check-delete.sh`,
   `check-insert.sh`, `check-store.sh`), with a negative control showing the
   check would fail without the change.
@@ -81,7 +83,7 @@ without `tests/fixtures/wrapped` checks 15 to 22 are.
 | `src/object.zig` | head, alternates, fragment chain, `BodyReader`, ranges |
 | `src/select.zig`, `src/conditional.zig` | ATS's alternate selection and conditional requests |
 | `src/dir_edit.zig`, `src/delete.zig`, `src/guard.zig`, `src/offline.zig` | changing directories (ATS's insert, remove and sync), deleting objects, the checks before writing and the directory write-back shared by the writing tools |
-| `src/insert.zig` | writing objects: ATS's fragment split and Doc keys, aggregation writes at `write_pos`; a new alternate for a cached object (`planStore`, ATS's `updateVector`); new headers after a 304 (`planHeaders`); one alternate deleted (`planAltDelete`) |
+| `src/insert.zig` | writing objects: ATS's fragment split and Doc keys, aggregation writes at `write_pos`; a new alternate for a cached object (`planStore`, ATS's `updateVector`); new headers after a 304 (`planHeaders`); one alternate deleted (`planAltDelete`); the vector rewritten by a read that finds no first fragment (`planReadRewrite`) |
 | `src/store.zig`, `src/response.zig` | `cyclone-d --writable`: recovery at start, stores (`PUT`), syncs, the stripe locks; saved responses as alternates (shared with `cyc-insert`) |
 | `src/recover.zig` | ATS's startup recovery (`handle_recover_from_data`): what it clears; `--recover` applies it in memory |
 | `src/report.zig` | the JSON reports, shared by the tools and `cyclone-d` |

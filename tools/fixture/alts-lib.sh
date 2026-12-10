@@ -33,7 +33,7 @@ job() { # NAME CMD...
     "$@"
     case " ${KEEP_COPIES:-} " in
       *" $job_name "*) ;;
-      *) if [ -z "${KEEP:-}" ]; then rm -rf "$tmp/$job_name.pre" "$tmp/$job_name.ats" "$tmp/$job_name.cyc"; fi ;;
+      *) if [ -z "${KEEP:-}" ]; then rm -rf "$tmp/$job_name.pre" "$tmp/$job_name.ats" "$tmp/$job_name.cyc" "$tmp/$job_name.lap"; fi ;;
     esac
     echo "$problems" > "$tmp/$job_name.count"
   ) > "$tmp/$job_name.job" 2>&1 &

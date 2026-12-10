@@ -101,6 +101,10 @@ pub const Fault = enum {
     /// An alternate delete keeps the old head's resident body even when it
     /// is the deleted alternate's own (`move_resident_alt` not cleared).
     keep_deleted_resident,
+    /// A vector rewritten by a read refiles the old head's body by the
+    /// writer's test (`single_fragment()`), not the read's (`total_len >
+    /// 0`).
+    read_move_single,
 };
 
 /// `EVACUATION_SIZE` (PreservationTable.h): what ATS evacuates ahead of a
@@ -171,6 +175,12 @@ pub const HeadUpdate = struct {
     /// The old head's resident alternate, filed under its own key at the
     /// old head (`single_doc_key`, `single_doc_dir`) if still valid then.
     moved: ?CacheKey,
+    /// For a vector rewritten by a read (`openReadVecWrite`, see
+    /// `planReadRewrite`): the entry the moved one copies
+    /// (`od->single_doc_dir`). There the new head is filed only over the
+    /// old one (`overwrite` with `must_overwrite`), and the moved entry
+    /// without the validity check a writer makes.
+    read: ?dir_fmt.Dir = null,
 };
 
 pub const Plan = struct {
@@ -501,6 +511,97 @@ pub fn planAltDelete(arena: std.mem.Allocator, first_key: CacheKey, earliest_key
     const pieces = try arena.alloc(Piece, 1);
     pieces[0] = head;
     return .{ .pieces = pieces, .alternate = old, .update = result };
+}
+
+/// What a read does when the alternate it selected has lost its earliest
+/// fragment (`CacheVC::openReadStartEarliest`, CacheRead.cc: the probe
+/// for it finds nothing): "rewrite the vector", unless another writer has
+/// the object (`open_write` fails; the read just misses). The alternate
+/// is removed from the vector by its index (`write_vector->remove`); with
+/// none left, the head's entry is removed (`directory.remove(&first_key,
+/// ..., &first_dir)`) and nothing written. Otherwise a head Doc with the
+/// rest is written (`openReadVecWrite`): not through `updateVector`, so
+/// nothing is evicted at `max_alts` and no resident body is copied into
+/// it (`write_len` 0); its key is random (`earliest_key` cleared:
+/// `update_document_key`), `head_key` here. When the old head Doc's
+/// `total_len` is above 0 (not `single_fragment()`, as a writer tests),
+/// its entry is copied to the old head Doc's key (`move_resident_alt`) from
+/// `single_doc_dir`: the read's `dir`, which is the last entry the
+/// earliest probe returned, or the head's. So a vector-only head of a
+/// fragmented alternate, whose `total_len` is that alternate's size, gets
+/// an entry under its own key too. ATS then selects again from what is
+/// left (`SelectFromAlternates`) and reads from the start, which may
+/// rewrite the vector again.
+pub fn planReadRewrite(arena: std.mem.Allocator, first_key: CacheKey, head_key: CacheKey, opts: Options, existing: Existing, target: usize, single_doc_dir: dir_fmt.Dir) !Plan {
+    const old = existing.alternates[target];
+    var alts: std.ArrayList(http.Alternate) = .empty;
+    try alts.appendSlice(arena, existing.alternates);
+    _ = alts.orderedRemove(target);
+    var result: UpdateResult = .{ .index = target, .count = alts.items.len, .replaced = target, .evicted = false, .moved = false, .rewritten = false };
+    if (alts.items.len == 0) {
+        return .{ .pieces = &.{}, .alternate = old, .update = result, .remove_head = existing.entry };
+    }
+    const move_resident = if (opts.fault == .read_move_single) existing.doc.singleFragment() else existing.doc.total_len > 0;
+    result.moved = move_resident;
+    const vector = try marshal.encodeVector(arena, alts.items, opts.marshal);
+    // headPiece writes a vector-only head under the key before the earliest.
+    var head = try headPiece(arena, first_key, head_key.next(), vector, .{ .bytes = &.{} }, false, null);
+    head.update = .{ .old = existing.entry, .moved = if (move_resident) existing.doc.key else null, .read = single_doc_dir };
+    const pieces = try arena.alloc(Piece, 1);
+    pieces[0] = head;
+    return .{ .pieces = pieces, .alternate = old, .update = result };
+}
+
+/// The alternate a read selects (`planReadRewriteSelected`), and the
+/// vector rewrite it makes, if any.
+pub const ReadRewrite = struct {
+    selected: usize,
+    /// Null when the selected alternate has its earliest fragment.
+    plan: ?Plan,
+};
+
+/// The vector rewrite a GET with `request` makes of the object `probe`
+/// found in `s` (`planReadRewrite`); none when the alternate it selects
+/// has its earliest fragment: the body rides in the head Doc (`key ==
+/// doc->key`), the object is empty, or the earliest probe finds a Doc for
+/// it that ATS trusts (`dir_agg_valid`); and none when its Content-Length
+/// is not its size, which fails the read before it gets that far
+/// (`openReadStartHead`, `ECACHE_BAD_META_DATA`). Refused as
+/// `planHeaders` is: `error.NotCached`, `error.NoAlternate`,
+/// `error.BadVector`.
+pub fn planReadRewriteSelected(arena: std.mem.Allocator, cache: *Cache, s: *Stripe, probe: cache_mod.Probe, first_key: CacheKey, head_key: CacheKey, request: []const http.Field, opts: Options, so: StoreOptions) !ReadRewrite {
+    const fields = try select.normalizeAcceptEncoding(arena, request, so.select.normalize_ae);
+    const existing = (try existingFor(arena, cache, s, probe)) orelse return error.NotCached;
+    const chosen = try select.select(arena, so.select, fields, existing.alternates, so.now);
+    const target = chosen.index orelse return error.NoAlternate;
+    const a = existing.alternates[target];
+    if (a.object_key.eql(&existing.doc.key) or a.object_size == 0) return .{ .selected = target, .plan = null };
+    if (a.response) |r| if (r.get("Content-Length")) |cl| {
+        const n = std.fmt.parseInt(u64, std.mem.trim(u8, cl, " \t"), 10) catch null;
+        if (n == null or n.? != @as(u64, @intCast(a.object_size))) return .{ .selected = target, .plan = null };
+    };
+    const ep = try cache.probe(arena, s, &a.object_key);
+    if (ep.hit(.earliest) != null) return .{ .selected = target, .plan = null };
+    // `dir`: each entry `Directory::probe` returns (valid, the tag
+    // matching) is assigned to it before its Doc is found wanting: a tag
+    // collision, or the fragment itself when ATS's write window covers it
+    // (`dir_valid` but not `dir_agg_valid`). When none is, the head's.
+    var sdd = existing.entry;
+    for (ep.candidates) |c| if (c.valid) {
+        sdd = c.dir;
+    };
+    return .{ .selected = target, .plan = try planReadRewrite(arena, first_key, head_key, opts, existing, target, sdd) };
+}
+
+/// `rand_CacheKey` for a head Doc that carries the vector alone, redrawn
+/// while its tag equals `first_key`'s (`update_document_key`).
+pub fn randomHeadKey(io: Io, first_key: CacheKey) CacheKey {
+    var k: CacheKey = .{ .hash_type = first_key.hash_type };
+    const tag_mask: u32 = (1 << dir_fmt.tag_bits) - 1;
+    while (true) {
+        io.random(k.bytes[0..16]);
+        if (k.slice32(2) & tag_mask != first_key.slice32(2) & tag_mask) return k;
+    }
 }
 
 /// `set_http_info`'s test for an empty object: a Content-Length of 0, or a
@@ -858,12 +959,21 @@ pub const Writer = struct {
             const slot = dir_fmt.Slot.of(&p.dir_key, g.segments, g.buckets);
             if (p.filed) |f| f.* = .{ .dir = e, .cycle = h.cycle };
             if (p.update) |u| {
-                // `openWriteCloseHeadDone`: the head in place of the old
-                // one, then the moved resident alternate, a copy of the
-                // old head's entry under its own tag, if still valid.
-                _ = try w.dir.overwrite(slot, e, u.old);
-                if (u.moved) |k| if (w.dir.valid(u.old) and self.opts.fault != .no_move)
-                    try w.dir.insert(dir_fmt.Slot.of(&k, g.segments, g.buckets), u.old);
+                if (u.read) |sdd| {
+                    // `openReadVecWrite`: the head only over the old one
+                    // (`must_overwrite`), then the moved entry, unchecked.
+                    _ = try w.dir.overwriteOnly(slot, e, u.old);
+                    if (u.moved) |k| if (self.opts.fault != .no_move)
+                        try w.dir.insert(dir_fmt.Slot.of(&k, g.segments, g.buckets), sdd);
+                } else {
+                    // `openWriteCloseHeadDone`: the head in place of the
+                    // old one, then the moved resident alternate, a copy
+                    // of the old head's entry under its own tag, if still
+                    // valid.
+                    _ = try w.dir.overwrite(slot, e, u.old);
+                    if (u.moved) |k| if (w.dir.valid(u.old) and self.opts.fault != .no_move)
+                        try w.dir.insert(dir_fmt.Slot.of(&k, g.segments, g.buckets), u.old);
+                }
             } else try w.dir.insert(slot, e);
         }
         w.pending.clearRetainingCapacity();
@@ -1357,4 +1467,61 @@ test "an alternate delete still evicts alternate 0 when max_alts or more are lef
     const keys = try t.objectKeys(p, &buf);
     try testing.expectEqual(1, keys.len);
     try testing.expect(keys[0].eql(&UpdateTest.key(2)));
+}
+
+test "a read's vector rewrite: the alternate dropped, nothing evicted, the old head refiled by its total_len" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "0123456789", multi);
+    const p1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "abcdefghij", multi, try existingFrom(a, p0, 100), null, .{});
+    const p2 = try planUpdate(a, t.first, UpdateTest.key(3), testAlternate(), "klmnopqrst", multi, try existingFrom(a, p1, 200), null, .{});
+    const ex = try existingFrom(a, p2, 300);
+    // A vector-only head: no body, but total_len is the last write's size.
+    try testing.expect(!ex.doc.singleFragment() and ex.doc.total_len == 10);
+    var sdd: dir_fmt.Dir = .empty;
+    sdd.setOffset(777);
+    const p = try planReadRewrite(a, t.first, UpdateTest.key(9), multi, ex, 0, sdd);
+    const u = p.update.?;
+    try testing.expect(u.moved and !u.rewritten and !u.evicted);
+    try testing.expectEqual(2, u.count);
+    try testing.expectEqual(0, u.replaced.?);
+    const h = UpdateTest.head(p);
+    try testing.expect(h.key.eql(&UpdateTest.key(9)));
+    try testing.expectEqual(0, h.total_len);
+    try testing.expectEqual(0, UpdateTest.headData(p).len);
+    const hu = p.pieces[0].update.?;
+    try testing.expectEqual(300, hu.old.offset());
+    try testing.expectEqual(777, hu.read.?.offset());
+    try testing.expect(hu.moved.?.eql(&ex.doc.key));
+    var buf: [8]CacheKey = undefined;
+    const keys = try t.objectKeys(p, &buf);
+    try testing.expectEqual(2, keys.len);
+    try testing.expect(keys[0].eql(&UpdateTest.key(2)) and keys[1].eql(&UpdateTest.key(3)));
+    // The control: the writer's test, single_fragment(), refiles nothing.
+    const c = try planReadRewrite(a, t.first, UpdateTest.key(9), .{ .target_fragment_size = 72 + 4, .fault = .read_move_single }, ex, 0, sdd);
+    try testing.expect(!c.update.?.moved);
+    // A head whose total_len is 0 (after a header-only update) refiles nothing.
+    var ex0 = ex;
+    ex0.doc.total_len = 0;
+    try testing.expect(!(try planReadRewrite(a, t.first, UpdateTest.key(9), multi, ex0, 0, sdd)).update.?.moved);
+}
+
+test "a read's vector rewrite over a resident body refiles it, copies nothing; the last one removes the head" {
+    var t = try UpdateTest.init();
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const p0 = try plan(a, t.first, UpdateTest.key(1), testAlternate(), "hello", .{});
+    const p1 = try planUpdate(a, t.first, UpdateTest.key(2), testAlternate(), "0123456789", multi, try existingFrom(a, p0, 100), null, .{});
+    const ex = try existingFrom(a, p1, 200);
+    // "hello" rides in the head; alternate 1 lost its earliest fragment.
+    try testing.expectEqualStrings("hello", ex.data);
+    const p = try planReadRewrite(a, t.first, UpdateTest.key(9), multi, ex, 1, ex.entry);
+    try testing.expect(p.update.?.moved and !p.update.?.rewritten);
+    try testing.expectEqual(0, UpdateTest.headData(p).len);
+    try testing.expect(p.pieces[0].update.?.moved.?.eql(&UpdateTest.key(1)));
+    try testing.expectEqual(1, p.update.?.count);
+    const last = try planReadRewrite(a, t.first, UpdateTest.key(9), .{}, try existingFrom(a, p0, 100), 0, .empty);
+    try testing.expectEqual(0, last.pieces.len);
+    try testing.expectEqual(100, last.remove_head.?.offset());
 }

@@ -713,14 +713,17 @@ EOF
   #     cyclone-d's PATCH does the same. Then one alternate deleted, as
   #     ATS deletes it when a revalidation's answer may not be cached:
   #     cyc-delete --alternate leaves ATS's object in five cases, and
-  #     cyclone-d's DELETE ...&alternate=1 a copy ATS serves. Negative
-  #     controls: no moved entry, the 304 stored as a whole response, the
-  #     whole object removed, the deleted alternate's body kept. Needs
-  #     ATS.
+  #     cyclone-d's DELETE ...&alternate=1 a copy ATS serves. Then the
+  #     vector rewritten by a read whose alternate lost its first fragment
+  #     (the stripe lapped up to it): cyc-delete --read leaves ATS's
+  #     object in six cases, and cyclone-d's GET a copy ATS serves.
+  #     Negative controls: no moved entry, the 304 stored as a whole
+  #     response, the whole object removed, the deleted alternate's body
+  #     kept, the read's refiling by the writer's test. Needs ATS.
   if [ -n "${ATS_PREFIX:-}" ]; then
     out=$("$(dirname "$0")/check-revalidate.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
     echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
-    check "new headers after a 304 (4 cases) and alternates deleted (5) as ATS writes them" "0 problems" "$(echo "$out" | tail -1)"
+    check "new headers after a 304 (4 cases), alternates deleted (5) and vectors rewritten by reads (6) as ATS writes them" "0 problems" "$(echo "$out" | tail -1)"
   else
     echo "skip  new headers after a 304, alternate deletes (needs ATS_PREFIX)"
   fi

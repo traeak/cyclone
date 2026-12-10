@@ -128,6 +128,17 @@ less hop-by-hop fields and Content-Length (set from the body), plus:
 | `X-Cyclone-Cache` | `hit`; or why there is no body: `miss`, `no-match` (no alternate fits the request; ATS would go to the origin), `no-such-alternate`, `incomplete` (a fragment is missing, or the alternate is one ATS refuses), `error` |
 | `X-Cyclone-Key` | the key |
 | `X-Cyclone-Alternate` | the alternate read |
+| `X-Cyclone-Dropped` | with `--writable`: the alternates this read dropped from the vector, by the index each had then (see below) |
+
+With `--writable`, a `body` read that chooses its alternate (no `alt`)
+does what ATS's read does when that alternate has lost its first data
+fragment (`openReadStartEarliest`; docs/format.md, "A read that finds no
+first fragment"): the alternate is dropped from the vector, the rest
+written in a new head Doc (or, for the last one, the head entry
+removed), and the alternate chosen again from what is left, which may
+drop another. Nothing is dropped while the URL is being stored (ATS's
+`open_write` fails; the read just misses), and `object` reads, and reads
+with `alt`, never write.
 
 Without a body to send, the answer is 404 (500 for `error`) with the object
 report as JSON, which says what was found.
