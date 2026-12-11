@@ -73,6 +73,7 @@ const response = @import("response.zig");
 const url_mod = @import("url.zig");
 const http = @import("format/http.zig");
 const stripe_fmt = @import("format/stripe.zig");
+const evacuate = @import("evacuate.zig");
 
 /// Test hook for `cyclone-d` (`CYCLONE_SYNC_PAUSE`, check 18): a sync's
 /// directory write waits, once the copy is taken, while this file exists.
@@ -81,6 +82,10 @@ pub var sync_pause: ?[]const u8 = null;
 pub const Options = struct {
     insert: insert.Options = .{},
     update: insert.UpdateOptions = .{},
+    /// `proxy.config.cache.hit_evacuate_percent` and
+    /// `hit_evacuate_size_limit` (evacuate.zig).
+    hit_evacuate_percent: u32 = 0,
+    hit_evacuate_size_limit: u64 = 0,
 };
 
 /// One stripe the store writes.
@@ -94,6 +99,15 @@ const Owned = struct {
     /// This stripe's aggregation buffer and reservations; used under `lock`.
     /// Streamed stores share it, as ATS's writers share the stripe's.
     writer: insert.Writer,
+    /// The stripe's preservation table, from its opening on, as ATS's: the
+    /// writer evacuates its blocks, readers add theirs (`begin_read`).
+    /// Under `live.lock`.
+    table: *evacuate.Table,
+    /// The store, as of the last time `lock` was taken (for the writer's
+    /// `before_write`).
+    store: *Store = undefined,
+    /// A sync is flushing the buffer: `before_write` does not sync.
+    syncing: bool = false,
     /// The URL keys being written (ATS's `OpenDir`), under `lock`: a
     /// second store of one is refused, and a delete marks it.
     writing: std.AutoHashMapUnmanaged([16]u8, *Writing) = .empty,
@@ -226,10 +240,22 @@ pub const Store = struct {
                 try writeDirectory(io, s, &live.dir, target);
             }
             if (live.dir.raw.len > self.snap.len) self.snap = try gpa.realloc(self.snap, live.dir.raw.len);
+            // As ATS opens the stripe (`handle_recover_write_dir`): the
+            // table, and a scan for pinned heads if pinning is permitted.
+            const t = try gpa.create(evacuate.Table);
+            errdefer gpa.destroy(t);
+            const now: u32 = opts.insert.now orelse @intCast(Io.Clock.real.now(io).toSeconds());
+            t.* = try evacuate.Table.init(gpa, s.geometry, now);
+            errdefer t.deinit();
+            t.pinning = opts.insert.pinning == .on and opts.insert.fault != .no_evacuate;
+            t.setHitEvacuate(opts.hit_evacuate_percent, opts.hit_evacuate_size_limit);
+            try t.open(&live.dir);
+            live.evac = t;
             o.* = .{
                 .stripe = s,
                 .live = live,
-                .writer = .{ .gpa = gpa, .io = io, .opts = opts.insert, .check_sync_target = false },
+                .writer = .{ .gpa = gpa, .io = io, .opts = opts.insert, .check_sync_target = false, .table = t, .before_write = .{ .ctx = o, .func = beforeWrite } },
+                .table = t,
                 .synced_pos = @intCast(live.dir.header().write_pos),
             };
             try self.owned.put(gpa, s, o);
@@ -243,6 +269,9 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         for (self.owned.values()) |o| {
             o.writer.deinit();
+            o.live.evac = null;
+            o.table.deinit();
+            self.gpa.destroy(o.table);
             o.writing.deinit(self.gpa);
             o.live.dir.deinit(self.gpa);
             self.gpa.destroy(o.live);
@@ -715,7 +744,7 @@ pub const Store = struct {
         var target: stripe_fmt.Copy = undefined;
         var pos: u64 = undefined;
         {
-            o.lock.lockUncancelable(self.io);
+            self.lockStripe(o);
             defer o.lock.unlock(self.io);
             if (o.failure(self.io) != null) return false;
             self.sync_lock.lockUncancelable(self.io);
@@ -753,8 +782,11 @@ pub const Store = struct {
     pub fn close(self: *Store) !void {
         if (self.opts.insert.fault == .no_directory) return;
         for (self.owned.values()) |o| {
-            o.lock.lockUncancelable(self.io);
+            self.lockStripe(o);
             defer o.lock.unlock(self.io);
+            const st = o.table.stats;
+            if (st.evacuated + st.expired + st.skipped != 0)
+                std.debug.print("cyclone-d: {s}: evacuated {d} Docs ({d} earliest fragments held by readers, {d} earliest fragments refiled), {d} expired pins, {d} skipped\n", .{ o.stripe.span.path, st.evacuated, st.held, st.fixed_up, st.expired, st.skipped });
             if (o.failure(self.io) != null) continue;
             try self.syncNow(o, .shutdown);
         }
@@ -763,6 +795,32 @@ pub const Store = struct {
     /// The stripe's lock, for a store or delete.
     fn lockStripe(self: *Store, o: *Owned) void {
         o.lock.lockUncancelable(self.io);
+        o.store = self;
+    }
+
+    /// The writer's `before_write`, under the stripe's lock: a buffer about
+    /// to be written that would take the stripe more than a lap less
+    /// `run_margin` past its last sync is preceded by a sync of the
+    /// directory as it is (the buffer's entries not in it yet). Stores
+    /// check this before they add their Docs; this catches what evacuation
+    /// adds to them, which readers can change meanwhile.
+    fn beforeWrite(ctx: *anyopaque, bytes: u64) anyerror!void {
+        const o: *Owned = @ptrCast(@alignCast(ctx));
+        if (o.syncing) return;
+        const self = o.store;
+        const g = o.stripe.geometry;
+        if (self.opts.insert.fault != .sync_before_write and
+            self.sinceSync(o) + bytes + insert.run_margin <= g.skip + g.len - g.start) return;
+        self.sync_lock.lockUncancelable(self.io);
+        defer self.sync_lock.unlock(self.io);
+        const pos = (self.takeAsIs(o, .periodic) catch |err| {
+            o.fail(self.io, err);
+            return err;
+        }) orelse return;
+        self.writeCopy(o, self.snapTarget(o), pos) catch |err| {
+            o.fail(self.io, err);
+            return err;
+        };
     }
 
     fn unlockStripe(self: *Store, o: *Owned) void {
@@ -818,9 +876,20 @@ pub const Store = struct {
     /// serial and, on a stripe never written, leave one recovery cannot
     /// read).
     fn take(self: *Store, o: *Owned, kind: SyncKind) !?u64 {
+        if (o.live.dir.header().dirty == 0) return null;
+        if (o.writer.stripes.get(o.stripe)) |w| {
+            o.syncing = true;
+            defer o.syncing = false;
+            try o.writer.flush(w);
+        }
+        return self.takeAsIs(o, kind);
+    }
+
+    /// `take` without writing the buffer first: its Docs' entries are not
+    /// in the directory yet.
+    fn takeAsIs(self: *Store, o: *Owned, kind: SyncKind) !?u64 {
         const d = &o.live.dir;
         if (d.header().dirty == 0) return null;
-        if (o.writer.stripes.get(o.stripe)) |w| try o.writer.flush(w);
         _ = try d.syncTarget();
         o.live.lock.lockUncancelable(self.io);
         defer o.live.lock.unlock(self.io);

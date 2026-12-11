@@ -114,6 +114,7 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
     }
 
     const len = resp.length() orelse 0;
+    defer resp.close();
     try send(arena, request, resp, body_buffer, socket, reuse);
     if (options.access_log) {
         const us = start.durationTo(Io.Clock.awake.now(io)).toMicroseconds();

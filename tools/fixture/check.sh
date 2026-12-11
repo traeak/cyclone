@@ -656,21 +656,22 @@ EOF
   check "cyclone-d --writable (${ats:-ATS not run; set ATS_PREFIX})" "0 problems" "$(echo "$out" | tail -1)"
 
   # 18. cyclone-d --writable killed without its shutdown sync
-  #     (check-crash.sh): before any sync, after a periodic one, and inside
-  #     one; ATS and a restarted cyclone-d then serve the same, and exactly
+  #     (check-crash.sh): before any sync, after a periodic one, inside
+  #     one, and with a sync before every buffer write; ATS and a restarted cyclone-d then serve the same, and exactly
   #     the stored objects that were synced. Needs ATS.
   if [ -n "${ATS_PREFIX:-}" ]; then
     out=$("$(dirname "$0")/check-crash.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
     echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
-    check "cyclone-d crashes (before a sync, after one, inside one, during one)" "0 problems" "$(echo "$out" | tail -1)"
+    check "cyclone-d crashes (before a sync, after one, inside one, during one, before every write)" "0 problems" "$(echo "$out" | tail -1)"
   else
     echo "skip  cyclone-d crashes (needs ATS_PREFIX)"
   fi
 
   # 19. A read whose fragment cyclone-d --writable overwrites while it
   #     reads (check-overwrite.sh): cut short with none of the new bytes
-  #     sent, then a miss; without the check after reading, other bytes
-  #     are sent.
+  #     sent, then a miss (and a miss, nothing sent, for the earliest
+  #     fragment read before the answer); without the checks after
+  #     reading, other bytes are sent.
   out=$("$(dirname "$0")/check-overwrite.sh" "$wfix" 2>&1) || true
   echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
   check "a read overwritten while it reads (cut short, then a miss)" "0 problems" "$(echo "$out" | tail -1)"
@@ -766,6 +767,23 @@ if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
   check "pinned objects evacuated as ATS evacuates them (${n:-?} Docs)" "0 problems" "$(echo "$out" | tail -1)"
 else
   echo "skip  pinned objects evacuated (needs ATS_PREFIX and $wfix)"
+fi
+
+# 25. Readers (check-readers.sh): ATS evacuates the fragments of an
+#     object being read ahead of its writes (begin_read), and cyclone-d
+#     --writable does the same: the read finishes, the same Docs
+#     evacuated, the same fragment keys after, ATS serving the same; with
+#     hit evacuation (10%), the object read kept, as ATS keeps it, and not
+#     past the size limit or for a read given up; ranges read whole.
+#     Negative control: readers holding nothing, the
+#     read cut short. Needs ATS and the wrapped fixture.
+if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
+  out=$("$(dirname "$0")/check-readers.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  n=$(echo "$out" | sed -n 's/^cyc: Docs \([0-9]*\) evacuated.*/\1/p')
+  check "readers' objects evacuated as ATS evacuates them (${n:-?} Docs for a reader)" "0 problems" "$(echo "$out" | tail -1)"
+else
+  echo "skip  readers' objects evacuated (needs ATS_PREFIX and $wfix)"
 fi
 
 exit $fail

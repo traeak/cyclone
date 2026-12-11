@@ -4,28 +4,39 @@
 #
 # usage: tools/fixture/check-overwrite.sh WRAPPED_FIXTURE
 #
-# On a copy of the wrapped fixture, cyclone-d picks the recorded object
-# whose body starts nearest ahead of write_pos. A GET of its body pauses
-# (CYCLONE_READ_FAULT=pause) after the fragment's Doc header is checked and
-# before its data is read; stores then go on until write_pos is past the
-# fragment, and the read resumes. The read is checked again after it
-# (object.zig, dir.stillValid): the connection is closed with the body cut
-# short, and every byte sent is the recorded body's (read from the
-# untouched fixture). A fresh GET is then a miss, and the stored objects
-# read back as stored.
+# A reader with a writer reads as ATS's does (object.zig, BodyReader): the
+# earliest fragment whole before it answers, each later fragment's entry
+# looked up again when it gets there and its Doc read whole, each read
+# checked after it (dir.stillValid, and the Doc's magic, key and length).
 #
-# Negative control: the same with the check after reading skipped
+# On a copy of the wrapped fixture, cyclone-d picks the recorded object
+# whose second data fragment starts nearest ahead of write_pos. A GET of
+# its body pauses (CYCLONE_READ_FAULT=pause) after that fragment's entry is
+# looked up and before its Doc is read; stores then go on until write_pos
+# is past the fragment, and the read resumes: the connection is closed
+# with the body cut short, and every byte sent is the recorded body's
+# (read from the untouched fixture). A fresh GET is then a miss, and the
+# stored objects read back as stored. (The reader holds the earliest
+# fragment, so the writer evacuated the fragment ahead of the stores,
+# but the reader had its old entry already, as an ATS read in flight.)
+#
+# Negative control: the same with the checks after reading skipped
 # (CYCLONE_READ_FAULT=unchecked) sends bytes other than the recorded
-# body's. (It too is cut short, at the next fragment, whose Doc header
-# was overwritten as well.)
+# body's.
 #
 # Then during the write: the read paused again, a store over the fragment
 # held after its buffer is written and before write_pos moves past it
-# (CYCLONE_WRITE_PAUSE), and the read resumed while it is held. Only
-# agg_pos, moved before the write ("set write limit"), tells the reader:
-# it is cut short with only the recorded body's bytes sent. Negative
-# control: with agg_pos not moved first (CYCLONE_INSERT_FAULT=
-# no_write_limit), other bytes are sent.
+# (CYCLONE_WRITE_PAUSE), and the read resumed while it is held, with the
+# Doc's own check skipped (unverified). Only agg_pos, moved before the
+# write ("set write limit"), tells the reader: it is cut short with only
+# the recorded body's bytes sent. Negative control: with agg_pos not moved
+# first (CYCLONE_INSERT_FAULT=no_write_limit), other bytes are sent.
+#
+# Then the earliest fragment, read before the answer (pause@earliest):
+# the object whose first data fragment starts nearest ahead of write_pos,
+# its read paused there while stores pass the fragment: a miss (404), no
+# body sent, as ATS's open read misses. Negative control (unchecked):
+# answered 200 with other bytes.
 #
 # Then a body held in its head Doc: one larger than openHead reads whole
 # (64 KB), whose body is read from the span as it is sent. The fixture has
@@ -102,10 +113,10 @@ start() {
   done
   problem "$name: cyclone-d did not start: $(tail -2 "$tmp/$name.log")"
 }
-# nearest frag|head WP: of the recorded objects, the one whose first data
-# fragment (frag: an object read whole, with one) or head Doc starts
-# nearest at or after WP, as "FROM TO URL SHA"; every object asked for
-# over one connection.
+# nearest frag|frag1|head WP: of the recorded objects, the one whose first
+# data fragment (frag: an object read whole, with one), second (frag1) or
+# head Doc starts nearest at or after WP, as "FROM TO URL SHA"; every
+# object asked for over one connection.
 nearest() {
   python3 -I - "$dport" "$tmp/recorded.sha" "$1" "$2" <<'PY'
 import http.client, json, sys, urllib.parse
@@ -116,10 +127,11 @@ for line in open(recorded):
     u, sha = line.rstrip("\n").split("\t")
     c.request("GET", "/v1/object?url=" + urllib.parse.quote(u, safe=""))
     d = json.loads(c.getresponse().read())
-    if mode == "frag":
+    if mode in ("frag", "frag1"):
+        i = 0 if mode == "frag" else 1
         f = [x for x in d.get("fragments") or [] if not x.get("in_head") and x.get("offset") is not None]
-        if d.get("found") and d.get("covered") == d.get("object_size") and f:
-            found.append((f[0]["offset"], f[0]["offset"] + f[0]["data_len"] + 72, u, sha))
+        if d.get("found") and d.get("covered") == d.get("object_size") and len(f) > i:
+            found.append((f[i]["offset"], f[i]["offset"] + f[i]["data_len"] + 72, u, sha))
     elif d.get("found") and d.get("head"):
         found.append((d["head_offset"], d["head_offset"] + d["head"]["len"], u, sha))
 ahead = sorted(x for x in found if x[0] >= wp)
@@ -127,12 +139,13 @@ if ahead:
     print(*ahead[0], sep="\t")
 PY
 }
-# pick NAME: the recorded object served whose first data fragment starts
-# nearest ahead of write_pos (the object reports read no body), into
-# $tmp/NAME.target as FROM TO URL SHA; and sets those.
+# pick NAME [frag|frag1]: the recorded object served whose second (or,
+# with frag, first) data fragment starts nearest ahead of write_pos (the
+# object reports read no body), into $tmp/NAME.target as FROM TO URL SHA;
+# and sets those.
 pick() {
   wp=$(write_pos)
-  nearest frag "$wp" > "$tmp/$1.target"
+  nearest "${2:-frag1}" "$wp" > "$tmp/$1.target"
   if [ ! -s "$tmp/$1.target" ]; then
     problem "$1: no recorded object ahead of write_pos $wp"
     return 1
@@ -208,12 +221,12 @@ stop() {
   d_pid=
 }
 
-# race FAULT NAME: the read paused, then stores until write_pos is past
-# the fragment, then the read resumed.
+# race FAULT NAME [frag|frag1]: the read paused, then stores until
+# write_pos is past the fragment, then the read resumed.
 race() {
   : > "$tmp/hold"
   start "$2" CYCLONE_READ_FAULT="$1:$tmp/hold"
-  pick "$2" || return 0
+  pick "$2" "${3:-frag1}" || return 0
   get "$2"
   stored=0
   for n in $(seq 1 30); do
@@ -235,7 +248,7 @@ race() {
 # before the write) tells the reader.
 mid() {
   : > "$tmp/hold"
-  start "$2" CYCLONE_READ_FAULT="pause:$tmp/hold" CYCLONE_WRITE_PAUSE="$tmp/whold" CYCLONE_INSERT_FAULT="$1"
+  start "$2" CYCLONE_READ_FAULT="pause+unverified:$tmp/hold" CYCLONE_WRITE_PAUSE="$tmp/whold" CYCLONE_INSERT_FAULT="$1"
   pick "$2" || return 0
   get "$2"
   # Stores of 3 MB while they cannot reach the fragment, then one of
@@ -363,6 +376,37 @@ if [ -s "$tmp/control.target" ]; then
 fi
 stop
 rm -rf "$tmp/control"
+
+# The earliest fragment, read before the answer: a miss; without the
+# checks after reading, other bytes.
+race pause@earliest early frag
+if [ -s "$tmp/early.target" ]; then
+  IFS="$(printf '\t')" read -r from to url sha < "$tmp/early.target"
+  code=$(cat "$tmp/early.code" 2>/dev/null || true)
+  set -- $(against "$tmp/early.body" early)
+  if [ "$code" = 404 ] && ! grep -q '"found"' "$tmp/early.body" 2>/dev/null; then
+    problem "early: ${url##*/}: a 404 without the object report"
+  elif [ "$code" = 404 ]; then
+    echo "early: ${url##*/} (earliest fragment at $from), overwritten by $(cat "$tmp/early.stored") stores while its open read was paused: a miss (404), no body sent"
+  else
+    problem "early: ${url##*/}: status $code, $1 $2 bytes, not a miss"
+  fi
+fi
+stop
+rm -rf "$tmp/early"
+race unchecked@earliest early-control frag
+if [ -s "$tmp/early-control.target" ]; then
+  IFS="$(printf '\t')" read -r from to url sha < "$tmp/early-control.target"
+  code=$(cat "$tmp/early-control.code" 2>/dev/null || true)
+  set -- $(against "$tmp/early-control.body" early-control)
+  if [ "$code" = 200 ] && [ "$1" = other ]; then
+    echo "control: without the checks after the open read, ${url##*/} is answered 200 with other bytes ($2 bytes)"
+  else
+    problem "control: without the checks after the open read, ${url##*/}: status $code, $1 $2 bytes; the check shows nothing"
+  fi
+fi
+stop
+rm -rf "$tmp/early-control"
 
 # During the write: the store held after writing over the fragment.
 for f in none no_write_limit; do

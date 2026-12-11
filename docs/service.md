@@ -27,6 +27,8 @@ It takes the same span options as the tools (`--span`, `--seed`, `--skip`,
 | `--max-put BYTES` | the longest `PUT` body taken; longer gets 413 (default 0: no limit but the stripe's, a store over a lap less 20 MB refused with 409) |
 | `--body-timeout S` | a `PUT` body read waiting longer for the client ends the store with 400 (default 30; 0: never) |
 | `--permit-pinning 0\|1` | with `--writable`, `proxy.config.cache.permit.pinning` of the ATS that runs on the cache: with 1, pinned objects (cache.config `pin-in-cache`) in the space a store overwrites are evacuated ahead of it, as ATS evacuates them; with 0, written over, as ATS's are; not given, a store that would reach one is refused (409). See docs/format.md, "Evacuating pinned objects" |
+| `--hit-evacuate-percent N` | with `--writable`, `proxy.config.cache.hit_evacuate_percent` (default 0): a read of an object whose body starts within N% of the stripe ahead of the write position has the object evacuated ahead of the writes when it ends, as ATS's hit evacuation does |
+| `--hit-evacuate-size-limit BYTES` | with `--writable`, `proxy.config.cache.hit_evacuate_size_limit` (default 0: none): larger objects are not hit-evacuated |
 | `--max-alts N` | with `--writable`, `proxy.config.cache.limits.http.max_alts` (default 5): alternates a URL keeps before the oldest is evicted |
 | `--alt-rewrite-max-size BYTES` | with `--writable`, `proxy.config.cache.alt_rewrite_max_size` (default 4096) |
 | `--sync-interval S` | with `--writable`, write the directories changed every S seconds, as ATS's `proxy.config.cache.dir.sync_frequency` (default 60; 0: only on stopping, or when needed) |
@@ -177,6 +179,8 @@ incomplete object is answered with 404 rather than a short body. The body is
 then pulled fragment by fragment into the connection's buffer
 (`object.BodyReader`); each fragment's Doc is checked again when reading
 reaches it, and if it no longer matches, the connection is closed mid-body.
+With `--writable`, each Doc is read whole first, as ATS reads it (see
+"Storing objects").
 
 ## Storing objects
 
@@ -280,6 +284,21 @@ How it writes (`src/store.zig`):
   connection closed, so a client never gets other bytes than the object's.
   Unlike ATS, the check also counts laps (`cycle`): the phase bit repeats
   every two, and a slow client can hold a body read that long.
+- A body read goes as ATS's does (docs/format.md, "Readers"): the object's
+  earliest fragment is read whole before the answer (a miss if the writer
+  reached it), and held in the stripe's preservation table until the read
+  ends, so the writer evacuates the object's fragments ahead of the space
+  it overwrites; each later fragment's entry is looked up again when the
+  read gets there, and its Doc read whole and checked before any of it is
+  sent. A body read takes a buffer as large as one Doc (about 1 MB with
+  the default fragment size, at most 4 MB) for as long as it is sent. A
+  slow client's read finishes while stores pass its object; the object
+  itself is then lost, as in ATS, unless hit evacuation keeps it
+  (`--hit-evacuate-percent`; a read counts if its body was all sent, or
+  none was asked for, as ATS counts only reads closed without an error).
+  A 304 or 412 answered from the cache opens and closes such a read too
+  when hit evacuation is on (ATS's cache read does), so it counts as a
+  hit.
 - The directory is written to disk (after the Docs are synced, to the copy
   not in use, as ATS's sync does) when something changed since it was last
   written (`dirty`): every `--sync-interval` seconds (with `dirty`
@@ -332,10 +351,13 @@ How it writes (`src/store.zig`):
   pinned object met there drops that store alone (409). With
   `--permit-pinning 1`, pinned objects are evacuated as each Doc is added
   (docs/format.md, "Evacuating pinned objects"); the preservation table is
-  the stripe's, from its first store on, as ATS's is from its start, and
-  readers find an earliest fragment waiting in its lookaside, as ATS's
-  do. Filing an evacuated earliest fragment reads its vector with the
-  stripe's lock held, so readers of that stripe wait for that read. A store whose first fragment other stores
+  the stripe's, from its start, as ATS's is, and readers find an earliest
+  fragment waiting in its lookaside, as ATS's do. Filing an evacuated
+  earliest fragment reads its vector with the stripe's lock held, so
+  readers of that stripe wait for that read. The run since the last
+  sync is checked again before each buffer is written, with what
+  evacuation added to it (which readers can change while a store goes
+  on), and the directory synced first if it would pass a lap less 20 MB. A store whose first fragment other stores
   overwrite before it is done (more than a lap written meanwhile) files
   no head and answers 409, where ATS would file it and fail the reads.
   (Checked by lap, not by position alone: an entry's phase bit repeats
@@ -369,17 +391,20 @@ shutdown (fault `no_directory`), ATS serves none of five stored.
 
 Overwritten reads are checked by `tools/fixture/check-overwrite.sh` (check
 19, no ATS): on a copy of the wrapped fixture, a body read of the recorded
-object nearest ahead of `write_pos` pauses (test hook
-`CYCLONE_READ_FAULT=pause:PATH`) after its fragment's Doc header is
-checked and before its data is read, while stores pass it. The read is
-cut short with none of the overwritten bytes sent; a fresh GET is then a
-miss, and the stores read back as stored. Then the read resumes while a
-store over the fragment is held after writing its buffer and before
-`write_pos` moves (`CYCLONE_WRITE_PAUSE=PATH`), so only `agg_pos`, moved
-first, tells the reader: cut short again. Negative controls: with the
-check after reading skipped (`unchecked:PATH`), and with `agg_pos` not
-moved first (`CYCLONE_INSERT_FAULT=no_write_limit`), the client is sent
-bytes other than the object's. The same for a body held in its head Doc
+object whose second fragment is nearest ahead of `write_pos` pauses (test
+hook `CYCLONE_READ_FAULT=pause:PATH`) after that fragment's entry is looked
+up and before its Doc is read, while stores pass it. The read is cut short
+with none of the overwritten bytes sent; a fresh GET is then a miss, and
+the stores read back as stored. Then the read resumes while a store over
+the fragment is held after writing its buffer and before `write_pos`
+moves (`CYCLONE_WRITE_PAUSE=PATH`), with the Doc's own check skipped
+(`unverified`), so only `agg_pos`, moved first, tells the reader: cut
+short again. A read paused before its earliest fragment is read
+(`pause@earliest`), before the answer, is a miss with nothing sent.
+Negative controls: with the checks after reading skipped
+(`unchecked:PATH`), and with `agg_pos` not moved first
+(`CYCLONE_INSERT_FAULT=no_write_limit`), the client is sent bytes other
+than the object's; for the earliest fragment, answered 200 with them. The same for a body held in its head Doc
 and larger than 64 KB, read from the span as it is sent: the fixture has
 none, so the check stores one (500000 bytes) and stores a whole lap over
 it while its read is paused; cut short, then a miss, and the same
@@ -407,7 +432,10 @@ case holds a periodic sync after it took its copy (test hook
 write, and kills cyclone-d: the five stored before the copy survive and
 the five during it do not. A fifth kills it while the sync is still held,
 its Docs carrying the raised `sync_serial` past a directory on disk with
-the old one: none survives. Negative controls: after the first crash,
+the old one: none survives. A sixth syncs before every buffer is written
+(`CYCLONE_INSERT_FAULT=sync_before_write`, the sync a store makes before
+a lap, made every time) and kills cyclone-d after ten stores: the nine
+stored before the last one's first buffer survive. Negative controls: after the first crash,
 cyclone reading without `--recover` serves objects ATS's recovery
 dropped; with the sync writing the live directory instead of the copy
 taken (`CYCLONE_INSERT_FAULT=sync_live_directory`), ATS serves the five

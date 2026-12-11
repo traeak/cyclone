@@ -73,6 +73,14 @@ const usage =
     \\                      overwrites are evacuated ahead of it, as ATS does; 0:
     \\                      written over, as ATS does; not given: such a store is
     \\                      refused (409)
+    \\  --hit-evacuate-percent N
+    \\                      with --writable: proxy.config.cache.hit_evacuate_percent
+    \\                      (default 0): a read of an object whose body starts
+    \\                      within N% of the stripe ahead of the write position
+    \\                      has the object evacuated ahead of the writes
+    \\  --hit-evacuate-size-limit BYTES
+    \\                      proxy.config.cache.hit_evacuate_size_limit (default 0:
+    \\                      no limit): larger objects are not
     \\  --max-alts N        proxy.config.cache.limits.http.max_alts (default 5)
     \\  --alt-rewrite-max-size BYTES
     \\                      proxy.config.cache.alt_rewrite_max_size (default 4096)
@@ -141,6 +149,8 @@ pub fn main(init: std.process.Init) !void {
     var options: http_server.Options = .{};
     var update: cyclone.insert.UpdateOptions = .{};
     var pinning: cyclone.insert.Pinning = .unknown;
+    var hit_percent: u32 = 0;
+    var hit_size_limit: u64 = 0;
     var max_connections: u32 = 256;
     // Linux lowers a backlog beyond net.core.somaxconn to it.
     var backlog: u31 = std.math.maxInt(u31);
@@ -189,6 +199,13 @@ pub fn main(init: std.process.Init) !void {
             sync_interval = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --sync-interval '{s}'", .{text});
         } else if (std.mem.eql(u8, arg, "--permit-pinning")) {
             pinning = cli.parsePinning(it.value(arg));
+        } else if (std.mem.eql(u8, arg, "--hit-evacuate-percent")) {
+            const text = it.value(arg);
+            hit_percent = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --hit-evacuate-percent '{s}'", .{text});
+            if (hit_percent > 100) cli.fatal("bad --hit-evacuate-percent '{s}': at most 100", .{text});
+        } else if (std.mem.eql(u8, arg, "--hit-evacuate-size-limit")) {
+            const text = it.value(arg);
+            hit_size_limit = std.fmt.parseInt(u64, text, 10) catch cli.fatal("bad --hit-evacuate-size-limit '{s}'", .{text});
         } else if (std.mem.eql(u8, arg, "--max-alts")) {
             const text = it.value(arg);
             update.max_alts = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --max-alts '{s}'", .{text});
@@ -207,7 +224,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (common.spans.items.len == 0) cli.fatal("give every --span, in storage.yaml order\n\n{s}", .{usage});
     if (unix_paths.items.len == 0 and tcp.items.len == 0) cli.fatal("give at least one --unix PATH or --listen HOST:PORT", .{});
-    var store_opts: cyclone.store.Options = .{ .update = update, .insert = .{ .pinning = pinning } };
+    var store_opts: cyclone.store.Options = .{ .update = update, .insert = .{ .pinning = pinning }, .hit_evacuate_percent = hit_percent, .hit_evacuate_size_limit = hit_size_limit };
     if (writable) {
         if (common.recover) cli.fatal("--writable runs ATS's recovery itself; drop --recover", .{});
         if (disk_directories) cli.fatal("--writable keeps the directories in memory; drop --disk-directories", .{});
@@ -231,20 +248,32 @@ pub fn main(init: std.process.Init) !void {
         cyclone.store.sync_pause = p;
         std.debug.print("cyclone-d: warning: CYCLONE_SYNC_PAUSE={s}: a test hook\n", .{p});
     }
-    // For check 19 only: KIND[@POINT]:PATH, KIND pause or unchecked, POINT
-    // body (the default), probe, head or head_read (cache.read_fault).
+    // For checks 19 and 25 only: KIND[+KIND...][@POINT]:PATH, KIND pause,
+    // unchecked, unverified or unheld (readers hold nothing for the writer
+    // to evacuate), POINT body (the default), earliest, fragment, probe,
+    // head or head_read (cache.read_fault).
     if (init.environ_map.get("CYCLONE_READ_FAULT")) |f| {
         const colon = std.mem.indexOfScalar(u8, f, ':') orelse cli.fatal("CYCLONE_READ_FAULT: want KIND[@POINT]:PATH", .{});
         const spec = f[0..colon];
         const at = std.mem.indexOfScalar(u8, spec, '@');
-        const kind = spec[0 .. at orelse spec.len];
-        if (!std.mem.eql(u8, kind, "pause") and !std.mem.eql(u8, kind, "unchecked"))
-            cli.fatal("CYCLONE_READ_FAULT: unknown fault '{s}'", .{kind});
+        const kinds = spec[0 .. at orelse spec.len];
+        var fault: cyclone.cache.ReadFault = .{ .pause = f[colon + 1 ..] };
+        var kind_it = std.mem.splitScalar(u8, kinds, '+');
+        while (kind_it.next()) |kind| {
+            if (std.mem.eql(u8, kind, "unchecked")) {
+                fault.unchecked = true;
+            } else if (std.mem.eql(u8, kind, "unverified")) {
+                fault.unverified = true;
+            } else if (std.mem.eql(u8, kind, "unheld")) {
+                fault.unheld = true;
+            } else if (!std.mem.eql(u8, kind, "pause")) cli.fatal("CYCLONE_READ_FAULT: unknown fault '{s}'", .{kind});
+        }
         const point: cyclone.cache.ReadFault.Point = if (at) |i|
             std.meta.stringToEnum(cyclone.cache.ReadFault.Point, spec[i + 1 ..]) orelse cli.fatal("CYCLONE_READ_FAULT: unknown point '{s}'", .{spec[i + 1 ..]})
         else
             .body;
-        cyclone.cache.read_fault = .{ .pause = f[colon + 1 ..], .unchecked = std.mem.eql(u8, kind, "unchecked"), .point = point };
+        fault.point = point;
+        cyclone.cache.read_fault = fault;
         std.debug.print("cyclone-d: warning: CYCLONE_READ_FAULT={s}: a test hook\n", .{f});
     }
 

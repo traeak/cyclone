@@ -101,6 +101,10 @@ pub const Fault = enum {
     /// header and entries are written and before the footer, as a crash
     /// there would leave the copy (`store.zig`).
     crash_in_sync,
+    /// cyclone-d: the directory synced before every buffer is written, as
+    /// the sync before a lap is (`Store.beforeWrite`), whatever the run
+    /// since the last sync (check 18).
+    sync_before_write,
     /// cyclone-d: `agg_pos` not moved before a buffer is written, so a
     /// reader overlapping the write passes its check (check 19's control).
     no_write_limit,
@@ -855,8 +859,10 @@ pub const StripeWrite = struct {
     docs: u64 = 0,
     flushes: u64 = 0,
     wraps: u32 = 0,
-    /// The preservation table, with pinning permitted.
+    /// The preservation table: the Writer's own with pinning permitted
+    /// offline, or `Writer.table` (cyclone-d's, which readers share).
     evac: ?*evacuate.Table = null,
+    own_evac: bool = false,
     /// Evacuated Docs not yet in the buffer, in ATS's queue order (ahead
     /// of writers).
     queue: std.ArrayList(evacuate.Evacuator) = .empty,
@@ -873,6 +879,20 @@ pub const Writer = struct {
     stripes: std.AutoArrayHashMapUnmanaged(*Stripe, *StripeWrite) = .empty,
     /// What `reserve` has accepted so far, by stripe.
     cursors: std.AutoHashMapUnmanaged(*Stripe, Cursor) = .empty,
+    /// cyclone-d's preservation table for the one stripe this Writer
+    /// writes, made when the stripe was opened and shared with its readers
+    /// (`begin_read`); not freed by `deinit`. Null offline.
+    table: ?*evacuate.Table = null,
+    /// Called before each buffer is written, with the bytes about to be
+    /// written: cyclone-d syncs there when they would take the stripe too
+    /// far past its last sync, which evacuation for readers, unforeseen by
+    /// `reserve`, may do.
+    before_write: ?BeforeWrite = null,
+
+    pub const BeforeWrite = struct {
+        ctx: *anyopaque,
+        func: *const fn (ctx: *anyopaque, bytes: u64) anyerror!void,
+    };
 
     pub fn deinit(self: *Writer) void {
         for (self.stripes.values()) |w| {
@@ -882,7 +902,7 @@ pub const Writer = struct {
             w.pending.deinit(self.gpa);
             for (w.queue.items) |e| self.gpa.free(e.bytes);
             w.queue.deinit(self.gpa);
-            if (w.evac) |t| {
+            if (w.evac) |t| if (w.own_evac) {
                 if (w.stripe.live) |l| {
                     l.lock.lockUncancelable(l.io);
                     l.evac = null;
@@ -890,7 +910,7 @@ pub const Writer = struct {
                 }
                 t.deinit();
                 self.gpa.destroy(t);
-            }
+            };
             self.gpa.destroy(w);
         }
         self.stripes.deinit(self.gpa);
@@ -979,7 +999,9 @@ pub const Writer = struct {
         errdefer self.gpa.destroy(w);
         w.* = .{ .stripe = s, .dir = dir, .file = file, .buf = buf, .first_write_pos = @intCast(h.write_pos) };
         try self.stripes.put(self.gpa, s, w);
-        if (self.opts.pinning == .on and self.opts.fault != .no_evacuate) {
+        if (self.table) |t| {
+            w.evac = t;
+        } else if (self.opts.pinning == .on and self.opts.fault != .no_evacuate) {
             // As ATS opens the stripe: a scan from `write_pos`.
             const t = try self.gpa.create(evacuate.Table);
             errdefer self.gpa.destroy(t);
@@ -988,6 +1010,7 @@ pub const Writer = struct {
             errdefer t.deinit();
             try t.open(dir);
             w.evac = t;
+            w.own_evac = true;
             if (s.live) |l| {
                 l.lock.lockUncancelable(l.io);
                 l.evac = t;
@@ -1089,16 +1112,28 @@ pub const Writer = struct {
         const stripe_end = g.skip + g.len;
         const wp: u64 = @intCast(h.write_pos);
         const end = wp + w.pos + evacuation_size;
-        var b = t.range(wp, end, @intCast((h.phase ^ 1) & 1));
-        if (b == null and end > stripe_end) b = t.range(g.start, g.start + (end - stripe_end), @intCast(h.phase & 1));
-        const blk = b orelse return false;
-        const buf = try self.gpa.alloc(u8, @intCast(t.readLen(blk)));
-        const got = w.file.readPositionalAll(self.io, buf, evacuate.docOffset(g, blk.dir)) catch |err| {
+        // The table under the readers' lock; the Doc read without it.
+        const at: dir_fmt.Dir, const len: u64 = blk: {
+            lockLive(w);
+            defer unlockLive(w);
+            var b = t.range(wp, end, @intCast((h.phase ^ 1) & 1));
+            if (b == null and end > stripe_end) b = t.range(g.start, g.start + (end - stripe_end), @intCast(h.phase & 1));
+            const found = b orelse return false;
+            break :blk .{ found.dir, t.readLen(found) };
+        };
+        const buf = try self.gpa.alloc(u8, @intCast(len));
+        const got = w.file.readPositionalAll(self.io, buf, evacuate.docOffset(g, at)) catch |err| {
             self.gpa.free(buf);
             return err;
         };
         @memset(buf[got..], 0);
-        if (try t.readDone(w.dir, blk, buf)) |e| {
+        const ev = ev: {
+            lockLive(w);
+            defer unlockLive(w);
+            t.now = self.opts.now orelse @intCast(Io.Clock.real.now(self.io).toSeconds());
+            break :ev try t.readDone(w.dir, at, buf);
+        };
+        if (ev) |e| {
             // `evacuateWrite`: after the other evacuators.
             w.queue.append(self.gpa, e) catch |err| {
                 self.gpa.free(e.bytes);
@@ -1115,6 +1150,7 @@ pub const Writer = struct {
     /// it is; the write itself is outside the stripe's lock.
     pub fn flush(self: *Writer, w: *StripeWrite) !void {
         if (w.pos == 0) return;
+        if (self.before_write) |b| try b.func(b.ctx, w.pos);
         const h = w.dir.header();
         const at: u64 = @intCast(h.write_pos);
         if (self.opts.fault != .no_advance and self.opts.fault != .no_write_limit) {
@@ -1424,7 +1460,7 @@ const EvacTest = struct {
         while (t.table.range(t.g.start, t.g.start + upto, 0)) |b| {
             const buf = try t.a.alloc(u8, @intCast(t.table.readLen(b)));
             try read(t, evacuate.docOffset(t.g, b.dir), buf);
-            const ev = try t.table.readDone(&t.dir, b, buf) orelse continue;
+            const ev = try t.table.readDone(&t.dir, b.dir, buf) orelse continue;
             const h = t.dir.header();
             const new = t.table.copy(ev, h, @as(u64, @intCast(h.write_pos)) + pos);
             const approx = dir_fmt.roundToApproxSize(ev.doc().len, 4096);
@@ -1491,6 +1527,71 @@ test "evacuation: an earliest fragment waits in the lookaside until its fragment
     try testing.expectEqual(1, t.table.stats.fixed_up);
     try testing.expectEqual(0, t.table.lookaside.items.len);
     try testing.expectEqual(moved.offset(), (try t.lookup(earliest)).?.offset());
+}
+
+test "evacuation for a reader: its earliest fragment written again but left, its fragments moved and filed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t = try EvacTest.init(arena.allocator(), 2000, 1000);
+    const n = t.plan.pieces.len;
+    const earliest = doc_fmt.Doc.decode(.md5, t.plan.pieces[0].bytes).key;
+    // `begin_read`: the reader has read the earliest fragment.
+    try t.table.acquire(t.old[0], earliest);
+    try t.table.acquire(t.old[0], earliest);
+    try testing.expectEqual(2, t.table.readersOf(t.old[0]).?);
+    // Everything but the vector, which no one asked for.
+    try testing.expectEqual(n - 1, try t.evacuateUpTo(1024 * 1024));
+    try testing.expectEqual(1, t.table.stats.held);
+    try testing.expectEqual(0, t.table.stats.fixed_up);
+    try testing.expectEqual(0, t.table.lookaside.items.len);
+    try testing.expectEqual(t.old[0].offset(), (try t.lookup(earliest)).?.offset());
+    for (t.plan.pieces[1 .. n - 1], t.old[1 .. n - 1]) |piece, old| {
+        const now = (try t.lookup(piece.dir_key)).?;
+        try testing.expectEqual(1, now.phase());
+        try testing.expect(now.offset() < old.offset());
+    }
+    try testing.expectEqual(t.old[n - 1].offset(), (try t.lookup(t.first)).?.offset());
+    // `close_read`: the last reader's block goes, done or not.
+    t.table.release(t.old[0]);
+    try testing.expectEqual(1, t.table.readersOf(t.old[0]).?);
+    t.table.release(t.old[0]);
+    try testing.expect(t.table.readersOf(t.old[0]) == null);
+}
+
+test "evacuation: a head a scan forces is no longer a reader's, and stays at its release" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t = try EvacTest.init(arena.allocator(), 2000, 1000);
+    const earliest = doc_fmt.Doc.decode(.md5, t.plan.pieces[0].bytes).key;
+    try t.table.acquire(t.old[0], earliest);
+    try t.table.forceEvacuateHeadForTest(t.old[0]);
+    try testing.expectEqual(0, t.table.readersOf(t.old[0]).?);
+    // A reader after it does not make it a reader's.
+    try t.table.acquire(t.old[0], earliest);
+    try testing.expectEqual(0, t.table.readersOf(t.old[0]).?);
+    t.table.release(t.old[0]);
+    try testing.expectEqual(0, t.table.readersOf(t.old[0]).?);
+    // Evacuated as a pinned head: filed through the lookaside.
+    try t.table.forceEvacuateHeadForTest(t.old[t.plan.pieces.len - 1]);
+    _ = try t.evacuateUpTo(1024 * 1024);
+    try testing.expectEqual(0, t.table.stats.held);
+    try testing.expectEqual(1, t.table.stats.fixed_up);
+}
+
+test "evacuation: a reader's block released while its Doc is read is not evacuated" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t = try EvacTest.init(arena.allocator(), 2000, 1000);
+    const earliest = doc_fmt.Doc.decode(.md5, t.plan.pieces[0].bytes).key;
+    try t.table.acquire(t.old[0], earliest);
+    const b = t.table.range(t.g.start, t.g.start + 1024 * 1024, 0).?;
+    const at = b.dir;
+    const buf = try t.a.alloc(u8, @intCast(t.table.readLen(b)));
+    try EvacTest.read(&t, evacuate.docOffset(t.g, at), buf);
+    // `evacuateDocReadDone` finds the block again by offset.
+    t.table.release(at);
+    try testing.expect(try t.table.readDone(&t.dir, at, buf) == null);
+    try testing.expectEqual(1, t.table.stats.skipped);
 }
 
 test "evacuation: a pinned head whose pin has expired is not written again" {

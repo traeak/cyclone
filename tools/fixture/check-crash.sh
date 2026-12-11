@@ -20,6 +20,10 @@
 #  5. the same, killed while the sync is still held: stores carrying the
 #     raised sync_serial lie past a directory on disk that has the old one
 #     (recovery's "sync started between writes" case); none survives.
+#  6. a sync before every buffer write (fault sync_before_write, the sync
+#     a store makes before a lap; one copy written between a buffer's
+#     Docs and the next's), then SIGKILL after ten stores: the nine stored
+#     before the last one's first buffer survive, the tenth does not.
 #  Negative control for 4: with the sync writing the live directory
 #  (fault sync_live_directory), the five stored during it survive.
 #
@@ -241,6 +245,15 @@ held c5 held
 : > "$tmp/c5.survive"
 judge "$tmp/c5" killed-in-held-sync "$tmp/c5.survive"
 rm -rf "$tmp/c5"
+
+# 6. A sync before every buffer write, ten stores, SIGKILL.
+copy "$tmp/c7"
+CYCLONE_INSERT_FAULT=sync_before_write start_d "$tmp/c7" "$tmp/c7.log" --sync-interval 0
+put 1 10
+kill_d
+head -9 "$tmp/new.urls" > "$tmp/c7.survive"
+judge "$tmp/c7" crash-synced-before-writes "$tmp/c7.survive"
+rm -rf "$tmp/c7"
 
 # Negative control for 4.
 held c6 after sync_live_directory

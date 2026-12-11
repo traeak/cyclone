@@ -85,6 +85,9 @@ pub const Source = struct {
     /// `BodyReader.next`. Only without a store: nothing checks bytes sent
     /// that way after they are read.
     extentFn: ?*const fn (ptr: *anyopaque, max: u64) anyerror!?object.BodyReader.Extent = null,
+    /// Ends the body, whether or not it was read (`close_read`): the
+    /// transport calls it once, last, on every path.
+    closeFn: ?*const fn (ptr: *anyopaque) void = null,
 
     /// Fills up to `dest.len` bytes; 0 at the end.
     pub fn read(s: Source, dest: []u8) !usize {
@@ -97,6 +100,10 @@ pub const Source = struct {
         return s.extentFn.?(s.ptr, max);
     }
 
+    pub fn close(s: Source) void {
+        if (s.closeFn) |f| f(s.ptr);
+    }
+
     fn ofBody(r: *object.BodyReader, extents: bool) Source {
         const body_fns = struct {
             fn read(ptr: *anyopaque, dest: []u8) anyerror!usize {
@@ -107,8 +114,12 @@ pub const Source = struct {
                 const br: *object.BodyReader = @ptrCast(@alignCast(ptr));
                 return br.next(max);
             }
+            fn close(ptr: *anyopaque) void {
+                const br: *object.BodyReader = @ptrCast(@alignCast(ptr));
+                br.close();
+            }
         };
-        return .{ .ptr = r, .readFn = body_fns.read, .len = r.remaining(), .extentFn = if (extents) body_fns.next else null };
+        return .{ .ptr = r, .readFn = body_fns.read, .len = r.remaining(), .extentFn = if (extents) body_fns.next else null, .closeFn = body_fns.close };
     }
 };
 
@@ -126,6 +137,14 @@ pub const Response = struct {
     };
 
     /// The body length, if known up front.
+    /// Ends a streamed body (`Source.close`); nothing for the others.
+    pub fn close(r: *const Response) void {
+        switch (r.body) {
+            .stream => |st| st.close(),
+            else => {},
+        }
+    }
+
     pub fn length(r: *const Response) ?u64 {
         return switch (r.body) {
             .empty => 0,
@@ -376,6 +395,7 @@ pub const Service = struct {
         res.* = try report.readObject(arena, svc.cache, key, req.target, svc.query(req, range));
         const dropped = try svc.rewriteVector(arena, req, key, range, res);
         const resp = try svc.bodyRead(arena, req, key, range, res);
+        errdefer resp.close();
         if (dropped.len == 0) return resp;
         // The alternates dropped, as ATS's read drops them.
         var list: std.ArrayList(u8) = .empty;
@@ -446,6 +466,9 @@ pub const Service = struct {
         }
         // What ATS could not read, it would not answer from the cache.
         if (!res.chain.?.complete) return jsonErrorCache(arena, 404, "incomplete", &res.report);
+        // ATS answers these from a cache read too, opened (the earliest
+        // fragment read) and closed: with hit evacuation, the object counts.
+        if (code == 304 or code == 412) svc.touch(res);
         switch (code) {
             304 => return notModified(arena, svc.cache.io, res, stored.fields),
             412 => {
@@ -456,6 +479,16 @@ pub const Service = struct {
             },
             else => return bodyResponse(arena, svc.cache, res, ranged, svc.store == null),
         }
+    }
+
+    /// With a store and hit evacuation, a read opened and closed: what ATS's
+    /// cache read does for an answer that sends no body.
+    fn touch(svc: *Service, res: *report.ObjectResult) void {
+        const st = svc.store orelse return;
+        if (st.opts.hit_evacuate_percent == 0) return;
+        var reader: object.BodyReader = .init(svc.cache, &res.head.?, res.chain.?);
+        reader.open() catch {};
+        reader.close();
     }
 
     /// Reads the alternate already chosen again, without the range.
@@ -646,6 +679,16 @@ fn bodyResponse(arena: std.mem.Allocator, cache: *Cache, res: *report.ObjectResu
 
     const reader = try arena.create(object.BodyReader);
     reader.* = .init(cache, head, c);
+    // With a writer, the earliest fragment read and held now, as ATS's
+    // open read does before it answers: if the writer reached it
+    // meanwhile, a miss.
+    reader.open() catch |err| {
+        reader.close();
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return jsonErrorCache(arena, 404, "miss", r),
+        }
+    };
     return .{ .status = status, .reason = reason, .fields = fields.items, .body = .{ .stream = .ofBody(reader, extents) } };
 }
 

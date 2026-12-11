@@ -763,10 +763,106 @@ nothing evacuated (`CYCLONE_INSERT_FAULT=no_evacuate`): ATS serves no
 "keep" object. Not reached by the check: an evacuation the writes pass
 before an object's last fragment (unit tests), a writer whose object's
 head is moved meanwhile (unit tests, from the source), a reader finding
-an earliest fragment in `cyclone-d`'s lookaside, readers' blocks and hit
-evacuation (`hit_evacuate_percent`, 0 by default; offline there are no
-readers), a pinned head within `AGG_SIZE` of the write position at a scan
-(not evacuated, as in ATS).
+an earliest fragment in `cyclone-d`'s lookaside, a pinned head within
+`AGG_SIZE` of the write position at a scan (not evacuated, as in ATS).
+Readers' blocks and hit evacuation: below.
+
+### Readers (`begin_read`) and hit evacuation
+
+The preservation table has a second source, whatever the pinning: ATS's
+reads. A read of an object whose body is not in its vector (for HTTP,
+`f.single_fragment` is set only for a body in the vector, or an empty
+one) reads the earliest fragment whole before it answers
+(`openReadStartEarliest`), then holds it in the table
+(`StripeSM::begin_read`, `PreservationTable::acquire`: a block of the
+earliest entry with one reader and the earliest key; a block there
+already gains a reader only if readers hold it) until the read is closed
+(`close_read`, `release`: the last reader's block is freed, evacuated or
+not). Each later fragment's entry is probed when the read gets there
+(`openReadMain`), its Doc read whole.
+
+When the writer's range reaches such a block (`evac_range`), its Doc is
+read and written again like any other, but `evacuateDocReadDone` and
+`evacuateDocDone` treat it as neither a vector nor an earliest fragment to
+refile (no `evacuate_head`): the copy is written and filed nowhere, since
+the reader has the Doc already. Its next fragment goes into the table
+(`evacuate_fragments` with `force` off, the block having readers), with
+no earliest key, and each of those, evacuated in turn, adds the one after
+it (now with `force`): moved and filed over their old entries. So the
+reader finds each fragment where it went, and finishes; the object itself
+is lost once the writer passes its earliest fragment and its vector.
+The evacuator finds its block again by offset after the read ("nasty
+beeping race condition"): one a reader released meanwhile is not
+evacuated. A pin is checked only on a block no reader holds
+(`b->f.pinned && !b->readers`), and a scan or force takes a reader's block
+over (`readers = 0`).
+
+Hit evacuation (`proxy.config.cache.hit_evacuate_percent`, 0 by default;
+`hit_evacuate_size_limit`, 0: no limit) adds to that: a read whose earliest
+fragment lies within that share of the stripe's data blocks past
+`write_pos + AGG_SIZE` (`within_hit_evacuate_window`, from the stripe's
+start once that passes its end) and whose alternate is no larger than the
+limit sets `f.hit_evacuate`; when it is closed, if its vector's and
+earliest fragment's entries are still valid, both are forced into the
+table (`force_evacuate_head` with each entry's pinned bit), before its own
+block is released. They are then evacuated as a pinned object's are: the
+vector filed over its entry, the earliest fragment through the lookaside
+once its fragments add up to the alternate's size. Only a read closed
+without an error counts (`closed > 0`): HttpSM closes a cache read with
+`EHTTP_ERROR` (`closed = -1` in `CacheVC::do_io_close`) when it fails
+(`tunnel_handler_cache_read`) or its client goes while the cache still
+produces (`chain_abort_all`), and through `HttpCacheSM::close_read`
+otherwise, after the body or when none was sent; a 304 or 412 answered
+from the cache is a read too (`build_response_from_cache`:
+`INTERNAL_CACHE_NOOP`, the cache read never tunnelled and closed by
+`kill_this`'s `end_both`, so with `closed > 0`).
+
+cyclone-d --writable does both (`object.BodyReader`: `open`, `close`;
+`evacuate.Table.acquire`, `release`, `hitEvacuates`;
+`--hit-evacuate-percent`, `--hit-evacuate-size-limit`): the table is the
+stripe's from its start, readers change it under the stripe's lock. A
+reader reads each Doc whole before sending any of it, as ATS's does. Where
+cyclone differs: the 304 or 412 read is opened only with hit evacuation
+on (without it, opening and closing changes nothing); a read counts
+unless reading failed or the body was not all taken, so a client gone
+after the last bytes were written to its socket counts where ATS, still
+producing into its buffers, might not, and so does one gone before any
+of the body was pulled; the entries are checked valid
+before forcing with laps counted (`dir.stillValid`), stricter than
+`dir_valid`; an unsatisfiable
+range is answered without reading the earliest fragment (see "A read that
+finds no first fragment"); the run since the last sync is checked again
+before each buffer is written, since readers can add to what evacuation
+writes after a store was checked.
+
+Verified by `tools/fixture/check-readers.sh` (check 25) against ATS master
+on copies of the wrapped fixture. ATS, with flow control on so that it
+reads as the client takes the body, serves `/large/31` (four fragments,
+its earliest 12 MB ahead of the write position) at 60 KB/s while it caches
+eight objects of about 4 MB past it: the read gets the whole body; ATS
+evacuates its four Docs, the earliest written again but left (its key a
+miss after), the three others moved (hits); a later read misses (504).
+`cyclone-d --writable` reading the same object, paused before its second
+fragment while the eight are stored, sends the whole body, evacuates four
+Docs with one held, leaves the same four keys as hit or miss as ATS did,
+and ATS on its copy serves the object and the eight as after its own
+writes, and every recorded object as cyclone predicts after its recovery.
+Negative control: readers holding nothing (`CYCLONE_READ_FAULT=unheld`),
+the read is cut short. With hit evacuation at 10%, ATS reading the object
+at full speed then caching the eight evacuates its five Docs (the
+earliest refiled from the lookaside) and serves it after; cyclone-d does
+the same (five evacuated, one refiled, the same keys, ATS on its copy
+serving it). With a size limit of 3000000 bytes (the object has 3272797),
+neither evacuates anything, and both miss; with the read given up by its
+client after 3 s at 60 KB/s, the same (negative control, done by hand:
+forced whatever the close, cyclone-d evacuates five Docs and serves the
+object). Ranges read by cyclone-d --writable inside the first fragment,
+in the second, across their boundary and at the end are the object's
+bytes. Unit tests: a reader's block
+evacuated and left, its fragments moved; released while its Doc is read;
+taken over by a scan; the hit window around the stripe's end. Not reached
+by a check: a 304 or 412 counting as a hit; several readers of one
+object.
 
 ### Adding an alternate to a cached object (`CacheVC::updateVector`)
 

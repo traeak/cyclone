@@ -113,6 +113,11 @@ pub const Chain = struct {
     complete: bool,
     /// Inconsistencies found on the way, in plain words.
     problems: []const []const u8,
+    /// The earliest fragment (the body's first Doc, not the head), as
+    /// found, whether or not the range starts there: ATS reads it first
+    /// (`openReadStartEarliest`) and its reader holds it
+    /// (`begin_read`). Null for a body in the head, or when it is missing.
+    earliest: ?Fragment = null,
 };
 
 /// Body bytes `[start, end)`.
@@ -205,6 +210,7 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
     const want: ByteRange = if (range) |r| r.resolve(size) orelse return error.Unsatisfiable else .{ .start = 0, .end = size };
 
     var covered: u64 = 0;
+    var earliest: ?Fragment = null;
     if (key.eql(&head.doc.key)) {
         // The data is in the head Doc (`if (key == doc->key)`).
         const n = head.doc.dataLen();
@@ -236,11 +242,14 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
             var arena_probe: std.heap.ArenaAllocator = .init(cache.gpa);
             defer arena_probe.deinit();
             const p = try cache.probe(arena_probe.allocator(), head.stripe, &key);
-            if (p.hit(.earliest) == null) {
+            if (p.hit(.earliest)) |e| {
+                covered = frag_offsets[i - 1];
+                earliest = .{ .index = 0, .key = key, .body_start = 0, .offset = e.offset, .approx_size = e.dir.approxSize(), .dir = e.dir, .mark = e.mark, .doc = e.doc, .data_len = e.doc.?.dataLen() };
+            } else {
                 try frags.append(arena, .{ .index = 0, .key = key, .body_start = 0, .stale_only = p.anyMatch(.fragment) != null });
                 try problems.append(arena, try std.fmt.allocPrint(arena, "fragment 0 (key {f}) is missing, and ATS reads it before any range", .{key}));
                 walk = false;
-            } else covered = frag_offsets[i - 1];
+            }
         }
         for (0..i) |_| key = key.next();
         while (walk and covered < want.end) : (i += 1) {
@@ -280,6 +289,8 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
             key = key.next();
         }
     }
+    if (earliest == null and frags.items.len != 0 and frags.items[0].index == 0 and !frags.items[0].in_head and frags.items[0].offset != null)
+        earliest = frags.items[0];
     if (covered > size) try problems.append(arena, try std.fmt.allocPrint(arena, "the fragments hold {d} bytes, more than the object size {d}", .{ covered, size }));
     if (covered == size and alternate != null and frags.items.len != 0) {
         const last = frags.items[frags.items.len - 1].index;
@@ -295,6 +306,7 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
         .covered = covered,
         .complete = covered >= want.end and problems.items.len == 0,
         .problems = problems.items,
+        .earliest = earliest,
     };
 }
 
@@ -302,6 +314,15 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
 /// caller's buffer from the current fragment, so a transport reads as fast
 /// as it can send (or, for HTTP/2, as far as its flow-control window
 /// allows). Each fragment's Doc is checked again when reading reaches it.
+///
+/// On a stripe a writer changes (`cyclone-d --writable`) it reads as ATS's
+/// reader does: `open` reads the earliest fragment whole and holds it in
+/// the stripe's preservation table (`begin_read`), so that the writer
+/// evacuates its fragments ahead of the space it overwrites; each later
+/// fragment's entry is looked up again when reading reaches it
+/// (`openReadMain` probes each key then), so that one evacuated since is
+/// found where it went, and its Doc read whole before any of it is sent;
+/// `close` releases the hold (`close_read`).
 pub const BodyReader = struct {
     cache: *Cache,
     head: *const Head,
@@ -312,6 +333,24 @@ pub const BodyReader = struct {
     pos: u64,
     /// The current fragment's Doc has been checked.
     checked: bool = false,
+    /// With a writer: the Doc read whole (allocated with `cache.gpa`), and
+    /// which fragment of the chain it is (by `Fragment.index`).
+    doc_buf: []u8 = &.{},
+    doc_len: usize = 0,
+    doc_index: ?usize = null,
+    /// The earliest fragment's entry, held in the preservation table.
+    held: ?dir_mod.Dir = null,
+    /// `f.hit_evacuate`: at `close`, the vector and earliest fragment are
+    /// forced into the preservation table, if the read was closed as ATS
+    /// closes one with `closed > 0`.
+    hit_evacuate: bool = false,
+    /// A read began, and one failed: ATS's cache read is closed with an
+    /// error (`EHTTP_ERROR`, `closed < 0`) when it fails
+    /// (`tunnel_handler_cache_read`) or its client goes while it still
+    /// produces (`chain_abort_all`); otherwise by `HttpCacheSM::close_read`
+    /// (`closed > 0`), after the body or when none was sent.
+    started: bool = false,
+    failed: bool = false,
 
     pub const Error = error{
         /// A fragment is missing (the chain was incomplete).
@@ -323,6 +362,103 @@ pub const BodyReader = struct {
 
     pub fn init(cache: *Cache, head: *const Head, c: Chain) BodyReader {
         return .{ .cache = cache, .head = head, .chain = c, .pos = c.range.start };
+    }
+
+    fn live(r: *const BodyReader) ?*Stripe.Live {
+        return r.head.stripe.live;
+    }
+
+    /// With a writer: `openReadStartEarliest`'s read of the earliest
+    /// fragment, checked again after it (`error.FragmentChanged` if the
+    /// writer reached it), then `begin_read`. Nothing for a body in the
+    /// head, or without a writer.
+    pub fn open(r: *BodyReader) (Error || error{OutOfMemory})!void {
+        const l = r.live() orelse return;
+        const e = r.chain.earliest orelse return;
+        try r.load(e, .earliest);
+        l.lock.lockUncancelable(l.io);
+        defer l.lock.unlock(l.io);
+        const t = l.evac orelse return;
+        if (!cache_mod.read_fault.unheld) {
+            try t.acquire(e.dir.?, e.key);
+            r.held = e.dir.?;
+        }
+        r.hit_evacuate = t.hitEvacuates(l.dir.header(), e.dir.?, r.chain.object_size);
+    }
+
+    /// Ends the read: `close_read` (the hold released) and the Doc buffer
+    /// freed. Call once, after `open`, whatever happened.
+    pub fn close(r: *BodyReader) void {
+        if (r.live()) |l| if (r.held != null or r.hit_evacuate) {
+            l.lock.lockUncancelable(l.io);
+            defer l.lock.unlock(l.io);
+            if (l.evac) |t| {
+                // `openReadClose`: forced, for a read closed without an
+                // error, while both entries are valid; then `close_read`.
+                const closed_ok = !r.failed and (!r.started or r.pos >= r.chain.range.end);
+                if (r.hit_evacuate and closed_ok) if (r.chain.earliest) |e| {
+                    const h = l.dir.header();
+                    const g = r.head.stripe.geometry;
+                    const first = r.head.entry;
+                    if (dir_mod.stillValidUnder(h, g, first.dir, first.mark) and dir_mod.stillValidUnder(h, g, e.dir.?, e.mark)) {
+                        // ATS cannot fail here; a block not made is an
+                        // object not evacuated.
+                        t.forceHead(first.dir, first.dir.pinned()) catch {};
+                        t.forceHead(e.dir.?, e.dir.?.pinned()) catch {};
+                    }
+                };
+                if (r.held) |d| t.release(d);
+            }
+        };
+        r.held = null;
+        r.hit_evacuate = false;
+        if (r.doc_buf.len != 0) r.cache.gpa.free(r.doc_buf);
+        r.doc_buf = &.{};
+        r.doc_index = null;
+    }
+
+    /// Reads fragment `f`'s Doc whole into `doc_buf` and checks it, as
+    /// `handleReadDone` and `openReadReadDone` do: the entry still valid,
+    /// the Doc's magic, key and data length as found.
+    fn load(r: *BodyReader, f: Fragment, point: cache_mod.ReadFault.Point) (Error || error{OutOfMemory})!void {
+        const d = f.doc.?;
+        const n: usize = @intCast(d.len);
+        if (n > max_fragment_len) return error.FragmentChanged;
+        if (r.doc_buf.len < n) {
+            if (r.doc_buf.len != 0) r.cache.gpa.free(r.doc_buf);
+            r.doc_buf = &.{};
+            r.doc_buf = try r.cache.gpa.alloc(u8, n);
+        }
+        r.doc_index = null;
+        const io = r.cache.io;
+        cache_mod.read_fault.at(io, point);
+        const got = try r.head.stripe.span.file.readPositionalAll(io, r.doc_buf[0..n], f.offset.?);
+        if (cache_mod.read_fault.checks(point) and !dir_mod.stillValid(r.head.stripe, f.dir.?, f.mark)) return error.FragmentChanged;
+        if (got != n) return error.Truncated;
+        const now = fmt_doc.Doc.decode(r.cache.config.hash_type, r.doc_buf[0..n]);
+        if (cache_mod.read_fault.verifies(point) and (now.magic != fmt_doc.magic or !now.key.eql(&f.key) or now.dataLen() != f.data_len)) return error.FragmentChanged;
+        r.doc_len = n;
+        r.doc_index = f.index;
+    }
+
+    /// With a writer: fragment `f` (not the earliest) found again where
+    /// reading reaches it, and read whole.
+    fn loadLater(r: *BodyReader, f: Fragment) (Error || error{OutOfMemory})!void {
+        cache_mod.read_fault.at(r.cache.io, .fragment);
+        var arena_probe: std.heap.ArenaAllocator = .init(r.cache.gpa);
+        defer arena_probe.deinit();
+        const p = r.cache.probe(arena_probe.allocator(), r.head.stripe, &f.key) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.FragmentChanged,
+        };
+        const found = p.hit(.fragment) orelse return error.FragmentChanged;
+        var now = f;
+        now.offset = found.offset;
+        now.dir = found.dir;
+        now.mark = found.mark;
+        now.doc = found.doc;
+        if (found.doc.?.dataLen() != f.data_len) return error.FragmentChanged;
+        try r.load(now, .body);
     }
 
     /// Bytes left in the range.
@@ -353,9 +489,11 @@ pub const BodyReader = struct {
 
     /// Reads up to `dest.len` bytes of the range, never across a fragment
     /// boundary. Returns 0 at the end of the range.
-    pub fn read(r: *BodyReader, dest: []u8) Error!usize {
+    pub fn read(r: *BodyReader, dest: []u8) (Error || error{OutOfMemory})!usize {
         if (r.pos >= r.chain.range.end or dest.len == 0) return 0;
-        const at = try r.locate(dest.len);
+        r.started = true;
+        errdefer r.failed = true;
+        const at = try r.locateLive(dest.len);
         const n: usize = @intCast(at.len);
         switch (at.extent()) {
             .memory => |b| @memcpy(dest[0..n], b),
@@ -379,14 +517,40 @@ pub const BodyReader = struct {
         /// Offset of the bytes on the span.
         offset: u64,
         len: u64,
-        /// Offset of the bytes in the head fragment, when there.
-        in_memory: ?u64,
+        /// The bytes, when in memory (the head fragment, or a Doc read
+        /// whole).
+        memory: ?[]const u8,
 
         fn extent(l: Located) Extent {
-            if (l.in_memory) |start| return .{ .memory = l.r.head.fragment[@intCast(start)..][0..@intCast(l.len)] };
+            if (l.memory) |m| return .{ .memory = m };
             return .{ .span = .{ .file = l.r.head.stripe.span.file, .offset = l.offset, .len = l.len } };
         }
     };
+
+    /// `locate`, but with a writer each data fragment's Doc is read whole
+    /// first (the earliest by `open`, later ones found again) and its bytes
+    /// given from memory.
+    fn locateLive(r: *BodyReader, max: u64) (Error || error{OutOfMemory})!Located {
+        if (r.live() == null) return r.locate(max);
+        while (r.frag < r.chain.fragments.len) {
+            const f = r.chain.fragments[r.frag];
+            if (r.pos >= f.body_start + f.data_len) {
+                r.frag += 1;
+                continue;
+            }
+            if (f.in_head) return r.locate(max);
+            _ = f.offset orelse return error.Incomplete;
+            if (r.pos < f.body_start) return error.Incomplete; // a gap
+            if (r.doc_index != f.index) {
+                if (f.index == 0) try r.load(f, .earliest) else try r.loadLater(f);
+            }
+            const end = @min(f.body_start + f.data_len, r.chain.range.end);
+            const n = @min(max, end - r.pos);
+            const start = f.doc.?.prefixLen() + (r.pos - f.body_start);
+            return .{ .r = r, .offset = 0, .len = n, .memory = r.doc_buf[@intCast(start)..][0..@intCast(n)] };
+        }
+        return error.Incomplete;
+    }
 
     /// The next bytes at `pos`, up to `max`, in the fragment `frag` is
     /// moved to; a data fragment's Doc header checked once.
@@ -407,13 +571,13 @@ pub const BodyReader = struct {
             // A head whose body `openHead` left on the span has its Doc
             // checked already.
             if (f.in_head and start + n <= r.head.fragment.len)
-                return .{ .r = r, .offset = off + start, .len = n, .in_memory = start };
+                return .{ .r = r, .offset = off + start, .len = n, .memory = r.head.fragment[@intCast(start)..][0..@intCast(n)] };
             if (!f.in_head and !r.checked) {
                 const d = try doc_mod.readHeader(r.cache.io, r.head.stripe.span.file, r.cache.config.hash_type, off);
                 if (d.magic != fmt_doc.magic or !d.key.eql(&f.key) or d.dataLen() != f.data_len) return error.FragmentChanged;
                 r.checked = true;
             }
-            return .{ .r = r, .offset = off + start, .len = n, .in_memory = null };
+            return .{ .r = r, .offset = off + start, .len = n, .memory = null };
         }
         return error.Incomplete;
     }

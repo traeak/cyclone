@@ -29,8 +29,24 @@
 //! not evacuated. Entries keep their size, tag, head and pinned bits; only
 //! offset and phase change. Docs keep their bytes but for the serials.
 //!
-//! Not here: blocks added by readers (`begin_read`; hit evacuation, with
-//! `hit_evacuate_percent`, 0 by default), which offline do not exist.
+//! Readers add blocks too (`StripeSM::begin_read`, `PreservationTable::
+//! acquire`): a read of an object whose body is not in its vector holds a
+//! block on its earliest fragment from when that Doc is read to when the
+//! read ends (`close_read`, `release`). Such a block is evacuated whatever
+//! the pinning: its Doc written again but its entry not moved (the reader
+//! has the Doc already; neither is it in `evacuate_head`), and its next
+//! fragment, and the one after each, moved and filed, so the reader finds
+//! them when it gets there. Only `cyclone-d --writable` has readers; there
+//! the table lives as long as the stripe is served, and every use of it is
+//! under the stripe's `Live.lock`.
+//!
+//! Hit evacuation (`proxy.config.cache.hit_evacuate_percent`, 0 by
+//! default) makes more of reads: a read whose earliest fragment lies within
+//! that share of the stripe ahead of the write position
+//! (`within_hit_evacuate_window`), and whose object is no larger than
+//! `hit_evacuate_size_limit` (0: any), forces its vector and earliest
+//! fragment into the table when it ends (`openReadClose`,
+//! `force_evacuate_head`), so the object is evacuated as a pinned one is.
 
 const std = @import("std");
 const dir_fmt = @import("format/dir.zig");
@@ -92,6 +108,9 @@ pub const Block = struct {
     done: bool = false,
     pinned: bool = false,
     evacuate_head: bool = false,
+    /// Readers holding it (`readers`); 0 for a block a scan, a force or
+    /// `evacuate_fragments` made or took over.
+    readers: u32 = 0,
     /// `evac_frags`: the block's own first, then the ones
     /// `evacuate_fragments` added, the latest first after it.
     frags: std.ArrayList(Key) = .empty,
@@ -143,8 +162,12 @@ pub const Stats = struct {
     evacuated: u64 = 0,
     /// Pinned heads not evacuated: the pin had expired.
     expired: u64 = 0,
-    /// Docs read but not evacuated otherwise (no magic, an unknown key).
+    /// Docs read but not evacuated otherwise (no magic, an unknown key, the
+    /// block gone meanwhile).
     skipped: u64 = 0,
+    /// Of those evacuated, earliest fragments held by a reader: written
+    /// again, their entries left.
+    held: u64 = 0,
     /// Earliest fragments filed from the lookaside once whole.
     fixed_up: u64 = 0,
     /// Lookaside entries dropped: the vector or the alternate was gone.
@@ -163,8 +186,17 @@ pub const Table = struct {
     scan_pos: u64 = 0,
     lookaside: std.ArrayList(*Look) = .empty,
     moved: std.ArrayList(Moved) = .empty,
-    /// Seconds since the epoch, against Docs' `pinned`.
+    /// Seconds since the epoch, against Docs' `pinned`; the writer sets it
+    /// before each evacuation.
     now: u32,
+    /// `proxy.config.cache.permit.pinning`: whether scans look for pinned
+    /// heads (`scan_for_pinned_documents`).
+    pinning: bool = true,
+    /// `hit_evacuate_window` in 512-byte blocks
+    /// (`recompute_hit_evacuate_window`), and
+    /// `proxy.config.cache.hit_evacuate_size_limit`; 0 for none.
+    hit_window: i64 = 0,
+    hit_size_limit: u64 = 0,
     stats: Stats = .{},
 
     /// An empty table (`PreservationTable(len)`: `len / 16 MB + 2`
@@ -269,6 +301,7 @@ pub const Table = struct {
     /// the stripe past it; entries of the current phase only where that
     /// passes the stripe's end. Entries are not checked for validity.
     fn scanPinned(self: *Table, dir: *const Directory) !void {
+        if (!self.pinning) return;
         const g = self.geometry;
         const h = dir.header();
         const wp: u64 = @intCast(h.write_pos);
@@ -310,12 +343,94 @@ pub const Table = struct {
         x.pinned = pinned;
         x.evacuate_head = true;
         x.frags.items[0].key = .{ .hash_type = .md5 };
+        // "ensure that the block does not disappear" at a reader's release.
+        x.readers = 0;
         self.stats.scanned += 1;
+    }
+
+    /// `recompute_hit_evacuate_window`, with
+    /// `proxy.config.cache.hit_evacuate_percent` and `_size_limit`.
+    pub fn setHitEvacuate(self: *Table, percent: u32, size_limit: u64) void {
+        self.hit_window = @intCast(self.dataBlocks() * percent / 100);
+        self.hit_size_limit = size_limit;
+    }
+
+    /// `data_blocks`, in 512-byte blocks.
+    fn dataBlocks(self: *const Table) u64 {
+        const g = self.geometry;
+        return (g.len - (g.start - g.skip)) / 8192 * (8192 / block);
+    }
+
+    /// `within_hit_evacuate_window` and the size limit: whether a read of
+    /// an object of `size` bytes whose earliest fragment is `d` forces it
+    /// to be evacuated when it ends.
+    pub fn hitEvacuates(self: *const Table, h: stripe_fmt.HeaderFooter, d: Dir, size: u64) bool {
+        if (self.hit_size_limit != 0 and size > self.hit_size_limit) return false;
+        const oft: i64 = @as(i64, @intCast(d.offset())) - 1;
+        const write_off = @divTrunc(h.write_pos + @as(i64, agg_size) - @as(i64, @intCast(self.geometry.start)), block);
+        const delta = oft - write_off;
+        const data: i64 = @intCast(self.dataBlocks());
+        if (delta >= 0) return delta < self.hit_window;
+        return -delta > data - self.hit_window and -delta < data;
+    }
+
+    /// `force_evacuate_head`, for a read that hit within the window.
+    pub fn forceHead(self: *Table, d: Dir, pinned: bool) !void {
+        try self.forceEvacuateHead(d, pinned);
     }
 
     /// A pinned head put in the table as a scan would, for tests.
     pub fn forceEvacuateHeadForTest(self: *Table, d: Dir) !void {
         try self.forceEvacuateHead(d, true);
+    }
+
+    /// `PreservationTable::acquire` (`begin_read`): a reader of the object
+    /// whose earliest fragment `d` holds, keyed `key`, has read it. A
+    /// block there already gains a reader only if readers hold it; it is
+    /// not made one otherwise ("evacuations are rare").
+    pub fn acquire(self: *Table, d: Dir, key: CacheKey) !void {
+        const i = bucketOf(@intCast(d.offset()));
+        // ATS indexes the bucket unchecked; an entry's offset is always in
+        // the table.
+        if (!self.bucketValid(i)) return;
+        if (self.findIn(d, @intCast(i))) |b| {
+            if (b.readers != 0) b.readers += 1;
+            return;
+        }
+        const n = try self.gpa.create(Block);
+        errdefer self.gpa.destroy(n);
+        n.* = .{ .dir = d, .readers = 1 };
+        try n.frags.append(self.gpa, .{ .key = key, .earliest = .{ .hash_type = .md5 } });
+        errdefer n.frags.deinit(self.gpa);
+        try self.push(@intCast(i), n);
+    }
+
+    /// `PreservationTable::release` (`close_read`): the read ended. The
+    /// last reader's block goes, evacuated or not.
+    pub fn release(self: *Table, d: Dir) void {
+        const i = bucketOf(@intCast(d.offset()));
+        if (!self.bucketValid(i)) return;
+        const l = &self.buckets[@intCast(i)];
+        var j = l.items.len;
+        while (j > 0) {
+            j -= 1;
+            const b = l.items[j];
+            if (b.dir.offset() != d.offset()) continue;
+            if (b.readers != 0) {
+                b.readers -= 1;
+                if (b.readers == 0) {
+                    self.freeBlock(b);
+                    _ = l.orderedRemove(j);
+                }
+            }
+            return;
+        }
+    }
+
+    /// Readers holding the block at `d`'s offset, for tests.
+    pub fn readersOf(self: *const Table, d: Dir) ?u32 {
+        const b = self.find(d) orelse return null;
+        return b.readers;
     }
 
     /// `PreservationTable::cleanup`: drops evacuated blocks the write
@@ -397,12 +512,18 @@ pub const Table = struct {
         return @min(b.dir.approxSize(), end - at);
     }
 
-    /// `evacuateDocReadDone`: what to do with `b`'s Doc, read into `bytes`
-    /// (allocated with the table's allocator; taken). Returns the Doc to
-    /// write again, or null (and frees `bytes`) when it is not.
-    pub fn readDone(self: *Table, dir: *const Directory, b: *Block, bytes: []u8) !?Evacuator {
+    /// `evacuateDocReadDone`: what to do with the Doc of the block `range`
+    /// gave at `at` (its entry), read into `bytes` (allocated with the
+    /// table's allocator; taken). The block is found again by offset: a
+    /// reader may have released it while its Doc was read. Returns the Doc
+    /// to write again, or null (and frees `bytes`) when it is not.
+    pub fn readDone(self: *Table, dir: *const Directory, at: Dir, bytes: []u8) !?Evacuator {
         var keep = false;
         defer if (!keep) self.gpa.free(bytes);
+        const b = self.find(at) orelse {
+            self.stats.skipped += 1;
+            return null;
+        };
         if (bytes.len < header_len) {
             self.stats.skipped += 1;
             return null;
@@ -413,12 +534,12 @@ pub const Table = struct {
             self.stats.skipped += 1;
             return null;
         }
-        // No readers offline: a pinned block's pin decides.
-        if (b.pinned and d.pinned < self.now) {
+        // A pin decides only where no reader holds the block.
+        if (b.pinned and b.readers == 0 and d.pinned < self.now) {
             self.stats.expired += 1;
             return null;
         }
-        var ev: Evacuator = .{ .bytes = bytes, .overwrite = b.dir, .key = d.key, .earliest_key = .{ .hash_type = .md5 } };
+        var ev: Evacuator = .{ .bytes = bytes, .overwrite = at, .key = d.key, .earliest_key = .{ .hash_type = .md5 } };
         if (b.dir.head() and b.evacuate_head) {
             if (sameTag(b.dir, &d.first_key)) {
                 // A vector: written again as it is.
@@ -447,7 +568,8 @@ pub const Table = struct {
             self.stats.skipped += 1;
             return null;
         }
-        if (!b.dir.head() or !sameTag(b.dir, &d.first_key)) try self.evacuateFragments(dir, d.key.next(), ev.earliest_key);
+        if (!b.dir.head() or !sameTag(b.dir, &d.first_key)) try self.evacuateFragments(dir, d.key.next(), ev.earliest_key, b.readers == 0);
+        if (b.readers != 0 and b.dir.head() and !b.evacuate_head) self.stats.held += 1;
         if (approx > bytes.len) {
             const grown = try self.gpa.realloc(bytes, @intCast(approx));
             @memset(grown[bytes.len..], 0);
@@ -459,23 +581,27 @@ pub const Table = struct {
     }
 
     /// `evacuate_fragments`: a block for every valid entry of `key` but
-    /// heads, or the key added to the block already there.
-    fn evacuateFragments(self: *Table, dir: *const Directory, key: CacheKey, earliest: CacheKey) !void {
+    /// heads, or the key added to the block already there; with `force`
+    /// (the block evacuated has no readers), readers no longer hold it.
+    fn evacuateFragments(self: *Table, dir: *const Directory, key: CacheKey, earliest: CacheKey, force: bool) !void {
         const slot = Slot.of(&key, self.geometry.segments, self.geometry.buckets);
         var after: ?u16 = null;
         while (try dir.probe(slot, after)) |hit| {
             after = hit.index;
             if (hit.dir.head()) continue;
-            if (self.find(hit.dir)) |b| {
+            const b = if (self.find(hit.dir)) |b| blk: {
                 try b.frags.insert(self.gpa, 1, .{ .key = key, .earliest = earliest });
-            } else {
+                break :blk b;
+            } else blk: {
                 const i = bucketOf(@intCast(hit.dir.offset()));
                 if (!self.bucketValid(i)) continue;
                 const n = try self.gpa.create(Block);
                 n.* = .{ .dir = hit.dir };
                 try n.frags.append(self.gpa, .{ .key = key, .earliest = earliest });
                 try self.push(@intCast(i), n);
-            }
+                break :blk n;
+            };
+            if (force) b.readers = 0;
         }
     }
 
@@ -687,4 +813,34 @@ test "evac_range takes the lowest offset in the first bucket that has one" {
     // A block evacuated already is not forced again.
     try t.forceEvacuateHead(b1.dir, true);
     try testing.expect(t.range(s, s + 64 * 1024 * 1024, 0) == null);
+}
+
+test "the hit evacuation window: within a share of the stripe past AGG_SIZE, around its end" {
+    const g: Geometry = .{ .skip = 0, .len = 256 * 1024 * 1024, .segments = 1, .buckets = 16, .start = 4096 };
+    var t = try Table.init(testing.allocator, g, 0);
+    defer t.deinit();
+    t.setHitEvacuate(10, 0);
+    // (256 MB - 4 KB) / 8 KB store blocks, in 512-byte blocks.
+    try testing.expectEqual(@as(i64, 32767 * 16 / 10), t.hit_window);
+    var h = std.mem.zeroInit(stripe_fmt.HeaderFooter, .{ .write_pos = @as(i64, @intCast(g.start + 100 * 1024 * 1024)) });
+    const write_off: u64 = 104 * 2048; // write_pos + AGG_SIZE, in blocks
+    var d: Dir = .empty;
+    d.setOffset(write_off + 1 + 1000);
+    try testing.expect(t.hitEvacuates(h, d, 1));
+    d.setOffset(write_off + 1 + @as(u64, @intCast(t.hit_window)));
+    try testing.expect(!t.hitEvacuates(h, d, 1));
+    // Within AGG_SIZE of the write position: no.
+    d.setOffset(write_off);
+    try testing.expect(!t.hitEvacuates(h, d, 1));
+    // Near the end, the window goes on from the start.
+    h.write_pos = @intCast(g.start + 250 * 1024 * 1024);
+    d.setOffset(1001);
+    try testing.expect(t.hitEvacuates(h, d, 1));
+    d.setOffset(60001);
+    try testing.expect(!t.hitEvacuates(h, d, 1));
+    // The size limit.
+    t.setHitEvacuate(10, 1000);
+    d.setOffset(1001);
+    try testing.expect(!t.hitEvacuates(h, d, 1001));
+    try testing.expect(t.hitEvacuates(h, d, 1000));
 }

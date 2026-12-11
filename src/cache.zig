@@ -18,13 +18,27 @@ const doc = @import("doc.zig");
 /// reading at that point (a negative control).
 pub const ReadFault = struct {
     pause: ?[]const u8 = null,
+    /// Every check after reading at `point` skipped.
     unchecked: bool = false,
+    /// With a writer, the check of a Doc read whole (magic, key, data
+    /// length) skipped at `point`; the entry's validity still checked.
+    unverified: bool = false,
+    /// Readers hold nothing in the preservation table (`begin_read`
+    /// skipped; check 25's control).
+    unheld: bool = false,
     point: Point = .body,
 
     pub const Point = enum {
-        /// `BodyReader`: after a data fragment's Doc header is checked,
-        /// before its data is read.
+        /// `BodyReader`: before a data fragment's data is read (without a
+        /// writer, after its Doc header is checked; with one, a later
+        /// fragment's whole Doc, after its entry is looked up again).
         body,
+        /// `BodyReader.open` with a writer: before the earliest fragment's
+        /// Doc is read (before the answer).
+        earliest,
+        /// `BodyReader` with a writer: before a later fragment is looked
+        /// up again.
+        fragment,
         /// `Cache.probe`: after the candidates' Doc headers are read,
         /// before they are checked again.
         probe,
@@ -53,6 +67,11 @@ pub const ReadFault = struct {
     /// Whether the check after reading at `p` runs.
     pub fn checks(f: ReadFault, p: Point) bool {
         return !(f.unchecked and f.point == p);
+    }
+
+    /// Whether a Doc read whole at `p` is checked to be the one found.
+    pub fn verifies(f: ReadFault, p: Point) bool {
+        return !((f.unchecked or f.unverified) and f.point == p);
     }
 };
 pub var read_fault: ReadFault = .{};
