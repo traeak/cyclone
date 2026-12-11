@@ -201,13 +201,27 @@ under way goes as ATS's read while writer does (`openReadFromWriter`,
   cached (ATS's test comes before the alternate is chosen).
 - A store that ends while the read waits for its first fragment leaves an
   ordinary read; a later store of the URL is not followed (`writer_done`).
-- Not ported: hit evacuation for such a read (ATS's read from a writer
-  never sets `first_dir`, which `openReadClose` tests; what it does with
-  it is not worked out); a header update (`PATCH`) or alternate delete
+- Hit evacuation (`--hit-evacuate-percent`) for such a read is ATS's,
+  quirk included. ATS's read from a writer never sets `first_dir`
+  (`Cache::open_read` goes to `Lwriter` before it does), so it is the
+  cleared `Dir` every new CacheVC has, and `openReadClose` forces
+  anything only while `dir_valid(&first_dir)`, which a cleared `Dir`
+  passes in phase 0 and fails in phase 1. So a read following a store,
+  marked as any read is (its earliest fragment in the window, the size
+  limit against the writer's length), has its earliest fragment
+  evacuated ahead of the writes when the stripe is in phase 0 as it
+  closes, and nothing in phase 1; never the vector, so the object is lost
+  all the same once the writes pass its head. (ATS also forces the cleared `Dir` itself, a
+  block at offset 0 that `evac_range` never takes: left out.) Checked by
+  `tools/fixture/check-rwwhit.sh` (check 31) against a debug ATS master,
+  below.
+- Not ported: a header update (`PATCH`) or alternate delete
   under way (they are written whole under the stripe's lock, so a read
-  never meets one); reading the body of a store that ended from its
-  buffers (cyclone files the store before it ends). `/v1/object`,
-  lookups and reads with `alt` read the directory alone.
+  never meets one); hit evacuation for a 304 or 412 answered from such a
+  read (ATS opens and closes the read for them too; not checked);
+  reading the body of a store that ended from its buffers (cyclone files
+  the store before it ends). `/v1/object`, lookups and reads with `alt`
+  read the directory alone.
 
 Checked by `tools/fixture/check-rww.sh` (check 26) against ATS master on
 copies of the wrapped fixture: ATS fetching 3000000-byte objects from an
@@ -233,6 +247,20 @@ by a check: conditionals on a store under way, a read choosing an older
 alternate while a store adds another, several reads of one store, a read
 waiting at SIGTERM; the window in which a store ends between a read's
 lookup and its wait (the read looks once more) is from the source.
+
+Check 31 (`tools/fixture/check-rwwhit.sh`) runs ATS with
+`hit_evacuate_percent` 100 on copies of the wrapped fixture: a
+3000000-byte object held at a gate, a second GET following the writer,
+then 34 objects of 4 MB that lap the 128 MB stripe. With the stripe in
+phase 1 (the fixture as it is), ATS marks the read (`cache_hit_evac`) and
+evacuates nothing; in phase 0 (13 objects first) it evacuates 3 Docs,
+the earliest fragment and those after it, one earliest fragment filed
+from the lookaside; with no second GET, nothing
+(the control). Its object is lost after the lap in each. cyclone-d with
+the same stores as PUTs evacuates as many Docs in each case, as many held
+by a reader and refiled, and loses the object too. Negative controls by hand: forcing in both phases (phase 1:
+3 Docs, ATS 0) and never forcing (phase 0: 0, ATS 3) each fail the
+check.
 
 ### Conditional requests
 

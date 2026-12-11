@@ -62,8 +62,19 @@ pub const Reader = struct {
     doc_buf: []u8 = &.{},
     data: []const u8 = &.{},
     data_start: u64 = 0,
-    /// The earliest fragment's entry, held in the preservation table.
+    /// The earliest fragment's entry, held in the preservation table, and
+    /// when it was found (to test it again at `close`).
     held: ?dir_mod.Dir = null,
+    held_mark: dir_mod.Mark = .{ .cycle = 0 },
+    /// The last fragment `fetch` found: its lap.
+    mark: dir_mod.Mark = .{ .cycle = 0 },
+    /// `f.hit_evacuate`, from the earliest fragment (`openReadStartEarliest`
+    /// on this path too), the size the writer's `vio.nbytes`.
+    hit_evacuate: bool = false,
+    /// As `object.BodyReader`'s: whether ATS would close the read with
+    /// `closed > 0`.
+    started: bool = false,
+    failed: bool = false,
 
     pub const Error = error{
         /// The store ended without the fragment: cut off or failed.
@@ -79,7 +90,9 @@ pub const Reader = struct {
     }
 
     /// `openReadStartEarliest` from the writer's earliest key: its Doc read
-    /// whole, then `begin_read`.
+    /// whole, then `begin_read`, and whether the read hit-evacuates
+    /// (`within_hit_evacuate_window`, the size limit against the writer's
+    /// length).
     pub fn open(r: *Reader) Error!void {
         const d = try r.fetch();
         const l = r.stripe.live orelse return;
@@ -88,18 +101,42 @@ pub const Reader = struct {
         const t = l.evac orelse return;
         try t.acquire(d, r.key);
         r.held = d;
+        r.held_mark = r.mark;
+        r.hit_evacuate = t.hitEvacuates(l.dir.header(), d, r.body_len);
     }
 
-    /// `close_read`: the hold released, the Doc buffer freed. Hit
-    /// evacuation is not ported: ATS's read from a writer never sets the
-    /// `first_dir` that `openReadClose` tests.
+    /// `openReadClose`, then `close_read`: the hold released, the Doc
+    /// buffer freed.
+    ///
+    /// Hit evacuation as ATS's read from a writer does it: that read never
+    /// sets `first_dir` (`Cache::open_read` goes to `Lwriter` before
+    /// `c->first_dir = result`), so it is the cleared `Dir` every new
+    /// CacheVC has (`Dir()`, `dir_clear`). `openReadClose` forces it and
+    /// the earliest fragment only while `dir_valid(&first_dir)`, which for
+    /// offset 0, phase 0 holds in phase 0 (`vol_in_phase_valid`: -1 below
+    /// any write position) and never in phase 1 (`vol_out_of_phase_valid`).
+    /// So in phase 0 the earliest fragment is forced, and never the
+    /// vector; in phase 1 nothing is. The block forced for the cleared
+    /// `Dir` is left out: at offset 0 `evac_range` (from offset 1) never
+    /// takes it, so it is never done and never freed, and nothing finds
+    /// it.
     pub fn close(r: *Reader) void {
         if (r.held) |d| if (r.stripe.live) |l| {
             l.lock.lockUncancelable(l.io);
             defer l.lock.unlock(l.io);
-            if (l.evac) |t| t.release(d);
+            if (l.evac) |t| {
+                const closed_ok = !r.failed and (!r.started or r.pos >= r.range.end);
+                const h = l.dir.header();
+                if (r.hit_evacuate and closed_ok and h.phase == 0 and dir_mod.stillValidUnder(h, r.stripe.geometry, d, r.held_mark)) {
+                    // ATS cannot fail here; a block not made is an
+                    // object not evacuated.
+                    t.forceHead(d, d.pinned()) catch {};
+                }
+                t.release(d);
+            }
         };
         r.held = null;
+        r.hit_evacuate = false;
         if (r.doc_buf.len != 0) r.cache.gpa.free(r.doc_buf);
         r.doc_buf = &.{};
     }
@@ -110,6 +147,8 @@ pub const Reader = struct {
     /// writer (`is_pread_capable` false).
     pub fn read(r: *Reader, dest: []u8) Error!usize {
         if (r.pos >= r.range.end or dest.len == 0) return 0;
+        r.started = true;
+        errdefer r.failed = true;
         while (true) {
             const end = r.data_start + r.data.len;
             if (r.pos >= end) {
@@ -147,6 +186,7 @@ pub const Reader = struct {
             };
             if (p.hit(if (r.index == 0) .earliest else .fragment)) |c| {
                 try r.load(c);
+                r.mark = c.mark;
                 return c.dir;
             }
             switch (r.hook.wait(r.hook.ctx, r.stripe, r.first_key, r.owner, r.index)) {

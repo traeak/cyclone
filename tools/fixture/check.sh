@@ -880,4 +880,18 @@ else
   echo "skip  entries a read removes, as ATS's read removes them (needs ATS_PREFIX and $wfix)"
 fi
 
+# 31. Hit evacuation for a read following a store (check-rwwhit.sh): ATS's
+#     read from a writer forces the earliest fragment in phase 0 and
+#     nothing in phase 1 (its first_dir is a cleared Dir), never the
+#     vector; cyclone-d evacuates as many Docs as ATS when the writes lap
+#     the stripe, in each phase and with no read (the control). Needs a
+#     debug ATS (its cache_evac lines) and the wrapped fixture.
+if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
+  out=$("$(dirname "$0")/check-rwwhit.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  check "hit evacuation for a read following a store, as ATS's" "0 problems" "$(echo "$out" | tail -1)"
+else
+  echo "skip  hit evacuation for a read following a store (needs ATS_PREFIX and $wfix)"
+fi
+
 exit $fail

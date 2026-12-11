@@ -577,6 +577,10 @@ pub const Service = struct {
         const status: u16 = @intCast(@max(0, f.status));
         const code = conditional.evaluate(req.fields, f.fields, status, f.received);
         const ranged = range != null and code == 200 and conditional.ifRangeValid(req.fields, f.fields);
+        // Not ported: ATS's read from the writer is opened (its earliest
+        // fragment read) and closed for a 304 or 412 too, which in phase 0
+        // with hit evacuation forces the earliest fragment (`touch` does
+        // it for a cached object); not checked against ATS, so left out.
         switch (code) {
             304 => return notModified(arena, svc.cache.io, key_text, null, f.fields),
             412 => return preconditionFailed(arena, svc.cache.io),

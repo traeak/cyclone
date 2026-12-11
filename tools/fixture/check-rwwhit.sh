@@ -1,0 +1,190 @@
+#!/bin/sh
+# Hit evacuation for a read following a store (check 31): ATS's read
+# from a writer never sets first_dir (Cache::open_read goes to Lwriter
+# first), so it is the cleared Dir of a new CacheVC, and openReadClose
+# forces anything only while dir_valid(&first_dir): in phase 0, where it
+# then forces the earliest fragment (and the cleared Dir, at offset 0,
+# which evac_range never takes), never the vector; in phase 1, nothing.
+#
+# usage: tools/fixture/check-rwwhit.sh WRAPPED_FIXTURE ATS_PREFIX
+#
+# ATS master (a debug build: its cache_evac and cache_hit_evac lines are
+# read), hit_evacuate_percent 100 (every entry in the window), on copies
+# of the wrapped fixture (one 128 MB stripe, in phase 1): a 3000000-byte
+# object fetched from an origin that holds the rest of its body at a gate
+# (gate_origin.py), a second GET 1.5 s later following the writer, the
+# gate opened 2 s after that; then 34 objects of 4 MB, which lap the
+# stripe past it. Cases:
+#  p1     as the fixture is, phase 1: the read is marked (cache_hit_evac),
+#         nothing forced, nothing evacuated.
+#  p0     13 objects of 4 MB first, which wrap the stripe into phase 0:
+#         the earliest fragment forced, it and the fragments after it
+#         evacuated as the writes pass them.
+#  alone  as p0 with no second GET (the control): nothing evacuated.
+# In each, the object is lost after the lap: its vector was not forced.
+# cyclone-d --writable --hit-evacuate-percent 100 on more copies, the
+# uploads held the same way (cut.py), a GET following, the same objects
+# stored with PUTs: as many Docs evacuated as ATS in each case, as many
+# of them earliest fragments held by a reader and refiled from the
+# lookaside, and the object lost.
+#
+# Ends with "N problems". KEEP=1 keeps the scratch directory.
+set -eu
+
+fix=$(cd "${1:?usage: $0 WRAPPED_FIXTURE ATS_PREFIX}" && pwd)
+prefix=$(cd "${2:?usage: $0 WRAPPED_FIXTURE ATS_PREFIX}" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+bin=$(cd "$here/../.." && pwd)/zig-out/bin
+proxy_port=18180
+dport=18181
+origin_port=18081
+tmp=$(mktemp -d)
+ts_pid=
+d_pid=
+origin_pid=
+problems=0
+cleanup() {
+  for p in $ts_pid $d_pid $origin_pid; do kill "$p" 2>/dev/null || true; done
+  if [ -z "${KEEP:-}" ]; then rm -rf "${tmp:?}"; else echo "kept $tmp"; fi
+}
+trap cleanup EXIT INT TERM
+. "$here/ats-lib.sh"
+
+mkdir -p "$tmp/o"
+python3 -I "$here/gate_origin.py" $origin_port "$tmp/o" > /dev/null 2>&1 &
+origin_pid=$!
+enc() { echo "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's|/|%2F|g' -e 's/?/%3F/g' -e 's/&/%26/g'; }
+len=3000000
+big=4000000
+
+# --- ATS ---
+# ats_x NAME [alone]: /rww/NAME fetched with a second GET following it
+# (or none), the gate opened 2 s later.
+ats_x() {
+  u="http://127.0.0.1:$proxy_port/rww/$1?len=$len&sent=1500000"
+  curl -s -H 'Host: origin.test' -o /dev/null "$u" &
+  a=$!
+  b=
+  sleep 1.5
+  if [ "${2:-}" != alone ]; then
+    curl -s -H 'Host: origin.test' -o "$tmp/$1.b" -D "$tmp/$1.h" "$u" &
+    b=$!
+  fi
+  sleep 2
+  touch "$tmp/o/$1.gate"
+  wait "$a" || true
+  if [ -n "$b" ]; then wait "$b" || true; fi
+  settle
+}
+# ats_fill PREFIX N: N objects of 4 MB, whole at once.
+ats_fill() {
+  for i in $(seq "$2"); do
+    touch "$tmp/o/$1$i.gate"
+    curl -s -H 'Host: origin.test' -o /dev/null "http://127.0.0.1:$proxy_port/rww/$1$i?len=$big&sent=0"
+  done
+  settle
+}
+# ats_case NAME 0|1 [alone]: the case; NAME.ev the Docs evacuated, NAME.marked
+# the reads marked for hit evacuation, NAME.after the object's status after
+# the lap (only-if-cached).
+ats_case() {
+  copy "$tmp/$1"
+  PROXY_CONFIG_DIAGS_DEBUG_ENABLED=1 PROXY_CONFIG_DIAGS_DEBUG_TAGS="cache_evac|cache_hit_evac|dir_lookaside" \
+    PROXY_CONFIG_CACHE_HIT_EVACUATE_PERCENT=100 start_ats "$tmp/$1" "$tmp/$1.ts"
+  if [ "$2" = 0 ]; then ats_fill "w$1" 13; fi
+  ats_x "x$1" "${3:-}"
+  grep -c "(cache_hit_evac) dir:" "$tmp/$1.ts" > "$tmp/$1.marked" || true
+  ats_fill "l$1" 34
+  grep -c "evacuateDocDone .*new_o" "$tmp/$1.ts" > "$tmp/$1.ev" || true
+  # As check 25 counts them: earliest fragments evacuated while a reader
+  # held them (their next fragment chained without force), and earliest
+  # fragments filed from the lookaside.
+  grep -c "next fragment .* force 0$" "$tmp/$1.ts" > "$tmp/$1.held" || true
+  grep -c "(dir_lookaside) fixup" "$tmp/$1.ts" > "$tmp/$1.fixed" || true
+  curl -s -o /dev/null -w '%{http_code}' -H 'Host: origin.test' -H 'Cache-Control: only-if-cached' \
+    "http://127.0.0.1:$proxy_port/rww/x$1?len=$len&sent=1500000" > "$tmp/$1.after" || true
+  stop_ats "$tmp/$1.ts"
+  phase=$("$bin/cyc-doc" stripe $(spans_of "$tmp/$1") 2>/dev/null | sed -n 's/^write_pos .* phase \([01]\),.*/\1/p')
+  echo "  ATS $1: read marked $(cat "$tmp/$1.marked") time(s), $(cat "$tmp/$1.ev") Docs evacuated ($(cat "$tmp/$1.held") held, $(cat "$tmp/$1.fixed") refiled), the object after: $(cat "$tmp/$1.after"); phase at the end $phase"
+}
+ats_case p1 1
+ats_case p0 0
+ats_case alone 0 alone
+
+# --- cyclone-d ---
+start_d() { # DIR LOG
+  "$bin/cyclone-d" $(spans_of "$1") --writable --sync-interval 0 --hit-evacuate-percent 100 --listen "127.0.0.1:$dport" > "$2" 2>&1 &
+  d_pid=$!
+  for _ in $(seq 100); do
+    curl -s -o /dev/null "http://127.0.0.1:$dport/v1/stripes" && return 0
+    sleep 0.1
+  done
+  problem "cyclone-d did not start: $(tail -2 "$2")"
+}
+stop_d() {
+  kill -TERM "$d_pid"
+  wait "$d_pid" || problem "cyclone-d exit status $?"
+  d_pid=
+}
+# d_put NAME SIZE: http://.../rww/NAME stored whole.
+d_put() {
+  touch "$tmp/$1.gate"
+  out=$(python3 -I "$here/cut.py" $dport "$(enc "http://127.0.0.1:$origin_port/rww/$1")" "$2" 0 gate "$tmp/$1.gate" 2>&1)
+  echo "$out" | grep -q "^201 " || problem "cyclone-d: the PUT of /rww/$1: $out"
+}
+# d_x NAME [alone]: /rww/NAME's upload held after 1500000 bytes, a GET
+# following it 1 s later (or none), the gate opened 2 s after that.
+d_x() {
+  u="http://127.0.0.1:$origin_port/rww/$1"
+  python3 -I "$here/cut.py" $dport "$(enc "$u")" $len 1500000 gate "$tmp/$1.gate" > "$tmp/$1.put" 2>&1 &
+  p=$!
+  sleep 1
+  b=
+  if [ "${2:-}" != alone ]; then
+    curl -s -o "$tmp/$1.b" -D "$tmp/$1.h" "http://127.0.0.1:$dport/v1/body?url=$(enc "$u")" &
+    b=$!
+  fi
+  sleep 2
+  touch "$tmp/$1.gate"
+  wait "$p" || true
+  if [ -n "$b" ]; then wait "$b" || true; fi
+  grep -q "^201 " "$tmp/$1.put" || problem "cyclone-d: the PUT of /rww/$1: $(cat "$tmp/$1.put")"
+}
+d_case() { # NAME 0|1 [alone]
+  copy "$tmp/c$1"
+  start_d "$tmp/c$1" "$tmp/c$1.log"
+  if [ "$2" = 0 ]; then for i in $(seq 13); do d_put "cw$1$i" $big; done; fi
+  d_x "cx$1" "${3:-}"
+  if [ "${3:-}" != alone ] && ! grep -qi "^X-Cyclone-Writer: following" "$tmp/cx$1.h"; then problem "cyclone-d $1: the GET did not follow the store: $(head -1 "$tmp/cx$1.h")"; fi
+  for i in $(seq 34); do d_put "cl$1$i" $big; done
+  curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "http://127.0.0.1:$origin_port/rww/cx$1")" > "$tmp/c$1.after" || true
+  stop_d
+  line=$(grep "evacuated .* Docs" "$tmp/c$1.log" || true)
+  n=$(echo "$line" | sed -n 's/.*evacuated \([0-9]*\) Docs.*/\1/p')
+  echo "${n:-0}" > "$tmp/c$1.ev"
+  n=$(echo "$line" | sed -n 's/.*(\([0-9]*\) earliest fragments held.*/\1/p')
+  echo "${n:-0}" > "$tmp/c$1.held"
+  n=$(echo "$line" | sed -n 's/.*, \([0-9]*\) earliest fragments refiled.*/\1/p')
+  echo "${n:-0}" > "$tmp/c$1.fixed"
+  echo "  cyclone-d $1: $(cat "$tmp/c$1.ev") Docs evacuated ($(cat "$tmp/c$1.held") held, $(cat "$tmp/c$1.fixed") refiled), the object after: $(cat "$tmp/c$1.after")"
+}
+d_case p1 1
+d_case p0 0
+d_case alone 0 alone
+
+# --- the comparison ---
+for c in p1 p0 alone; do
+  a="$(cat "$tmp/$c.ev") evacuated, $(cat "$tmp/$c.held") held, $(cat "$tmp/$c.fixed") refiled"
+  d="$(cat "$tmp/c$c.ev") evacuated, $(cat "$tmp/c$c.held") held, $(cat "$tmp/c$c.fixed") refiled"
+  if [ "$a" != "$d" ]; then problem "$c: ATS $a, cyclone-d $d"; fi
+  if [ "$(cat "$tmp/$c.after")" = 200 ]; then problem "$c: ATS still serves the object after the lap"; fi
+  if [ "$(cat "$tmp/c$c.after")" = 200 ]; then problem "$c: cyclone-d still serves the object after the lap"; fi
+done
+if [ "$(cat "$tmp/p1.marked")" != 1 ] || [ "$(cat "$tmp/p0.marked")" != 1 ]; then
+  problem "ATS did not mark the following read for hit evacuation once in each phase: $(cat "$tmp/p1.marked"), $(cat "$tmp/p0.marked")"
+fi
+if [ "$(cat "$tmp/p1.ev")" != 0 ]; then problem "phase 1: ATS evacuated $(cat "$tmp/p1.ev") Docs (none expected)"; fi
+if [ "$(cat "$tmp/p0.ev")" = 0 ]; then problem "phase 0: ATS evacuated nothing (the earliest fragment and those after it expected)"; fi
+if [ "$(cat "$tmp/alone.ev")" != 0 ]; then problem "control: with no read, ATS evacuated $(cat "$tmp/alone.ev") Docs"; fi
+echo "phase 1: the read marked, nothing evacuated, by ATS and cyclone-d ($(cat "$tmp/cp1.ev")); phase 0: $(cat "$tmp/p0.ev") Docs evacuated ($(cat "$tmp/p0.held") held, $(cat "$tmp/p0.fixed") refiled) by ATS, $(cat "$tmp/cp0.ev") ($(cat "$tmp/cp0.held"), $(cat "$tmp/cp0.fixed")) by cyclone-d; with no read: $(cat "$tmp/alone.ev") and $(cat "$tmp/calone.ev"); the object lost after the lap in each"
+echo "$problems problems"
