@@ -59,8 +59,10 @@ const usage =
     \\  --access-log        log each request to stderr
     \\  --writable          store objects (PUT). At start, ATS's recovery is run on
     \\                      every stripe and the directories written back, as ATS
-    \\                      does; refused while another process has a span open,
-    \\                      or when recovery would clear a stripe. On SIGTERM or
+    \\                      does, and a stripe ATS would clear is cleared as ATS
+    \\                      clears it; refused while another process has a span
+    \\                      open, or where a directory looks sized with another
+    \\                      --avg-obj-size. On SIGTERM or
     \\                      SIGINT the directories are written once requests end
     \\  --max-put BYTES     the longest PUT body taken (default 0: no limit but the
     \\                      stripe's; bodies are streamed to the span, not held)
@@ -314,10 +316,11 @@ pub fn main(init: std.process.Init) !void {
     const unusable = try cache.openAll();
     var store: ?cyclone.store.Store = null;
     if (writable) {
-        if (unusable != 0) cli.fatal("--writable: {d} stripe(s) have no usable directory (is --avg-obj-size right?)", .{unusable});
         const t0 = Io.Clock.awake.now(io);
         store = cyclone.store.Store.open(gpa, io, &cache, store_opts) catch |err| cli.fatal("--writable: {s}", .{switch (err) {
-            error.RecoveryClearsStripe => "ATS's recovery would clear a stripe's whole directory; start ATS on the spans once, or clear them",
+            error.ClearOnBlockDevice => "a stripe on a block device would be cleared, which is not ported; start ATS on the spans once, or clear them",
+            error.GeometryMismatch => "a stripe's entries are not where their keys put them with this --avg-obj-size (see cyc-doc stripe); nothing written",
+            error.DirectoryNotFound => "a stripe has a directory header but no footer where --avg-obj-size puts it (see cyc-doc stripe); not cleared",
             else => @errorName(err),
         }});
         const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
@@ -330,7 +333,7 @@ pub fn main(init: std.process.Init) !void {
         const ms = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
         std.debug.print("cyclone-d: directories in memory: {Bi:.1} in {d} ms\n", .{ bytes, ms });
     }
-    if (unusable != 0) std.debug.print("cyclone-d: {d} stripe(s) have no usable directory (is --avg-obj-size right?); their objects will miss\n", .{unusable});
+    if (!writable and unusable != 0) std.debug.print("cyclone-d: {d} stripe(s) have no usable directory (is --avg-obj-size right?); their objects will miss\n", .{unusable});
 
     var svc: cyclone.service.Service = .{ .cache = &cache, .select_config = select_config, .store = if (store) |*st| st else null };
     var shared: Shared = .{ .svc = &svc, .options = options, .max_connections = max_connections, .gpa = gpa };

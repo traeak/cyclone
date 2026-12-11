@@ -207,6 +207,7 @@ pub fn main(init: std.process.Init) !void {
             const ref = cache.home(&key);
             try out.print("{f}\t{d}:{d}\terror: {s}", .{ key, ref.span_index, ref.block_index, switch (err) {
                 error.NoUsableDirectory => "the stripe has no usable directory",
+                error.GeometryMismatch => "the stripe's entries are not where their keys put them with this --avg-obj-size (see cyc-doc stripe): not written",
                 error.CorruptChain => "the key's directory bucket is corrupt; nothing removed",
                 else => @errorName(err),
             } });
@@ -281,6 +282,7 @@ fn deleteAlternates(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, ca
             error.PinnedInRange => "a pinned object is in the space this would overwrite; say whether ATS permits pinning (--permit-pinning 1: evacuate it, as ATS does; 0: write over it, as ATS does)",
             error.WouldOverwriteCopyInUse => "the stripe's next sync would overwrite the directory copy in use",
             error.NoUsableDirectory => "the stripe has no usable directory",
+            error.GeometryMismatch => "the stripe's entries are not where their keys put them with this --avg-obj-size (see cyc-doc stripe): not written",
             error.CorruptChain => "the key's directory bucket is corrupt",
             else => return err,
         };

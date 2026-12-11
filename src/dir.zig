@@ -137,6 +137,54 @@ pub const ChainError = enum {
 };
 
 /// One segment of the chosen directory copy, in memory.
+/// Whether the chosen copy's entries sit where their Docs' keys put them
+/// under the stripe's geometry: for up to `max_samples` bucket heads that
+/// ATS would trust and whose Doc's `first_key` or `key` gives the entry's
+/// tag (`Slot.of`; the tag does not depend on the geometry, and a Doc
+/// written over since rarely has it), that key must also give the entry's
+/// segment and bucket. A directory read with another
+/// `avg_obj_size` than it was sized with (another bucket count, the same
+/// length) fails this; ATS cannot have that problem, so this is not an ATS
+/// check, but a guard before cyclone writes. Null when no entry could be
+/// tried (an empty directory).
+pub fn geometryConfirmed(gpa: std.mem.Allocator, io: Io, stripe: *const Stripe, hash_type: @import("hash.zig").HashType) !?bool {
+    const max_samples = 32;
+    const min_samples = 8;
+    const copy = stripe.chosen orelse return null;
+    const h = stripe.header() orelse return null;
+    const g = stripe.geometry;
+    const n: usize = @intCast(g.buckets * fmt.depth * fmt.entry_len);
+    const raw = try gpa.alloc(u8, n);
+    defer gpa.free(raw);
+    var samples: u32 = 0;
+    var matches: u32 = 0;
+    for (0..g.segments) |seg| {
+        if (try stripe.span.file.readPositionalAll(io, raw, g.entriesOffset(copy) + seg * n) != n) return error.Truncated;
+        for (0..g.buckets) |b| {
+            const d = Dir.decode(raw[b * fmt.depth * fmt.entry_len ..][0..fmt.entry_len]);
+            if (!entryValidUnder(h, g, d)) continue;
+            const doc = @import("doc.zig").readHeader(io, stripe.span.file, hash_type, contentOffset(stripe, d)) catch continue;
+            if (doc.magic != @import("format/doc.zig").magic) continue;
+            var tagged = false;
+            var placed = false;
+            for ([_]@import("key.zig").CacheKey{ doc.first_key, doc.key }) |k| {
+                const slot = fmt.Slot.of(&k, g.segments, g.buckets);
+                if (slot.tag != d.tag()) continue;
+                tagged = true;
+                if (slot.segment == seg and slot.bucket == b) placed = true;
+            }
+            if (!tagged) continue;
+            samples += 1;
+            if (placed) matches += 1;
+            if (samples == max_samples) return matches * 2 > samples;
+        }
+    }
+    // Too few to tell a wrong geometry from a stray tag among Docs
+    // written over: a wrong one on an intact cache gives max_samples.
+    if (samples < min_samples) return null;
+    return matches * 2 > samples;
+}
+
 /// A segment read from the span, as ATS has it after loading the
 /// directory: cleared if `_clear_corrupt_dir_segments` clears it. Returns
 /// its free list head. (A directory in memory was cleared when loaded.)

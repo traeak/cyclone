@@ -262,8 +262,26 @@ another process has one open (a second cyclone-d included), and it warns
 about ATS shared-memory directories, which ATS would restart from instead.
 At startup it runs ATS's startup recovery on every stripe and writes the
 recovered directory back, as ATS does before using a stripe (docs/format.md,
-"Startup recovery"); a stripe whose recovery would clear its whole
-directory is refused, and so is one with no usable directory.
+"Startup recovery"). A stripe ATS would clear at start is cleared as ATS
+clears it (`clear_dir_aio`: copy A written whole, copy B's header block,
+no recovery after), with a line "clearing cache directory of stripe ...
+(why)": no usable copy (no whole copy, the magic or version wrong, write
+positions outside the stripe) or recovery finding no valid directory
+(`no_valid_directory`, `read_error`, `stuck`: each a `goto Lclear` in
+`handle_recover_from_data`). Checked against ATS: no whole copy, write
+positions outside the stripe, and `no_valid_directory`; `read_error` and
+`stuck` follow the source only. One exception: a stripe
+with a header's magic but no footer where `--avg-obj-size` puts one is
+refused, not cleared, since a wrong `--avg-obj-size` is the likelier
+cause (ATS knows its own setting and would clear it). A wrong
+`--avg-obj-size` can also give the same directory length with fewer
+buckets: then every segment would look corrupt and be cleared. So before
+writing anything, `cyclone-d --writable`, `cyc-insert` and `cyc-delete`
+read the Docs of up to 32 entries ATS would trust whose Doc keys give
+the entry's tag, and refuse unless most of those keys also give the
+entry's segment and bucket (`dir.geometryConfirmed`; not an ATS check).
+A stripe on a block device that would be cleared is refused too: ATS
+takes a device's sector size from its geometry, which is not ported.
 
 ```
 curl -X PUT --data-binary @a.js.http \
@@ -449,8 +467,11 @@ Verified by `tools/fixture/check-store.sh` (check 17) against ATS master on
 a copy of the wrapped fixture, and on a fresh span ATS made: there,
 cyclone-d starts and stops twice without writing (a sync skips a directory
 that is not dirty, as ATS's do), stores three objects, starts again on what
-it wrote, and ATS serves the three. On the fixture: refused to start where
-recovery would clear the whole directory, the span unchanged; started and
+it wrote, and ATS serves the three. On the fixture: where recovery would clear the whole directory, the stripe
+cleared with the same bytes (but `create_time`) as ATS clears it, ATS then
+serving none of the recorded objects, and refused with `--avg-obj-size`
+wrong, the span unchanged (check 28 does the same for a stripe with no
+usable copy); started and
 stopped without storing, ATS
 then serves the same 75 objects as on the untouched copy; 40 objects of
 3 MB stored four at a time while other clients read every recorded object

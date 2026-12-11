@@ -6,8 +6,9 @@
 //!
 //! - **Opening** runs ATS's startup recovery on every stripe (`recover.zig`)
 //!   and writes the recovered directory back, as ATS does before using a
-//!   stripe; a stripe whose recovery would clear the whole directory is
-//!   refused. Each stripe then goes live (`Stripe.goLive`): readers see the
+//!   stripe; a stripe ATS would clear at start (no usable copy, or
+//!   recovery finding no valid directory) is cleared as ATS clears it
+//!   (`clearStripe`). Each stripe then goes live (`Stripe.goLive`): readers see the
 //!   directory in memory, under its lock.
 //! - **Storing** an object changes a stripe under its lock (`Owned.lock`,
 //!   as ATS's writers take the stripe's mutex), each stripe with its own
@@ -77,6 +78,9 @@ const url_mod = @import("url.zig");
 const http = @import("format/http.zig");
 const stripe_fmt = @import("format/stripe.zig");
 const evacuate = @import("evacuate.zig");
+const span_mod = @import("span.zig");
+const dir_mod = @import("dir.zig");
+const init_mod = @import("init.zig");
 
 /// Test hook for `cyclone-d` (`CYCLONE_SYNC_PAUSE`, check 18): a sync's
 /// directory write waits, once the copy is taken, while this file exists.
@@ -264,18 +268,33 @@ pub const Store = struct {
 
     /// Recovers every stripe of `cache` (all opened) as ATS would on
     /// start, writes the recovered directories back, and takes the stripes
-    /// over. Fails, changing nothing further, on a stripe with no usable
-    /// directory or one recovery would clear.
+    /// over. A stripe ATS would clear is cleared as ATS clears it
+    /// (`clearStripe`). Fails on a stripe whose directory looks sized
+    /// with another `avg_obj_size` (`error.DirectoryNotFound`), changing
+    /// nothing further.
     pub fn open(gpa: std.mem.Allocator, io: Io, cache: *Cache, opts: Options) !Store {
         var self: Store = .{ .gpa = gpa, .io = io, .cache = cache, .opts = opts };
         errdefer self.deinit();
-        if (try cache.openAll() != 0) return error.NoUsableDirectory;
+        _ = try cache.openAll();
+        // Every stripe is looked at before any is cleared.
         var it = cache.open.valueIterator();
         while (it.next()) |sp| {
+            if (sizedOtherwise(sp.*)) return error.DirectoryNotFound;
+            // Not a directory sized with another avg_obj_size: its segments
+            // would look corrupt and be cleared (`dir.geometryConfirmed`).
+            if (try dir_mod.geometryConfirmed(gpa, io, sp.*, cache.config.hash_type) == false) return error.GeometryMismatch;
+        }
+        it = cache.open.valueIterator();
+        while (it.next()) |sp| {
             const s = sp.*;
-            const h = s.header() orelse return error.NoUsableDirectory;
-            const outcome = try recover.scan(gpa, io, s.span.file, s.geometry, h);
-            if (outcome == .clear_all) return error.RecoveryClearsStripe;
+            var outcome: recover.Outcome = .unsynced;
+            if (s.header()) |h| {
+                outcome = try recover.scan(gpa, io, s.span.file, s.geometry, h);
+                if (outcome == .clear_all) try clearStripe(gpa, io, s, @tagName(outcome.clear_all), opts.insert.now);
+            } else {
+                try clearStripe(gpa, io, s, "no usable directory copy", opts.insert.now);
+            }
+            if (outcome == .clear_all) outcome = .unsynced;
 
             const o = try gpa.create(Owned);
             errdefer gpa.destroy(o);
@@ -1128,6 +1147,45 @@ pub const Store = struct {
 
 /// Writes `d` at `target` as `Directory.write` does and makes it the copy
 /// in use.
+/// Whether `s`, with no usable directory, has a header's magic but no
+/// footer where its geometry puts one: a directory sized with another
+/// `avg_obj_size` than cyclone was given, more likely than a damaged one.
+/// ATS would clear it (it knows its own setting); cyclone-d refuses it,
+/// so that a wrong `--avg-obj-size` cannot clear a cache.
+fn sizedOtherwise(s: *const Stripe) bool {
+    if (s.chosen != null or s.copies[0].magicOk() or s.copies[1].magicOk()) return false;
+    for (s.copies) |c| if (c.header) |h| if (h.magic == stripe_fmt.stripe_magic) return true;
+    return false;
+}
+
+/// `StripeSM::clear_dir_aio`, where ATS clears a stripe's directory at
+/// start: no copy usable (`handle_header_read`, `handle_dir_read`,
+/// `_dir_header_is_valid`) or recovery finding none (`Lclear` in
+/// `handle_recover_from_data`). Copy A written whole and copy B's header
+/// block (`init.clearDirectory`), then the stripe opened again from the
+/// span, as ATS goes on without recovery (`dir_init_done`).
+fn clearStripe(gpa: std.mem.Allocator, io: Io, s: *Stripe, why: []const u8, when: ?u32) !void {
+    // ATS takes a device's sector size from its geometry (Span::init,
+    // `geometry.blocksz`), not checked against a device here: refused.
+    if ((try s.span.file.stat(io)).kind != .file) return error.ClearOnBlockDevice;
+    std.debug.print("cyclone-d: clearing cache directory of stripe {s} {d}:{d} ({s}), as ATS does\n", .{ s.span.path, s.block.offset, s.block.len, why });
+    const g = s.geometry;
+    const raw = try gpa.alloc(u8, @intCast(g.dirLen()));
+    defer gpa.free(raw);
+    const sector = span_mod.hwSectorSize(s.span.file) orelse return error.NoSectorSize;
+    init_mod.clearDirectory(raw, g, sector, if (when) |t| t else Io.Clock.real.now(io).toSeconds());
+    const file = try Io.Dir.cwd().openFile(io, s.span.path, .{ .mode = .read_write });
+    defer file.close(io);
+    try file.writePositionalAll(io, raw, g.copyOffset(.a));
+    try file.writePositionalAll(io, raw[0..@intCast(init_mod.copyBHeaderLen(g))], g.copyOffset(.b));
+    try file.sync(io);
+    var again = try Stripe.open(gpa, io, s.span, s.block_index, s.avg_obj_size);
+    errdefer again.close(gpa);
+    if (again.chosen != .a) return error.ClearedCopyNotChosen;
+    s.close(gpa);
+    s.* = again;
+}
+
 fn writeDirectory(io: Io, s: *const Stripe, d: *Directory, target: stripe_fmt.Copy) !void {
     const file = try Io.Dir.cwd().openFile(io, s.span.path, .{ .mode = .read_write });
     defer file.close(io);

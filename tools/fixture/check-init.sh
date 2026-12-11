@@ -44,30 +44,6 @@ trap cleanup EXIT INT TERM
 
 awk -F'\t' 'NR > 1 { print $1 }' "$fix/manifest.tsv" | sort -u > "$tmp/all"
 
-# diff_bytes A B: "same N" when the files are equal but for N bytes of
-# create_time (8 bytes at 8 in a stripe header or footer: after a stripe
-# magic at a store block, in both files), else what differs.
-diff_bytes() {
-  python3 -I - "$1" "$2" <<'PY'
-import sys
-a, b = open(sys.argv[1], "rb").read(), open(sys.argv[2], "rb").read()
-if len(a) != len(b):
-    print(f"sizes differ: {len(a)} and {len(b)}"); sys.exit()
-magic = (0xF1D0F00D).to_bytes(4, "little")
-bad, masked, step = [], 0, 1 << 16
-for base in range(0, len(a), step):
-    if a[base:base + step] == b[base:base + step]:
-        continue
-    for o in range(base, min(base + step, len(a))):
-        if a[o] != b[o]:
-            p = o - o % 8 - 8
-            if p % 8192 == 0 and a[p:p + 4] == magic == b[p:p + 4]:
-                masked += 1
-            else:
-                bad.append(o)
-print(f"{len(bad)} bytes differ, first at {bad[0]}" if bad else f"same {masked}")
-PY
-}
 # same_bytes NAME ATS_FILE CYC_FILE
 same_bytes() {
   out=$(diff_bytes "$2" "$3")

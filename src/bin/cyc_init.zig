@@ -129,7 +129,7 @@ pub fn main(process: std.process.Init) !void {
             cli.fatal("{s}: {s}", .{ s.path, @errorName(err) });
         const st = try f.stat(io);
         if (st.kind != .file) cli.fatal("{s}: not a regular file; block devices are not ported", .{s.path});
-        sec.* = sectorSize(f.*) orelse cli.fatal("{s}: cannot read the file system's block size", .{s.path});
+        sec.* = cyclone.span.hwSectorSize(f.*) orelse cli.fatal("{s}: cannot read the file system's block size", .{s.path});
     }
     defer for (files) |f| f.close(io);
 
@@ -202,17 +202,6 @@ pub fn main(process: std.process.Init) !void {
 
 const Planned = struct { span: usize, block: span_fmt.StripeBlock, sector: u32 };
 const Header = struct { span: usize, skip: u64, raw: []const u8 };
-
-/// `hw_sector_size` as `Span::init` sets it for a file: the file system's
-/// `f_bsize` (statvfs).
-fn sectorSize(f: Io.File) ?u32 {
-    if (@import("builtin").os.tag != .linux) return null;
-    const linux = std.os.linux;
-    // struct statfs on 64-bit Linux: f_type, then f_bsize, both 8 bytes.
-    var buf: [120]u8 align(8) = undefined;
-    if (linux.errno(linux.syscall2(.fstatfs, @bitCast(@as(isize, f.handle)), @intFromPtr(&buf))) != .SUCCESS) return null;
-    return @intCast(std.mem.readInt(i64, buf[8..16], .little));
-}
 
 /// `ink_atoi64`'s suffixes, as storage.yaml sizes use them.
 fn parseBytes(text: []const u8) ?u64 {

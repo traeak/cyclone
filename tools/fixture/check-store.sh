@@ -18,8 +18,9 @@
 #     cyclone-d at once; ATS then serves the rest of step 1 and not them,
 #     the directory written on SIGTERM or by a periodic sync before a kill.
 #     Negative control: with no directory written ATS serves all three.
-#  2. Refused, changing nothing: a start where ATS's recovery would clear
-#     the whole directory. Then the objects stored, four PUTs at a time
+#  2. A start where ATS's recovery would clear the whole directory: cleared
+#     as ATS clears it (with ATS: the same bytes, and ATS then serving none
+#     of the recorded objects), refused with --avg-obj-size wrong. Then the objects stored, four PUTs at a time
 #     while other clients read recorded objects: each is read back from
 #     cyclone-d, body included, as soon as its PUT returns; at least one
 #     store synced first; every read alongside is a 200 with the recorded
@@ -210,31 +211,76 @@ if [ -n "$prefix" ]; then
   rm -rf "$tmp/del" "$tmp/delk" "$tmp/deln"
 fi
 
-# Refused: a copy whose recovery would clear the whole directory (a run cut
+# Cleared: a copy whose recovery would clear the whole directory (a run cut
 # short that cyc-insert would not allow; the length as check-insert-wrapped.sh
-# finds it). cyclone-d must not start, and must leave the span as it was.
-refused=
+# finds it). cyclone-d clears it as ATS's recovery does (Lclear,
+# clear_dir_aio): with ATS, the same bytes (but create_time) as ATS killed
+# once its cache is initialized, and ATS on cyclone-d's copy clears nothing
+# and serves none of the recorded objects. Then with --avg-obj-size wrong:
+# refused, the span unchanged.
+cleared=
 for n in $(seq 30 45); do
   copy "$tmp/c"
   args=
   for i in $(seq 1 "$n"); do args="$args $origin/long/$i $tmp/r$(((i - 1) % count + 1))"; done
   CYCLONE_INSERT_FAULT=long_run_no_directory "$bin/cyc-insert" $(spans_of "$tmp/c") $args > /dev/null 2>&1 || true
   if "$bin/cyc-doc" stripe $(spans_of "$tmp/c") --recover | grep -q "^recovery *clears the whole"; then
+    cleared=$n # before compare, which sets n
     cp --sparse=always "$tmp/c/span0.db" "$tmp/c/span0.before"
-    if timeout 20 "$bin/cyclone-d" $(spans_of "$tmp/c") --writable --listen "127.0.0.1:$((dport + 2))" > "$tmp/c.log" 2>&1; then
-      problem "cyclone-d --writable started where recovery clears the whole directory"
-    elif ! grep -q "would clear a stripe's whole directory" "$tmp/c.log"; then
-      problem "cyclone-d --writable failed, but not for recovery clearing the stripe: $(tail -1 "$tmp/c.log")"
+    if timeout 20 "$bin/cyclone-d" $(spans_of "$tmp/c") --writable --avg-obj-size 4000 --listen "127.0.0.1:$((dport + 2))" > "$tmp/c.log" 2>&1; then
+      problem "cyclone-d --writable started with --avg-obj-size wrong"
+    elif ! grep -q "not cleared" "$tmp/c.log"; then
+      problem "cyclone-d --writable with --avg-obj-size wrong failed otherwise: $(tail -1 "$tmp/c.log")"
     elif ! cmp -s "$tmp/c/span0.db" "$tmp/c/span0.before"; then
-      problem "cyclone-d --writable refused to start, but changed the span"
-    else
-      refused=$n
+      problem "cyclone-d --writable refused, but changed the span"
+    fi
+    # The same bucket count would hide a wrong value from the footer: 8100
+    # sizes the same directory length as 8000 with fewer buckets.
+    if timeout 20 "$bin/cyclone-d" $(spans_of "$tmp/c") --writable --avg-obj-size 8100 --listen "127.0.0.1:$((dport + 2))" > "$tmp/c.log" 2>&1; then
+      problem "cyclone-d --writable started with --avg-obj-size 8100"
+    elif ! grep -q "not where their keys put them" "$tmp/c.log"; then
+      problem "cyclone-d --writable with --avg-obj-size 8100 failed otherwise: $(tail -1 "$tmp/c.log")"
+    elif ! cmp -s "$tmp/c/span0.db" "$tmp/c/span0.before"; then
+      problem "cyclone-d --writable refused --avg-obj-size 8100, but changed the span"
+    fi
+    # The offline writers check the same before writing (cyc-delete's
+    # probe misses with the wrong geometry, so it writes nothing anyway).
+    "$bin/cyc-insert" $(spans_of "$tmp/c") --avg-obj-size 8100 "$origin/put/x" "$tmp/r1" > "$tmp/c.ins" 2>&1 || true
+    "$bin/cyc-delete" $(spans_of "$tmp/c") --avg-obj-size 8100 "$origin/long/1" > "$tmp/c.del" 2>&1 || true
+    grep -q "not where their keys put them" "$tmp/c.ins" || problem "cyc-insert with --avg-obj-size 8100 not refused for it: $(tail -1 "$tmp/c.ins")"
+    grep -q -e "not where their keys put them" -e "not-found" "$tmp/c.del" || problem "cyc-delete with --avg-obj-size 8100 neither refused nor missed: $(tail -1 "$tmp/c.del")"
+    cmp -s "$tmp/c/span0.db" "$tmp/c/span0.before" || problem "cyc-insert or cyc-delete with --avg-obj-size 8100 changed the span"
+    start_d "$tmp/c" "$tmp/c.log"
+    stop_d "$tmp/c.log"
+    grep -q "clearing cache directory.*(no_valid_directory)" "$tmp/c.log" || problem "cyclone-d did not clear where recovery clears the whole directory: $(tail -2 "$tmp/c.log")"
+    if [ -n "$prefix" ]; then
+      mkdir -p "$tmp/ct"
+      cp --sparse=always "$tmp/c/span0.before" "$tmp/ct/span0.db"
+      ats_init_kill "$tmp/ct" "$tmp/ct.ts"
+      grep -q "no valid directory found while recovering" "$logdir/diags.log" "$tmp/ct.ts" 2>/dev/null || problem "ATS's recovery did not clear the twin copy"
+      case $(diff_bytes "$tmp/ct/span0.db" "$tmp/c/span0.db") in
+        same*) ;;
+        *) problem "cyclone-d's clear differs from ATS's: $(diff_bytes "$tmp/ct/span0.db" "$tmp/c/span0.db")" ;;
+      esac
+      # Stores into the cleared stripe, then ATS: the three served, and
+      # none of the recorded objects.
+      start_d "$tmp/c" "$tmp/c2.log"
+      for i in 1 2 3; do
+        sh "$tmp/put1.sh" "$dport" "$tmp" "$i" "$(enc "$origin/put/$i")" > /dev/null
+      done
+      stop_d "$tmp/c2.log"
+      head -3 "$tmp/new" > "$tmp/cc.want"
+      predict "$tmp/c" cc
+      ats "$tmp/c" cc
+      compare "ATS after cyclone-d cleared the stripe and stored 3 objects" "$tmp/cc.want" "$tmp/cc.got" || true
+      recovered cc
+      rm -rf "$tmp/ct"
     fi
     break
   fi
 done
 rm -rf "$tmp/c"
-if [ -n "$refused" ]; then echo "refused to start where recovery clears the whole directory ($refused objects cut short), span unchanged"; else problem "no copy made where recovery clears the whole directory"; fi
+if [ -n "$cleared" ]; then echo "cleared where recovery clears the whole directory ($cleared objects cut short), as ATS clears it; refused with --avg-obj-size wrong (no footer, or the same length with fewer buckets)"; else problem "no copy made where recovery clears the whole directory"; fi
 
 # 2. Stores, with reads alongside.
 copy "$tmp/a"

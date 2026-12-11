@@ -19,7 +19,10 @@
 # entries of each damaged segment are counted on disk, so a reader that
 # did not clear it would serve more. Then cyclone-d --writable starts and
 # stops on the damaged copies: ATS on what it wrote back clears nothing
-# more and serves the same.
+# more and serves the same. Last, a stripe ATS clears at start (write_pos
+# outside; header serials leaving neither copy whole): cyclone-d --writable
+# clears it too, to the same bytes but create_time as ATS (killed once its
+# cache is initialized), and ATS on cyclone-d's copy clears nothing.
 #
 # Ends with "N problems".
 set -eu
@@ -112,6 +115,9 @@ elif kind in ("offset", "atmax"):  # an entry of segment 1 (or 0) one past
     big = (off + ln - 1 - start + 512) // 512 + (1 if kind == "offset" else 0)
     e[0:2] = struct.pack("<H", big & 0xffff); e[2] = (big >> 16) & 0xff; e[8:10] = struct.pack("<H", big >> 24)
     wr(seg_base(s) + i * 10, bytes(e))
+elif kind == "serials":  # neither copy whole: header serials off their footers
+    s = -1
+    wr(off + 52, struct.pack("<I", ha + 5)); wr(off + dl + 52, struct.pack("<I", hb + 7))
 elif kind == "outside":  # write_pos past the stripe
     s = -1
     wr(copy + 16, struct.pack("<q", off + ln + 8192))
@@ -217,5 +223,49 @@ for k in links offset; do
     echo "$k: cyclone-d wrote the segment back cleared; ATS clears nothing more and serves the same"
   fi
 done
+
+# cyclone-d --writable on a stripe ATS clears at start clears it as ATS
+# does: the same bytes (but create_time) as ATS killed once its cache is
+# initialized, then ATS on cyclone-d's copy clears nothing and serves none.
+d_clear() { # KIND WHY
+  mkdir -p "$tmp/t.$1" "$tmp/c.$1"
+  cp --sparse=always "$tmp/base/span0.db" "$tmp/t.$1/span0.db"
+  cp --sparse=always "$tmp/base/span0.db" "$tmp/c.$1/span0.db"
+  damage "$1" "$tmp/t.$1" > /dev/null
+  damage "$1" "$tmp/c.$1" > /dev/null
+  ats_init_kill "$tmp/t.$1" "$tmp/t.$1.ts"
+  cat "$tmp/t.$1.ts" "$logdir/diags.log" 2>/dev/null | grep -q -e "clearing cache directory" -e "no good directory, clearing" || problem "$1: ATS did not clear the directory"
+  "$bin/cyclone-d" $(spans_of "$tmp/c.$1") --writable --listen "127.0.0.1:$dport" > "$tmp/c.$1.log" 2>&1 &
+  d_pid=$!
+  for _ in $(seq 100); do
+    curl -s -o /dev/null "http://127.0.0.1:$dport/v1/stripes" && break
+    sleep 0.1
+  done
+  kill -TERM "$d_pid"
+  wait "$d_pid" || problem "$1: cyclone-d exited with an error: $(tail -2 "$tmp/c.$1.log")"
+  d_pid=
+  grep -q "clearing cache directory.*($2)" "$tmp/c.$1.log" || problem "$1: cyclone-d did not clear for $2: $(tail -2 "$tmp/c.$1.log")"
+  case $(diff_bytes "$tmp/t.$1/span0.db" "$tmp/c.$1/span0.db") in
+    same*) ;;
+    *) problem "$1: cyclone-d's clear differs from ATS's: $(diff_bytes "$tmp/t.$1/span0.db" "$tmp/c.$1/span0.db")" ;;
+  esac
+  # Negative control: the damaged copy cyclone-d never touched differs.
+  mkdir -p "$tmp/u.$1"
+  cp --sparse=always "$tmp/base/span0.db" "$tmp/u.$1/span0.db"
+  damage "$1" "$tmp/u.$1" > /dev/null
+  case $(diff_bytes "$tmp/t.$1/span0.db" "$tmp/u.$1/span0.db") in
+    same*) problem "$1: control: ATS's clear equals the damaged copy; the comparison would not see a clear missing" ;;
+  esac
+  rm -rf "$tmp/u.$1"
+  ats "$tmp/c.$1" "dc.$1"
+  if cat "$logdir/diags.log" "$tmp/dc.$1.ts" 2>/dev/null | grep -q -e "clearing cache directory" -e "no good directory, clearing"; then
+    problem "$1: ATS cleared cyclone-d's cleared copy again"
+  fi
+  served=$(awk -F'\t' '$2 == 200' "$tmp/dc.$1.got" | wc -l)
+  [ "$served" = 0 ] || problem "$1: ATS served $served after cyclone-d cleared"
+  echo "$1: cyclone-d --writable cleared the directory ($2) as ATS does, byte for byte but create_time; ATS then clears nothing and serves none"
+}
+d_clear outside "no usable directory copy"
+d_clear serials "no usable directory copy"
 
 echo "$problems problems"

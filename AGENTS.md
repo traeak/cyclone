@@ -12,9 +12,10 @@ in; docs/format.md is the on-disk format with ATS source references.
   on. Only three things write: `dir_edit.zig` writes directory copies, the
   way ATS's own sync writes them, `insert.zig` writes Docs past a
   stripe's `write_pos`, the way ATS's aggregation writes do, wrapping as
-  `agg_wrap` does, and `cyc-init` writes span headers and cleared
-  directories, the way ATS writes them when it clears a span
-  (`init.zig`). Among those Docs, with `--permit-pinning 1`, are
+  `agg_wrap` does, and `init.zig` writes span headers and cleared
+  directories, the way ATS writes them when it clears a span or a
+  stripe (`cyc-init`, and `cyclone-d --writable` at start for a stripe ATS
+  would clear). Among those Docs, with `--permit-pinning 1`, are
   pinned objects read from ahead of `write_pos` and written again
   (`evacuate.zig`, ATS's `evac_range`), their entries moved or held in
   the lookaside until the object's fragments are all moved. In

@@ -641,7 +641,9 @@ EOF
   check "cyc-insert, wrapping (${ats:-ATS not run; set ATS_PREFIX})" "0 problems" "$(echo "$out" | tail -1)"
 
   # 17. cyclone-d --writable on a copy of the wrapped fixture
-  #     (check-store.sh): objects stored over HTTP while others read, each
+  #     (check-store.sh): a stripe ATS's recovery would clear cleared as
+  #     ATS clears it (the same bytes with ATS_PREFIX), and refused with
+  #     --avg-obj-size wrong; objects stored over HTTP while others read, each
   #     readable once its PUT returns; with ATS_PREFIX, ATS serves them and
   #     exactly the recorded objects that must survive, and serves none
   #     when the directories are not written (negative control); objects

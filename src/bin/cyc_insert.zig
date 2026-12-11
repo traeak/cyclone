@@ -272,6 +272,7 @@ pub fn main(init: std.process.Init) !void {
             error.WouldOverwriteCopyInUse => "the stripe's next sync would overwrite the directory copy in use",
             error.FragmentTooLarge => "a Doc would not fit an aggregation write (4 MB)",
             error.NoUsableDirectory => "the stripe has no usable directory",
+            error.GeometryMismatch => "the stripe's entries are not where their keys put them with this --avg-obj-size (see cyc-doc stripe): not written",
             else => return err,
         };
     }

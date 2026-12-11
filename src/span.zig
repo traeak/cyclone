@@ -167,7 +167,7 @@ pub const Span = struct {
             if (b.len == 0)
                 try add(&issues, arena, .warning, "block {d}: zero length", .{i});
             if (!b.free and b.type != .http)
-                try add(&issues, arena, .note, "block {d}: cache type {d} is not HTTP", .{ i, @intFromEnum(b.type) });
+                try add(&issues, arena, .note, "block {d}: cache type {d} is not HTTP", .{ i, @backingInt(b.type) });
             for (self.blocks[0..i], 0..) |o, j| {
                 if (b.offset < o.end() and o.offset < b.end())
                     try add(&issues, arena, .warning, "block {d} overlaps block {d}", .{ i, j });
@@ -197,6 +197,17 @@ fn readHeader(io: Io, file: Io.File, size: u64, skip: u64, buf: *[fmt.header_fix
 }
 
 /// Size in bytes of a regular file or a block device.
+/// `hw_sector_size` as `Span::init` sets it for a file: the file system's
+/// `f_bsize` (statvfs).
+pub fn hwSectorSize(f: Io.File) ?u32 {
+    if (@import("builtin").os.tag != .linux) return null;
+    const linux = std.os.linux;
+    // struct statfs on 64-bit Linux: f_type, then f_bsize, both 8 bytes.
+    var buf: [120]u8 align(8) = undefined;
+    if (linux.errno(linux.syscall2(.fstatfs, @bitCast(@as(isize, f.handle)), @intFromPtr(&buf))) != .SUCCESS) return null;
+    return @intCast(std.mem.readInt(i64, buf[8..16], .little));
+}
+
 fn spanSize(io: Io, file: Io.File) !u64 {
     const st = try file.stat(io);
     if (st.kind != .block_device) return st.size;

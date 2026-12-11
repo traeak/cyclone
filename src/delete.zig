@@ -18,6 +18,7 @@ const Io = std.Io;
 const CacheKey = @import("key.zig").CacheKey;
 const Cache = @import("cache.zig").Cache;
 const Stripe = @import("stripe.zig").Stripe;
+const dir_mod = @import("dir.zig");
 const Directory = @import("dir_edit.zig").Directory;
 const Probe = @import("cache.zig").Probe;
 
@@ -69,6 +70,9 @@ pub const Deleter = struct {
     /// `Store.delete`.)
     pub fn directory(self: *Deleter, s: *Stripe) !*Directory {
         if (self.dirs.get(s)) |d| return d;
+        // Not a directory sized with another avg_obj_size: written back,
+        // it would clear every segment (`dir.geometryConfirmed`).
+        if (try dir_mod.geometryConfirmed(self.gpa, self.io, s, self.cache.config.hash_type) == false) return error.GeometryMismatch;
         const d = try self.gpa.create(Directory);
         errdefer self.gpa.destroy(d);
         d.* = try Directory.read(self.gpa, self.io, s);

@@ -192,3 +192,41 @@ if diff:
     print(f"{len(diff)} URLs, first {diff[0]}: {a.get(diff[0])} and {b.get(diff[0])}")
 PY2
 }
+# diff_bytes A B: "same N" when the files are equal but for N bytes of
+# create_time (8 bytes at 8 in a stripe header or footer: after a stripe
+# magic at a store block, in both files), else what differs.
+diff_bytes() {
+  python3 -I - "$1" "$2" <<'PY'
+import sys
+a, b = open(sys.argv[1], "rb").read(), open(sys.argv[2], "rb").read()
+if len(a) != len(b):
+    print(f"sizes differ: {len(a)} and {len(b)}"); sys.exit()
+magic = (0xF1D0F00D).to_bytes(4, "little")
+bad, masked, step = [], 0, 1 << 16
+for base in range(0, len(a), step):
+    if a[base:base + step] == b[base:base + step]:
+        continue
+    for o in range(base, min(base + step, len(a))):
+        if a[o] != b[o]:
+            p = o - o % 8 - 8
+            if p % 8192 == 0 and a[p:p + 4] == magic == b[p:p + 4]:
+                masked += 1
+            else:
+                bad.append(o)
+print(f"{len(bad)} bytes differ, first at {bad[0]}" if bad else f"same {masked}")
+PY
+}
+# ats_init_kill DIR LOG: ATS started on DIR and killed once its cache is
+# initialized, before any sync: the spans hold what it wrote at start
+# (a directory cleared, a recovery written back).
+ats_init_kill() {
+  start_ats "$1" "$2"
+  for _ in $(seq 400); do
+    grep -q "total_cache_bytes" "$2" && break
+    sleep 0.05
+  done
+  grep -q "total_cache_bytes" "$2" || problem "ATS did not initialize its cache: $(tail -2 "$2")"
+  kill -KILL $ts_pid 2>/dev/null || true
+  { wait $ts_pid; } 2>/dev/null || true
+  ts_pid=
+}
