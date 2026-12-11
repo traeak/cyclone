@@ -232,6 +232,7 @@ pub fn main(init: std.process.Init) !void {
             earliest orelse insert.randomEarliestKey(io, in.key);
     }
 
+    if (common.fragmentSizeVolume()) |v| cli.fatal("--storage: volume {d} sets fragment_size, which cyclone's writer does not port", .{v});
     if (!dry_run) try cyclone.offline.checkSafe(arena, io, common.spans.items, shm_prefix, "inserting", "insertions");
 
     const spans = try arena.alloc(cyclone.Span, common.spans.items.len);

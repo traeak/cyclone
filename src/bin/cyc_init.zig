@@ -9,10 +9,11 @@ const span_fmt = cyclone.format.span;
 const stripe_fmt = cyclone.format.stripe;
 
 const usage =
-    \\usage: cyc-init --span PATH [--size BYTES] [--name NAME]...
+    \\usage: cyc-init --storage FILE [options]
+    \\       cyc-init --span PATH [--size BYTES] [--name NAME]...
     \\                [--volume ID[=SIZE] [--use NAME[=SIZE]]...]... [options]
-    \\       cyc-init --clear --span PATH... [options]
-    \\       cyc-init --update --span PATH... [--volume ...]... [options]
+    \\       cyc-init --clear --storage FILE | --span PATH... [options]
+    \\       cyc-init --update --storage FILE | --span PATH... [--volume ...]... [options]
     \\
     \\Lay out a cache on spans and clear it, as ATS does when it clears a span:
     \\a span whose header it does not accept (a new one: "disk header
@@ -22,7 +23,13 @@ const usage =
     \\spans, and each stripe an empty directory. ATS started on the spans
     \\afterwards uses them as they are.
     \\
-    \\Give the spans and volumes as storage.yaml lists them, in its order:
+    \\Give storage.yaml itself:
+    \\  --storage FILE      ATS's storage.yaml, read as ATS reads it: its spans
+    \\                      (name, path, size, hash_seed) and volumes (id, size,
+    \\                      spans, avg_obj_size). Its span paths must be absolute
+    \\                      (ATS resolves others against its install prefix).
+    \\
+    \\Or the spans and volumes as storage.yaml lists them, in its order:
     \\  --span PATH         a span: a file that exists or a block device, its
     \\                      size the span's
     \\    --size BYTES      storage.yaml size, if smaller than the span
@@ -53,9 +60,10 @@ const usage =
     \\yet are created in the space free, and volumes there already are kept
     \\as they are, whatever their size now (ATS never grows or shrinks one);
     \\a span whose header ATS would not accept (a new span, or one whose size
-    \\changed) is cleared first. Only the span headers are written: ATS, and
-    \\cyclone-d --writable, clear a new stripe's directory when they start, as
-    \\they clear any they cannot use.
+    \\changed) is cleared first. The span headers are written, and the
+    \\directories ATS clears when it opens the cache: those of the stripes
+    \\made and of every stripe on a span cleared. The stripes kept, and
+    \\their objects, are not touched.
     \\
     \\With --clear, the spans keep their layout (span headers unchanged) and
     \\only each stripe's directory is cleared: what `traffic_server -C clear`
@@ -78,7 +86,7 @@ const usage =
     \\                      proxy.config.cache.force_sector_size (default 0)
     \\
     \\Output: one line per stripe: PATH  OFFSET:BLOCKS  volume N  cleared
-    \\(with --update: kept, or new)
+    \\(with --update: kept, or new, cleared)
     \\Exit status: 0 when every span was written, 2 on a usage error or when
     \\ATS would create no volumes (nothing is written then).
     \\
@@ -148,7 +156,23 @@ pub fn main(process: std.process.Init) !void {
         }
     }
     const spans = common.spans.items;
-    if (spans.len == 0) cli.fatal("no --span given\n\n{s}", .{usage});
+    if (spans.len == 0) cli.fatal("no --span or --storage given\n\n{s}", .{usage});
+    if (common.storage) |c| {
+        // The spans' names and sizes, and the volumes, are storage.yaml's.
+        for (sizes.items, names.items) |z, n| if (z != null or n != null) cli.fatal("--storage: the spans' size and name are storage.yaml's", .{});
+        if (volumes.items.len != 0) cli.fatal("--storage: the volumes are storage.yaml's; no --volume", .{});
+        for (spans, sizes.items, names.items) |sp, *z, *n| {
+            if (!clear) z.* = sp.size;
+            n.* = sp.name;
+        }
+        if (!clear) {
+            for (try c.layoutVolumes(arena)) |v| {
+                try volumes.append(arena, v);
+                try uses.append(arena, .empty);
+                try uses.items[uses.items.len - 1].appendSlice(arena, v.spans);
+            }
+        }
+    }
     if (clear and (volumes.items.len != 0 or replace or update)) cli.fatal("--clear keeps the layout: no --volume, --replace or --update", .{});
     if (update and replace) cli.fatal("--update keeps what ATS keeps, --replace nothing: not both", .{});
     for (volumes.items, uses.items) |*v, u| v.spans = u.items;
@@ -164,10 +188,10 @@ pub fn main(process: std.process.Init) !void {
     if (!dry_run) try cyclone.offline.checkSafe(arena, io, spans, shm_prefix, "laying out or clearing them", "spans");
 
     var stdout_buf: [4096]u8 = undefined;
-    var stdout = Io.File.stdout().writer(io, &stdout_buf);
+    var stdout = Io.File.stdout().writerStreaming(io, &stdout_buf);
     const out = &stdout.interface;
     var stderr_buf: [1024]u8 = undefined;
-    var stderr = Io.File.stderr().writer(io, &stderr_buf);
+    var stderr = Io.File.stderr().writerStreaming(io, &stderr_buf);
     const warn = &stderr.interface;
 
     // Every file is opened and checked before anything is written.
@@ -204,28 +228,17 @@ pub fn main(process: std.process.Init) !void {
         }
     } else {
         const disks = try arena.alloc(init_.Disk, spans.len);
-        // With --update, each span's stripes before, if ATS keeps its header.
-        const before = try arena.alloc([]const span_fmt.StripeBlock, spans.len);
-        for (spans, files, sizes.items, names.items, geo, disks, before) |s, f, want, name, g, *d, *b| {
+        for (spans, files, sizes.items, names.items, geo, disks) |s, f, want, name, g, *d| {
             const size = if (want) |w| @min(w, g.size) else g.size;
             const skip = s.skip orelse cyclone.span.defaultSkip(g.alignment);
             const blocks = size / span_fmt.store_block_size;
-            b.* = &.{};
             if (update) {
-                // CacheDisk::open reads the header, header_len bytes.
-                const len = init_.Disk.headerLenOf(arena, blocks, skip) catch
-                    cli.fatal("{s}: too small for a span", .{s.path});
-                const bytes = try arena.alloc(u8, len);
-                @memset(bytes, 0);
-                _ = try f.readPositionalAll(io, bytes, skip);
-                d.* = init_.Disk.open(arena, blocks, skip, bytes) catch |err| switch (err) {
+                d.* = cyclone.layout.openDisk(arena, io, f, g, s.skip, want) catch |err| switch (err) {
                     error.BadHeader => cli.fatal("{s}: a span header ATS would accept but that does not add up (num_volumes, num_diskvol_blks); not changed", .{s.path}),
                     error.SpanTooSmall => cli.fatal("{s}: too small for a span", .{s.path}),
                     else => return err,
                 };
-                if (d.cleared) {
-                    try warn.print("WARNING: disk header different for disk {s}: clearing the disk\n", .{s.path});
-                } else b.* = try arena.dupe(span_fmt.StripeBlock, d.stripeBlocks());
+                if (d.cleared) try warn.print("WARNING: disk header different for disk {s}: clearing the disk\n", .{s.path});
             } else {
                 var magic: [4]u8 = undefined;
                 if (try f.readPositionalAll(io, &magic, skip) == 4 and
@@ -238,26 +251,16 @@ pub fn main(process: std.process.Init) !void {
         }
         init_.layOut(arena, disks, volumes.items, warn) catch |err| {
             warn.flush() catch {};
-            switch (err) {
-                error.OverHundredPercent, error.NotEnoughSpace => cli.fatal("ATS would create no volumes; nothing written", .{}),
-                error.NotPorted => cli.fatal("a span used whole by a volume got no stripe; what ATS does then is not ported; nothing written", .{}),
-                error.AtsCrashes => cli.fatal("ATS master would write these span headers and then crash at every start (or use another volume's stripes); nothing written", .{}),
-                else => return err,
-            }
+            cli.fatal("{s}; nothing written", .{cyclone.layout.layOutRefusal(err) orelse return err});
         };
         try warn.flush();
-        for (disks, sector, before, 0..) |d, sec, old, si| {
+        for (disks, 0..) |d, si| {
             const raw = try arena.alloc(u8, d.header_len);
             d.encodeHeader(raw);
             try headers.append(arena, .{ .span = si, .skip = d.skip, .raw = raw });
-            for (d.stripeBlocks()) |b| {
-                if (b.free) continue;
-                const kept = for (old) |o| {
-                    if (!o.free and o.offset == b.offset and o.len == b.len and o.number == b.number) break true;
-                } else false;
-                try stripes.append(arena, .{ .span = si, .block = b, .sector = sec, .kept = kept });
-            }
         }
+        for (try cyclone.layout.stripes(arena, disks)) |p|
+            try stripes.append(arena, .{ .span = p.span, .block = p.block, .sector = sector[p.span], .kept = p.kept });
         for (disks) |d| if (d.header.num_used == 0)
             try warn.print("cyc-init: note: a span has no stripe (ATS logs no volume on it)\n", .{});
     }
@@ -266,21 +269,14 @@ pub fn main(process: std.process.Init) !void {
     // stripe's directory (clear_dir_aio).
     if (!dry_run) for (headers.items) |h| try files[h.span].writePositionalAll(io, h.raw, h.skip);
     for (stripes.items) |p| {
-        if (update) {
-            // Only headers: the directories are ATS's at its start.
-            try out.print("{s}\t{d}:{d}\tvolume {d}\t{s}\n", .{ spans[p.span].path, p.block.offset, p.block.len, p.block.number, if (p.kept) "kept" else "new" });
+        // With --update, a stripe ATS keeps keeps its directory; the others
+        // ATS clears when it opens the cache (Cache::open), and so does this.
+        if (update and p.kept) {
+            try out.print("{s}\t{d}:{d}\tvolume {d}\tkept\n", .{ spans[p.span].path, p.block.offset, p.block.len, p.block.number });
             continue;
         }
-        const g = stripe_fmt.Geometry.compute(p.block.offset, p.block.byteLen(), common.avgObjSize(p.block.number));
-        if (!dry_run) {
-            const raw = try gpa.alloc(u8, g.dirLen());
-            defer gpa.free(raw);
-            init_.clearDirectory(raw, g, p.sector, now);
-            const f = files[p.span];
-            try f.writePositionalAll(io, raw, g.copyOffset(.a));
-            try f.writePositionalAll(io, raw[0..init_.copyBHeaderLen(g)], g.copyOffset(.b));
-        }
-        try out.print("{s}\t{d}:{d}\tvolume {d}\t{s}\n", .{ spans[p.span].path, p.block.offset, p.block.len, p.block.number, if (dry_run) "would clear" else "cleared" });
+        if (!dry_run) try cyclone.layout.clearStripe(gpa, io, files[p.span], p.block, common.avgObjSize(p.block.number), p.sector, now);
+        try out.print("{s}\t{d}:{d}\tvolume {d}\t{s}{s}\n", .{ spans[p.span].path, p.block.offset, p.block.len, p.block.number, if (update) "new, " else "", if (dry_run) "would clear" else "cleared" });
     }
     if (!dry_run) for (files) |f| try f.sync(io);
     try out.flush();

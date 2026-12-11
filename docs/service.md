@@ -23,6 +23,7 @@ It takes the same span options as the tools (`--span`, `--seed`, `--skip`,
 | `--disk-directories` | read directories from the spans for each lookup instead of loading them at startup |
 | `--shutdown-timeout S` | on SIGTERM or SIGINT, how long requests in flight may take to finish (default 10) |
 | `--access-log` | one line per request on stderr: method, target, status, bytes, time |
+| `--storage FILE` | ATS's storage.yaml in place of `--span`: its spans (path, `hash_seed`) and volumes' `avg_obj_size`, read as ATS reads it; with `--writable`, also its volumes, laid out at start (see "Storing objects") |
 | `--writable` | store objects (`PUT`), new headers (`PATCH`) and deletes (`DELETE`); see "Storing objects" |
 | `--max-put BYTES` | the longest `PUT` body taken; longer gets 413 (default 0: no limit but the stripe's, a store over a lap less 20 MB refused with 409) |
 | `--body-timeout S` | a `PUT` body read waiting longer for the client ends the store with 400 (default 30; 0: never) |
@@ -276,6 +277,18 @@ With `--writable`, each Doc is read whole first, as ATS reads it (see
 With `--writable`, cyclone-d owns the spans: it refuses to start while
 another process has one open (a second cyclone-d included), and it warns
 about ATS shared-memory directories, which ATS would restart from instead.
+With `--storage`, it first does what ATS does to the spans at start with
+that storage.yaml (docs/format.md, "Spans ATS keeps"): a span whose header
+ATS would not accept is cleared, the volumes are changed to storage.yaml's
+(deleted, created, never resized), the span headers that changed are
+written, and the directories ATS clears when it opens the cache are
+cleared: those of the stripes made and of every stripe on a span cleared,
+whatever their region held, with a line for each ("cyclone-d: layout:
+... new, directory cleared"). It refuses, writing
+nothing, where ATS would make no volume, where ATS master crashes, and
+where a volume sets `fragment_size` (`cyc-insert` refuses that too: the
+writer uses `--target-fragment-size` for every stripe). Without
+`--storage`, the layout is what the span headers say.
 At startup it runs ATS's startup recovery on every stripe and writes the
 recovered directory back, as ATS does before using a stripe (docs/format.md,
 "Startup recovery"). A stripe ATS would clear at start is cleared as ATS
@@ -289,7 +302,8 @@ positions outside the stripe, and `no_valid_directory`; `read_error` and
 `stuck` follow the source only. One exception: a stripe
 with a header's magic but no footer where `--avg-obj-size` puts one is
 refused, not cleared, since a wrong `--avg-obj-size` is the likelier
-cause (ATS knows its own setting and would clear it). A wrong
+cause (ATS knows its own setting and would clear it), unless the stripe
+was made at this start (below). A wrong
 `--avg-obj-size` can also give the same directory length with fewer
 buckets: then every segment would look corrupt and be cleared. So before
 writing anything, `cyclone-d --writable`, `cyc-insert` and `cyc-delete`

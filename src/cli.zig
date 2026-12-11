@@ -7,6 +7,7 @@ const url = @import("url.zig");
 const CacheKey = @import("key.zig").CacheKey;
 const select = @import("select.zig");
 const default_avg_obj_size = @import("format/stripe.zig").default_avg_obj_size;
+const storage = @import("storage.zig");
 
 /// `--permit-pinning 0|1`: proxy.config.cache.permit.pinning of the ATS
 /// that runs on the cache, for the tools that write.
@@ -54,6 +55,10 @@ pub const SpanArg = struct {
     seed: ?[]const u8 = null,
     /// `--skip`: byte offset of the span header, when not found by probing.
     skip: ?u64 = null,
+    /// storage.yaml `name`, with `--storage`.
+    name: ?[]const u8 = null,
+    /// storage.yaml `size` in bytes, with `--storage`.
+    size: ?u64 = null,
 };
 
 /// Options every tool accepts.
@@ -67,12 +72,16 @@ pub const Common = struct {
     volume_avg_obj_size: std.ArrayList(cache.Config.VolumeSize) = .empty,
     /// `--recover`: read as a restarted ATS would.
     recover: bool = false,
+    /// `--storage FILE`: the storage.yaml read, its spans in `spans`.
+    storage: ?storage.Config = null,
 
     pub const hash_help =
         \\  --hash md5|sha256   cache key hash; ATS does not record it on disk (default: md5)
         \\
     ;
     pub const span_help =
+        \\  --storage FILE      ATS's storage.yaml, read as ATS reads it: its spans (path,
+        \\                      hash_seed) and volumes' avg_obj_size, in place of --span
         \\  --span PATH         cache span, repeatable, in storage.yaml order
         \\    --seed TEXT       name ATS hashed for this span: storage.yaml hash_seed, or
         \\                      the configured path if PATH differs (default: PATH)
@@ -99,7 +108,10 @@ pub const Common = struct {
             const name = it.value(arg);
             self.hash_type = HashType.parse(name) orelse fatal("unknown hash type '{s}'", .{name});
         } else if (std.mem.eql(u8, arg, "--span")) {
+            if (self.storage != null) fatal("--span: the spans are --storage's", .{});
             try self.spans.append(gpa, .{ .path = it.value(arg) });
+        } else if (std.mem.eql(u8, arg, "--storage")) {
+            try self.loadStorage(gpa, it.value(arg));
         } else if (std.mem.eql(u8, arg, "--seed")) {
             self.lastSpan(arg).seed = it.value(arg);
         } else if (std.mem.eql(u8, arg, "--skip")) {
@@ -110,6 +122,7 @@ pub const Common = struct {
         } else if (std.mem.eql(u8, arg, "--avg-obj-size")) {
             const text = it.value(arg);
             if (std.mem.indexOfScalar(u8, text, '=')) |eq| {
+                if (self.storage != null) fatal("--avg-obj-size VOL=N: the volumes' are --storage's", .{});
                 const vol = std.fmt.parseInt(i32, text[0..eq], 10) catch fatal("bad volume in --avg-obj-size '{s}'", .{text});
                 try self.volume_avg_obj_size.append(gpa, .{ .volume = vol, .size = parseAvg(text[eq + 1 ..]) });
             } else {
@@ -143,7 +156,43 @@ pub const Common = struct {
         return n;
     }
 
+    /// `Store::read_config`: the spans of storage.yaml in its order, each
+    /// named and seeded as ATS names and seeds it, and the volumes' own
+    /// avg_obj_size.
+    fn loadStorage(self: *Common, gpa: std.mem.Allocator, path: []const u8) !void {
+        if (self.storage != null) fatal("--storage given twice", .{});
+        if (self.spans.items.len != 0) fatal("--storage: the spans are storage.yaml's; no --span", .{});
+        if (self.volume_avg_obj_size.items.len != 0) fatal("--storage: the volumes' avg_obj_size are storage.yaml's; no --avg-obj-size VOL=N", .{});
+        var msg: []const u8 = "";
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const c = storage.load(gpa, io, path, &msg) catch |err| switch (err) {
+            error.NotYaml => fatal("--storage {s}: ATS reads a name not ending in .yaml as the legacy storage.config, which is not ported", .{path}),
+            error.Invalid => fatal("--storage: failed to load {s}: {s} (ATS runs without a cache)", .{ path, msg }),
+            else => |e| return e,
+        };
+        for (c.notes) |n| std.debug.print("cyc: note: {s}: {s}\n", .{ path, n });
+        if (c.spans.len == 0) fatal("--storage {s}: no spans", .{path});
+        for (c.spans) |s| {
+            // Layout::relative: ATS resolves a relative path against its
+            // install prefix, which cyclone does not know.
+            if (!std.fs.path.isAbsolute(s.path)) fatal("--storage: span '{s}' has the relative path '{s}', which ATS resolves against its install prefix: give it absolute", .{ s.name, s.path });
+            try self.spans.append(gpa, .{ .path = s.path, .seed = s.hash_seed, .name = s.name, .size = if (s.size > 0) s.size else null });
+        }
+        for (c.volumes) |v| if (v.avg_obj_size > 0)
+            try self.volume_avg_obj_size.append(gpa, .{ .volume = v.volume.number, .size = @intCast(v.avg_obj_size) });
+        self.storage = c;
+    }
+
+    /// The volumes of `--storage` that set `fragment_size`, which the
+    /// writing tools do not port: the first, or null.
+    pub fn fragmentSizeVolume(self: *const Common) ?i32 {
+        const c = self.storage orelse return null;
+        for (c.volumes) |v| if (v.fragment_size > 0) return v.volume.number;
+        return null;
+    }
+
     fn lastSpan(self: *Common, flag: []const u8) *SpanArg {
+        if (self.storage != null) fatal("{s}: the spans are --storage's", .{flag});
         if (self.spans.items.len == 0) fatal("{s} must follow a --span", .{flag});
         return &self.spans.items[self.spans.items.len - 1];
     }

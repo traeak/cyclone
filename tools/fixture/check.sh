@@ -50,11 +50,24 @@ for r in json.load(sys.stdin):
 check "stripe assignment table" "$want" "$got"
 
 # 4. Every cached URL is a hit: one tag match, a valid head entry, and its
-#    Doc's first_key is the URL's key.
+#    Doc's first_key is the URL's key. --storage with the fixture's
+#    storage.yaml gives the same lookups as --span and --seed, and without
+#    span1's hash_seed others (negative control).
 got=$(echo "$urls" | "$bin/cyc-lookup" $spans - | awk -F'\t' '
   $3 == "hit" && $4 ~ /^[0-9]+h$/ { ok++; next } { bad++; print "  " $0 > "/dev/stderr" }
   END { printf "%d found, %d not", ok, bad }')
-check "lookups" "$(echo "$urls" | wc -l | tr -d ' ') found, 0 not" "$got"
+# The same with --storage and the fixture's storage.yaml (span1's hash_seed
+# included); without its hash_seed, other lookups (the control).
+fetc=$(sed -n 's/^sysconfdir: *//p' "$fix/runroot/runroot.yaml")
+flags_out=$(echo "$urls" | "$bin/cyc-lookup" $spans - 2>&1)
+yaml_out=$(echo "$urls" | "$bin/cyc-lookup" --storage "$fetc/storage.yaml" - 2>&1)
+noseed=$(mktemp -d)
+grep -v hash_seed "$fetc/storage.yaml" > "$noseed/storage.yaml"
+noseed_out=$(echo "$urls" | "$bin/cyc-lookup" --storage "$noseed/storage.yaml" - 2>&1)
+rm -rf "$noseed"
+if [ "$yaml_out" = "$flags_out" ]; then got="$got; --storage the same"; else got="$got; --storage differs"; fi
+if [ "$noseed_out" != "$flags_out" ]; then got="$got, without hash_seed not"; else got="$got, without hash_seed the same"; fi
+check "lookups (and with --storage)" "$(echo "$urls" | wc -l | tr -d ' ') found, 0 not; --storage the same, without hash_seed not" "$got"
 
 # 5. Every head entry belongs to a cached URL: filed under its Doc's
 #    first_key (a URL's vector) or under its own key (the first data fragment
@@ -808,9 +821,11 @@ fi
 #     spans byte for byte as ATS master does (but create_time), for seven
 #     layouts and six with volumes given spans (each differing without its
 #     spans:, the negative control); changes a layout as ATS does when it
-#     starts with another storage.yaml (cyc-init --update, eleven cases, the
-#     headers ATS writes; --replace the control), refusing the change ATS
-#     master crashes on; and clears the wrapped fixture as `traffic_server -C clear`
+#     starts with another storage.yaml (cyc-init --update and cyclone-d
+#     --writable --storage, twelve cases and one over objects, the headers,
+#     spans and cleared directories ATS writes;
+#     --replace the control), refusing the change ATS master crashes on,
+#     reading ATS's storage.yaml with --storage; and clears the wrapped fixture as `traffic_server -C clear`
 #     does; ATS on the result logs no clearing, serves nothing of the
 #     cleared copy, caches on a new span and serves it after a restart.
 #     Negative controls: a byte changed, a span header and a directory

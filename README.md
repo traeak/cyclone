@@ -50,10 +50,11 @@ zig build test                     # unit tests, including the ATS golden data
 
 ## Describing the cache
 
-cyclone reads no ATS configuration. Each tool is told the layout instead:
+cyclone reads ATS's storage.yaml, or is told the layout instead:
 
 ```
---span PATH [--seed TEXT] [--skip BYTES]   each span, in storage.yaml order
+--storage FILE                             storage.yaml: spans, hash_seed, volumes
+--span PATH [--seed TEXT] [--skip BYTES]   or each span, in storage.yaml order
 --avg-obj-size [VOL=]N                     what sized the directories (default 8000)
 --volumes N,M,...                          the volumes a host record uses
 --hash md5|sha256                          not recorded on disk (default md5)
@@ -64,7 +65,12 @@ seeded by each span's name: its storage.yaml `hash_seed`, or else the path
 exactly as ATS was configured with it. Give the spans in storage.yaml order,
 and when `PATH` is not the string ATS used (a relative path, a different
 symlink), pass that string with `--seed`. Otherwise lookups go to the wrong
-stripes and every object misses.
+stripes and every object misses. `--storage` takes all of that from
+storage.yaml itself, read as ATS master reads it (`StorageParser`), with the
+volumes' `avg_obj_size`; its span paths must be absolute, since ATS resolves
+a relative one against its install prefix. Only the YAML form is read, not
+the legacy storage.config, and only the block style ATS's own files use
+(flow collections, anchors and multi-line scalars are refused).
 
 `--avg-obj-size` must be the value the directories were sized with
 (records.yaml `min_average_object_size`, or a volume's `avg_obj_size`). If it
@@ -157,6 +163,7 @@ directories.
 $ truncate -s 300M span0.db; truncate -s 500M span1.db
 $ cyc-init --span /cache/span0.db --span /cache/span1.db --volume 1=30% --volume 2=70%
 $ cyc-init --clear --span /cache/span0.db --span /cache/span1.db
+$ cyc-init --update --storage /etc/trafficserver/storage.yaml
 ```
 
 `cyc-init` lays out new spans as ATS does on first start: the span
@@ -167,8 +174,10 @@ directory empty. A span that has a header already is refused without
 `--clear` keeps the layout and empties every directory: the same as
 `-C clear` with storage.yaml unchanged. `--update` changes the layout of
 spans laid out already to a storage.yaml that changed, as ATS changes it
-when it starts (volumes deleted and created, never resized), and writes
-only the span headers. The objects in the content area
+when it starts (volumes deleted and created, never resized): the span
+headers, and the directories of the stripes made, which ATS clears;
+`cyclone-d --writable --storage` does the same when it starts. Each takes the spans and volumes from `--storage`, or from
+`--span`, `--size`, `--name`, `--volume` and `--use`. The objects in the content area
 are not touched, only no longer reachable. A span may be a file or a block
 device, its size and sector size taken as ATS takes them. Volumes may
 be given spans (storage.yaml volume `spans:`: `--name` and `--use`), laid

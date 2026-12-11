@@ -24,7 +24,16 @@
 #    as they are); volumes to none and none to volumes; a span added; a
 #    span made exclusive to a volume; a span whose size changed. Negative
 #    control: --replace with the new storage.yaml (laid out anew) differs
-#    in the cases where what ATS keeps matters.
+#    in the cases where what ATS keeps matters. cyclone-d --writable
+#    --storage started and stopped on another copy must leave the spans as
+#    ATS left them, and each must clear the directories ATS logs clearing
+#    (Cache::open: the stripes made, and every stripe on a span cleared).
+#    Over objects: the wrapped fixture's volume replaced by another in its
+#    place, nothing found after any of the three; the new span header
+#    alone over the old directory finds them (the control). A storage.yaml
+#    written by hand lays out as ATS lays it out. cyc-init and cyclone-d read the storage.yaml ATS starts
+#    with (--storage); new spans are also planned from the flags, which
+#    must give the same stripes.
 # 2. Clearing: `traffic_server -C clear` on a copy of the wrapped fixture,
 #    and cyc-init --clear and --replace on two more: the same bytes.
 # 3. ATS on what cyc-init wrote, logging no clearing: on the cleared copy,
@@ -44,15 +53,17 @@ prefix=$(cd "${2:?usage: $0 WRAPPED_FIXTURE ATS_PREFIX}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 bin=$(cd "$here/../.." && pwd)/zig-out/bin
 proxy_port=18160
+d_port=18161
 origin_port=18081
 origin=http://127.0.0.1:$origin_port
 tmp=$(mktemp -d)
 ts_pid=
 origin_pid=
 holder_pid=
+d_pid=
 problems=0
 cleanup() {
-  for p in $ts_pid $origin_pid $holder_pid; do kill "$p" 2>/dev/null || true; done
+  for p in $ts_pid $origin_pid $holder_pid $d_pid; do kill "$p" 2>/dev/null || true; done
   if [ -z "${KEEP:-}" ]; then rm -rf "${tmp:?}"; else echo "kept $tmp"; fi
 }
 trap cleanup EXIT INT TERM
@@ -147,7 +158,11 @@ fresh() { # NAME "SIZES" "VOLUMES"
   layout "$tmp/a.$1" "$2" "$3" > /dev/null
   run_ats "$tmp/a.$1" "$tmp/a.$1/storage.yaml" "$tmp/a.$1/ts.log"
   args=$(layout "$tmp/c.$1" "$2" "$3")
-  if ! "$bin/cyc-init" $args > "$tmp/c.$1/out" 2> "$tmp/c.$1/err"; then
+  # The flags give what storage.yaml gives.
+  "$bin/cyc-init" --dry-run $args > "$tmp/c.$1/flags" 2>&1 || true
+  "$bin/cyc-init" --dry-run --storage "$tmp/c.$1/storage.yaml" > "$tmp/c.$1/yaml" 2>&1 || true
+  if ! cmp -s "$tmp/c.$1/flags" "$tmp/c.$1/yaml"; then problem "$1: cyc-init with --storage plans another layout than with the flags: $(diff "$tmp/c.$1/flags" "$tmp/c.$1/yaml" | head -3)"; fi
+  if ! "$bin/cyc-init" --storage "$tmp/c.$1/storage.yaml" > "$tmp/c.$1/out" 2> "$tmp/c.$1/err"; then
     problem "$1: cyc-init failed: $(grep -v 'could not see' "$tmp/c.$1/err")"
     return
   fi
@@ -199,17 +214,44 @@ update() {
   a=$tmp/u.$1.a
   c=$tmp/u.$1.c
   r=$tmp/u.$1.r
-  mkdir -p "$a" "$c" "$r"
+  d=$tmp/u.$1.d
+  mkdir -p "$a" "$c" "$r" "$d"
   layout "$a" "$2" "$3" > /dev/null
   run_ats "$a" "$a/storage.yaml" "$a/ts1.log"
   for f in "$a"/span*.db; do
     cp --sparse=always "$f" "$c/"
     cp --sparse=always "$f" "$r/"
+    cp --sparse=always "$f" "$d/"
+    head -c 16384 "$f" > "$f.before"
   done
   layout "$a" "$4" "$5" > /dev/null
   run_ats "$a" "$a/storage.yaml" "$a/ts2.log"
+  # cyclone-d --writable --storage started and stopped on a copy: the
+  # spans as ATS left them.
+  layout "$d" "$4" "$5" > /dev/null
+  "$bin/cyclone-d" --storage "$d/storage.yaml" --writable --listen "127.0.0.1:$d_port" > "$d/log" 2>&1 &
+  d_pid=$!
+  for _ in $(seq 100); do
+    curl -s -o /dev/null "http://127.0.0.1:$d_port/v1/stripes" && break
+    kill -0 "$d_pid" 2> /dev/null || break
+    sleep 0.1
+  done
+  kill -TERM "$d_pid" 2> /dev/null || true
+  wait "$d_pid" || problem "$1: cyclone-d --writable --storage exited with an error: $(tail -2 "$d/log")"
+  d_pid=
+  i=0
+  changed=0
+  for _ in $4; do
+    same_bytes "$1 span$i, cyclone-d --writable --storage ($(grep -c ': new, directory cleared$' "$d/log") new stripe(s))" "$a/span$i.db" "$d/span$i.db"
+    head -c 16384 "$a/span$i.db" > "$a/span$i.after"
+    if [ ! -f "$a/span$i.db.before" ] || ! cmp -s "$a/span$i.db.before" "$a/span$i.after"; then changed=$((changed + 1)); fi
+    i=$((i + 1))
+  done
+  # Control for cyclone-d: the headers ATS changed, which cyclone-d
+  # without --storage would have left.
+  echo "$1: control: ATS changed $changed span header(s) of $(echo $4 | wc -w)"
   args=$(layout "$c" "$4" "$5")
-  if ! "$bin/cyc-init" --update $args > "$c/out" 2> "$c/err"; then
+  if ! "$bin/cyc-init" --update --storage "$c/storage.yaml" > "$c/out" 2> "$c/err"; then
     problem "$1: cyc-init --update failed: $(grep -v 'could not see' "$c/err")"
     return
   fi
@@ -218,8 +260,16 @@ update() {
     head -c 16384 "$c/span$i.db" > "$c/span$i.hdr"
     i=$((i + 1))
   done
+  # The stripes whose directory ATS cleared (Cache::open: made at this
+  # start or on a span cleared) are those cyc-init and cyclone-d cleared.
+  sed -n "s|.*clearing cache directory '.*/\(span[0-9]*\)\.db \([0-9]*:[0-9]*\)'.*|\1 \2|p" "$a/ts2.log" | sort > "$a/cleared"
+  awk -F'\t' '$4 == "new, cleared" { n = $1; sub(/.*\//, "", n); sub(/\.db$/, "", n); print n, $2 }' "$c/out" | sort > "$c/cleared"
+  sed -n 's|^cyclone-d: layout: .*/\(span[0-9]*\)\.db \([0-9]*:[0-9]*\) volume .*: new, directory cleared$|\1 \2|p' "$d/log" | sort > "$d/cleared"
+  if ! cmp -s "$a/cleared" "$c/cleared"; then problem "$1: ATS cleared [$(tr '\n' ' ' < "$a/cleared")], cyc-init --update [$(tr '\n' ' ' < "$c/cleared")]"; fi
+  if ! cmp -s "$a/cleared" "$d/cleared"; then problem "$1: ATS cleared [$(tr '\n' ' ' < "$a/cleared")], cyclone-d [$(tr '\n' ' ' < "$d/cleared")]"; fi
   run_ats "$c" "$c/storage.yaml" "$c/ts.log"
   if grep -q "clearing the disk" "$c/ts.log"; then problem "$1: ATS cleared a span cyc-init --update wrote"; fi
+  if grep -q "clearing cache directory" "$c/ts.log"; then problem "$1: ATS cleared a directory after cyc-init --update: $(grep "clearing cache directory" "$c/ts.log" | head -1)"; fi
   args=$(layout "$r" "$4" "$5")
   "$bin/cyc-init" --replace $args > /dev/null 2>&1 || true
   i=0
@@ -238,7 +288,7 @@ update() {
   elif [ "$6" = differ ]; then
     echo "$1: control: --replace differs from ATS in $differ span header(s)"
   fi
-  rm -rf "$a" "$c" "$r"
+  rm -rf "$a" "$c" "$r" "$d"
 }
 update u_del "600M" "1=50% 2=50%" "600M" "1=50%" differ
 update u_new "600M" "1=50% 2=50%" "600M" "1=50% 3=25%" differ
@@ -267,8 +317,12 @@ elif "$bin/cyc-init" --update $args > /dev/null 2> "$tmp/u.crash.c/err"; then
   problem "u_crash: cyc-init --update wrote a layout ATS crashes on"
 elif ! cmp -s "$tmp/u.crash.c/span1.db" "$tmp/u.crash.c/span1.orig"; then
   problem "u_crash: cyc-init --update refused but wrote"
+elif "$bin/cyclone-d" --storage "$tmp/u.crash.c/storage.yaml" --writable --listen "127.0.0.1:$d_port" > "$tmp/u.crash.c/d.log" 2>&1; then
+  problem "u_crash: cyclone-d --writable --storage started on a layout ATS crashes on"
+elif ! cmp -s "$tmp/u.crash.c/span1.db" "$tmp/u.crash.c/span1.orig"; then
+  problem "u_crash: cyclone-d --writable --storage refused but wrote"
 else
-  echo "u_crash: ATS crashes at start (build_vol_hash_table); cyc-init --update refuses, nothing written"
+  echo "u_crash: ATS crashes at start (build_vol_hash_table); cyc-init --update and cyclone-d --writable --storage refuse, nothing written"
 fi
 rm -rf "$tmp/u.crash.a" "$tmp/u.crash.c"
 update u_size "600M" "1=100%" "400M" "1=100%" same
@@ -276,6 +330,9 @@ update u_size "600M" "1=100%" "400M" "1=100%" same
 # entry past num_diskvol_blks kept (--replace zeroes it, the control).
 update u_clear "600M" "1=50% 2=50%" "600M" "" differ
 update u_shrink "600M" "1=50% 2=50%" "400M" "1=100%" differ
+# A volume made where a deleted one was, its place and size: ATS clears its
+# directory all the same (q->new_block), stale and valid as it is.
+update u_same "600M" "1=50% 2=50%" "600M" "1=50% 3=50%" same
 
 # A layout that does not fit: ATS creates no volume ("not enough space"),
 # cyc-init writes nothing.
@@ -311,6 +368,93 @@ grep -q "clearing cache directory" "$tmp/x.ats.log" || problem "-C clear: ATS lo
 "$bin/cyc-init" --replace --span "$tmp/x.replace/span0.db" --volume 1=100% > /dev/null 2>&1 || problem "cyc-init --replace failed"
 same_bytes "--clear, against -C clear" "$tmp/x.ats/span0.db" "$tmp/x.clear/span0.db"
 same_bytes "--replace, against -C clear" "$tmp/x.ats/span0.db" "$tmp/x.replace/span0.db"
+
+# 2b. A layout change over objects: the wrapped fixture's volume 1 replaced
+#     by a volume 2 of the same place and size. ATS clears the stripe made
+#     (Cache::open), and so must cyc-init --update and cyclone-d --writable
+#     --storage: nothing found after. The control: the new span header alone
+#     over the old directory finds the objects again.
+for n in ats upd d hdr; do
+  copy "$tmp/o.$n"
+  printf 'cache:\n  spans:\n    - name: span0\n      path: %s/span0.db\n      size: 160M\n      hash_seed: %s\n  volumes:\n    - id: 2\n      size: 100%%\n' \
+    "$tmp/o.$n" "$fix/spans/span0.db" > "$tmp/o.$n/storage.yaml"
+done
+found() { "$bin/cyc-lookup" --storage "$1/storage.yaml" - < "$tmp/all" 2>/dev/null | awk -F'\t' '$3 == "hit"' | wc -l; }
+before=$("$bin/cyc-lookup" $(spans_of "$tmp/o.hdr") - < "$tmp/all" 2>/dev/null | awk -F'\t' '$3 == "hit"' | wc -l)
+run_ats "$tmp/o.ats" "$tmp/o.ats/storage.yaml" "$tmp/o.ats/ts.log"
+grep -q "clearing cache directory" "$tmp/o.ats/ts.log" || problem "objects: ATS cleared no directory"
+"$bin/cyc-init" --update --storage "$tmp/o.upd/storage.yaml" > "$tmp/o.upd/out" 2>&1 || problem "objects: cyc-init --update failed: $(tail -1 "$tmp/o.upd/out")"
+"$bin/cyclone-d" --storage "$tmp/o.d/storage.yaml" --writable --listen "127.0.0.1:$d_port" > "$tmp/o.d/log" 2>&1 &
+d_pid=$!
+for _ in $(seq 100); do
+  curl -s -o /dev/null "http://127.0.0.1:$d_port/v1/stripes" && break
+  kill -0 "$d_pid" 2> /dev/null || break
+  sleep 0.1
+done
+kill -TERM "$d_pid" 2> /dev/null || true
+wait "$d_pid" || problem "objects: cyclone-d --writable --storage exited with an error: $(tail -2 "$tmp/o.d/log")"
+d_pid=
+# The control: cyc-init --update's span header over the untouched copy.
+dd if="$tmp/o.upd/span0.db" of="$tmp/o.hdr/span0.db" bs=8192 count=2 conv=notrunc status=none
+n_ats=$(found "$tmp/o.ats")
+n_upd=$(found "$tmp/o.upd")
+n_d=$(found "$tmp/o.d")
+n_hdr=$(found "$tmp/o.hdr")
+if [ "$before" = 0 ]; then
+  problem "objects: the fixture has no hits to begin with"
+elif [ "$n_ats" != 0 ] || [ "$n_upd" != 0 ] || [ "$n_d" != 0 ]; then
+  problem "objects: found after the change: ATS $n_ats, cyc-init --update $n_upd, cyclone-d $n_d (of $before)"
+elif [ "$n_hdr" = 0 ]; then
+  problem "objects: control: the span header alone finds nothing either; the case shows nothing"
+else
+  echo "objects: $before found before; after ATS, cyc-init --update and cyclone-d --writable --storage, none; the span header alone over the old directory: $n_hdr (control)"
+fi
+same_bytes "objects, cyc-init --update" "$tmp/o.ats/span0.db" "$tmp/o.upd/span0.db"
+same_bytes "objects, cyclone-d --writable --storage" "$tmp/o.ats/span0.db" "$tmp/o.d/span0.db"
+rm -rf "$tmp"/o.*
+
+# 2c. A storage.yaml written by hand, with what ATS's parser reads beyond
+#     the plain form: comments, quotes, an unknown key, sequences at their
+#     key's column, a byte size with junk after it (100Mx), one under 1 MB
+#     (no size: the only entry for a span, so the span is the volume's
+#     alone), avg_obj_size with a suffix, an octal id (010: volume 8).
+#     cyc-init --storage must lay out what ATS lays out.
+for n in a c; do
+  mkdir -p "$tmp/h.$n"
+  truncate -s 600M "$tmp/h.$n/span0.db"
+  truncate -s 300M "$tmp/h.$n/span1.db"
+  {
+    echo '# written by hand'
+    echo 'cache:'
+    echo '  spans:'
+    echo '  - name: "first span"   # quoted'
+    echo "    path: '$tmp/h.$n/span0.db'"
+    echo '    size: 600M'
+    echo '    unknown_key: ignored'
+    echo '  - name: second'
+    echo "    path: \"$tmp/h.$n/span1.db\""
+    echo '  volumes:'
+    echo '  - id: 010'
+    echo '    size: 134217728'
+    echo '    avg_obj_size: 16K'
+    echo '  - id: 2'
+    echo '    size: 100Mx'
+    echo '    spans:'
+    echo '    - use: second'
+    echo '      size: 512K'
+    echo '  - id: 3'
+    echo '    size: 30%'
+  } > "$tmp/h.$n/storage.yaml"
+done
+run_ats "$tmp/h.a" "$tmp/h.a/storage.yaml" "$tmp/h.a/ts.log"
+if "$bin/cyc-init" --storage "$tmp/h.c/storage.yaml" > "$tmp/h.c/out" 2> "$tmp/h.c/err"; then
+  for i in 0 1; do
+    same_bytes "hand-written storage.yaml span$i ($(wc -l < "$tmp/h.c/out") stripes; $(awk -F'\t' '{print $3}' "$tmp/h.c/out" | sort -u | tr '\n' ' '))" "$tmp/h.a/span$i.db" "$tmp/h.c/span$i.db"
+  done
+else
+  problem "hand-written storage.yaml: cyc-init failed: $(grep -v 'could not see' "$tmp/h.c/err" | head -2)"
+fi
+rm -rf "$tmp"/h.*
 
 # 3. ATS on what cyc-init wrote. The cleared copy: nothing found.
 "$bin/cyc-lookup" $(spans_of "$tmp/x.clear") - < "$tmp/all" > "$tmp/x.lookup" 2>/dev/null || true

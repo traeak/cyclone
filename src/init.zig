@@ -95,6 +95,9 @@ pub const Disk = struct {
     header: DiskHeader,
     /// `vol_info[]`, `num_diskvol_blks` of them.
     vol_info: std.ArrayList(StripeBlock) = .empty,
+    /// `new_block`, per `vol_info` entry: made by `createVolume` since the
+    /// span was opened (`Cache::open` clears such a stripe's directory).
+    new_block: std.ArrayList(bool) = .empty,
     /// The free blocks in ATS's queue order, as indexes into `vol_info`.
     free_queue: std.ArrayList(usize) = .empty,
     free_space: u64,
@@ -142,8 +145,10 @@ pub const Disk = struct {
             return d;
         }
         d.header = h;
-        for (0..h.num_diskvol_blks) |i|
+        for (0..h.num_diskvol_blks) |i| {
             try d.vol_info.append(gpa, StripeBlock.decode(d.raw[span_fmt.header_fixed_len + i * span_fmt.stripe_block_len ..][0..span_fmt.stripe_block_len]));
+            try d.new_block.append(gpa, false);
+        }
         try d.updateHeader(gpa);
         if (d.vols.items.len != h.num_volumes) return error.BadHeader;
         return d;
@@ -191,6 +196,7 @@ pub const Disk = struct {
 
     pub fn deinit(d: *Disk, gpa: std.mem.Allocator) void {
         d.vol_info.deinit(gpa);
+        d.new_block.deinit(gpa);
         d.free_queue.deinit(gpa);
         d.vols.deinit(gpa);
         for (d.pool.items) |v| {
@@ -242,6 +248,8 @@ pub const Disk = struct {
     fn deleteAll(d: *Disk, gpa: std.mem.Allocator) !void {
         d.vol_info.clearRetainingCapacity();
         try d.vol_info.append(gpa, .{ .offset = d.start, .len = d.num_usable_blocks, .number = 0, .type = .none, .free = true });
+        d.new_block.clearRetainingCapacity();
+        try d.new_block.append(gpa, false);
         d.header = .{
             .magic = span_fmt.disk_header_magic,
             .num_volumes = 0,
@@ -307,7 +315,13 @@ pub const Disk = struct {
             rest.offset += size * store_block;
             // vol_info[num_diskvol_blks]: an entry past the last.
             const at = d.header.num_diskvol_blks;
-            if (at < d.vol_info.items.len) d.vol_info.items[at] = rest else try d.vol_info.append(gpa, rest);
+            if (at < d.vol_info.items.len) {
+                d.vol_info.items[at] = rest;
+                d.new_block.items[at] = false;
+            } else {
+                try d.vol_info.append(gpa, rest);
+                try d.new_block.append(gpa, false);
+            }
             try d.free_queue.append(gpa, at);
             d.free_space += rest.len;
             d.header.num_diskvol_blks += 1;
@@ -320,6 +334,7 @@ pub const Disk = struct {
         p.free = false;
         p.number = number;
         p.type = .http;
+        d.new_block.items[pi] = true;
         d.header.num_used += 1;
         if (d.diskVol(number)) |v| {
             try v.blocks.append(gpa, pi);
@@ -337,6 +352,12 @@ pub const Disk = struct {
     }
 
     /// The used and free blocks, `vol_info[0 .. num_diskvol_blks]`.
+    /// Whether ATS clears the directory of `stripeBlocks()[i]` when it
+    /// opens the cache (`Cache::open`: `d->cleared || q->new_block`).
+    pub fn clearsStripe(d: *const Disk, i: usize) bool {
+        return d.cleared or d.new_block.items[i];
+    }
+
     pub fn stripeBlocks(d: *const Disk) []const StripeBlock {
         return d.vol_info.items[0..d.header.num_diskvol_blks];
     }

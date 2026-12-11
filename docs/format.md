@@ -206,10 +206,13 @@ in span order. Then `cplist_reconfigure`:
 - **The header written** (`CacheDisk::sync`, at every start, unless no
   volume could be made) is the buffer read from the span with the fields
   and the used `vol_info` entries set: bytes past them stay as they were.
-  A stripe's directory is not touched: ATS reads it at start and clears
-  it if it cannot use it (a new stripe's region holds what was there
-  before, so a valid directory left by a deleted stripe of the same place
-  and size is used again, with its objects).
+- **The directories cleared.** `Cache::open` clears the directory of every
+  stripe made at this start (`q->new_block`, set by
+  `CacheDisk::create_volume`) and of every stripe on a span cleared
+  (`d->cleared`), as `clear_dir_aio` does, whatever the region held: a
+  valid directory left by a deleted stripe of the same place and size
+  included. A stripe kept is opened as at any start (its directory read,
+  recovered, or cleared if unusable).
 - **A crash.** A span made exclusive to a volume while other volumes have
   stripes on it is cleared for that volume, but the others keep their
   `DiskStripe` for it, whose blocks are now the exclusive volume's; ATS
@@ -217,24 +220,70 @@ in span order. Then `cplist_reconfigure`:
   crashes in `build_vol_hash_table` (SIGSEGV), at every start. `cyc-init
   --update` refuses any layout leaving a volume such a record.
 
-`cyc-init --update` does this offline: it writes the span headers ATS
-writes and nothing else, so ATS, or `cyclone-d --writable`, clears the
-directories it cannot use when it starts, as for any stripe; it refuses
-the change ATS crashes on, and writes nothing when ATS would make no
-volume (ATS has then already written the cleared header of a span it did
-not accept). Checked by check 27 against ATS master: ATS lays out one
-storage.yaml, then starts with another; `cyc-init --update` on a copy
-writes the headers ATS wrote (ATS started on them leaves them as they
-are), and after ATS ran on both copies they are the same, byte for byte
-but `create_time`: a volume deleted; one deleted and another created in
-its space; percentages changed (kept as they were); volumes to none and
-none to volumes; a span added; a span made exclusive to the volume
-already on it, and a new span made exclusive; a span whose size changed
-(cleared); two volumes to none, and two volumes on a span whose size
-changed, where the header written keeps a stale second entry past the
-used one. Negative control: `--replace` with the new storage.yaml (laid
-out anew, its buffer zero) gives other headers in seven of those cases. The crash case: ATS
-master crashes, `cyc-init --update` refuses and writes nothing.
+`cyc-init --update` does this offline, and `cyclone-d --writable
+--storage` when it starts (`layout.zig`): the span headers ATS writes,
+then the directories ATS clears; the stripes kept are left as they are.
+Both refuse the change ATS crashes on, and write nothing when ATS would
+make no volume (ATS has then already written the cleared header of a span
+it did not accept). Checked by check 27 against ATS master: ATS lays out
+one storage.yaml, then starts with another; on copies, `cyc-init
+--update` writes the headers ATS wrote (ATS started on them afterwards
+leaves them, and clears no directory), `cyclone-d` started and stopped
+leaves the spans as ATS left them, and the stripes each cleared are those
+ATS logs clearing; after ATS ran on `cyc-init`'s copy too, the spans are
+the same, byte for byte but `create_time`. The cases: a volume deleted;
+one deleted and another created in its space; one made in a deleted
+one's place and size; percentages changed (kept as they were); volumes
+to none and none to volumes; a span added; a span made exclusive to the
+volume already on it, and a new span made exclusive; a span whose size
+changed (cleared); two volumes to none, and two volumes on a span whose
+size changed, where the header written keeps a stale second entry past
+the used one. And the wrapped fixture, its volume 1 replaced by a volume
+2 of the same place and size: its 77 objects are found by none of the
+three after the change, while the new span header alone over the old
+directory (what an earlier `cyc-init --update` wrote, headers only)
+finds all 77 (the control). Negative control for the headers:
+`--replace` with the new storage.yaml (laid out anew, its buffer zero)
+gives other headers in seven cases. The crash case: ATS master crashes,
+`cyc-init --update` and `cyclone-d` refuse and write nothing.
+
+### storage.yaml (`StorageParser`, `Store::read_config`)
+
+`--storage FILE` reads storage.yaml as ATS master reads it
+(src/config/storage.cc): a top-level `cache` with `spans` (each `name`
+and `path` required, `size` and `hash_seed` optional) and `volumes` (`id`
+1 to 255 and unique, `scheme` only `http`, `size` as `N%` to 100 or
+bytes, `ram_cache`, `ram_cache_size`, `ram_cache_cutoff`, `avg_obj_size`,
+`fragment_size`, and `spans` of `use` and `size`). Byte sizes are read by
+`ink_atoi64`: decimal or `0x` hex, one K, M, G or T suffix (powers of
+1024), anything after ignored (`100Mx` is 100 MB). An `id` is read as
+yaml-cpp reads an int, its stream's base unset: `0x` hex, a leading `0`
+octal (`010` is volume 8). A volume's size in
+bytes is kept in MB, and 0 MB is no size (`Size::is_empty`). Percentages
+over 100 in all are an error, as are a duplicate id and a missing
+`cache`; unknown keys are notes, and the file is read all the same. An
+empty file has no spans. The spans keep their order (`Store::sort` groups
+only entries of the same file or device); a span's name is what volumes'
+`spans:` use, `hash_seed` seeds its stripe hashes in place of its path,
+and a volume's `avg_obj_size`, if above 0, sizes its stripes'
+directories. ATS reads a relative path against its install prefix, which
+cyclone does not know: it refuses one. A file whose name does not end in
+`.yaml` ATS reads as the legacy storage.config; that is not ported. The
+YAML is the block style ATS's own files use; flow collections other than
+`[]` and `{}`, block scalars, anchors, tags and plain scalars over several
+lines are refused, never read otherwise. A volume's `fragment_size` is
+read but the writing tools refuse it (ATS's writer takes it per stripe,
+cyclone's from `--target-fragment-size`).
+
+Checked by ATS's own parser tests (test_storage.cc), ported as unit tests;
+by check 27, where `cyc-init --storage` and `cyclone-d --storage` read the
+storage.yaml ATS starts with in every case, `cyc-init --dry-run` plans
+the same stripes from it as from the flags, and one written by hand
+(comments, quotes, an unknown key, sequences at their key's column,
+`100Mx`, a size under 1 MB, `16K`, `id: 010`) lays out as ATS lays it
+out; and by check 4, where
+lookups with the fixture's storage.yaml (a `hash_seed` included) are the
+lookups of `--span` and `--seed`, and without its `hash_seed` are not.
 
 ## Stripe
 

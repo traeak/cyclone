@@ -14,7 +14,8 @@ in; docs/format.md is the on-disk format with ATS source references.
   stripe's `write_pos`, the way ATS's aggregation writes do, wrapping as
   `agg_wrap` does, and `init.zig` writes span headers and cleared
   directories, the way ATS writes them when it clears a span or a
-  stripe (`cyc-init`, and `cyclone-d --writable` at start for a stripe ATS
+  stripe or changes a layout (`cyc-init`, and `cyclone-d --writable` at
+  start: span headers with `--storage`, `layout.zig`, and a stripe ATS
   would clear). Among those Docs, with `--permit-pinning 1`, are
   pinned objects read from ahead of `write_pos` and written again
   (`evacuate.zig`, ATS's `evac_range`), their entries moved or held in
@@ -112,6 +113,8 @@ without `tests/fixtures/wrapped` checks 15 to 22 and 24 to 30 are; without
 | `src/evacuate.zig` | ATS's preservation table: pinned objects evacuated ahead of the writes (`evac_range`), the lookaside, with `--permit-pinning 1`; in `cyclone-d`, readers' holds (`begin_read`) and hit evacuation |
 | `src/follow.zig` | `cyclone-d --writable`: a read following a store under way (ATS's read while writer); `store.zig` finds the store and waits for it |
 | `src/store.zig`, `src/response.zig` | `cyclone-d --writable`: recovery at start, stores (`PUT`), syncs, the stripe locks; saved responses as alternates (shared with `cyc-insert`) |
+| `src/yaml.zig`, `src/storage.zig` | storage.yaml read as ATS reads it (`StorageParser`, `Store::read_config`), in the block-style YAML subset its files use; `--storage` in `cli.zig` |
+| `src/layout.zig` | ATS's layout at start on spans laid out already (`CacheDisk::open`, then `init.layOut`), shared by `cyc-init --update` and `cyclone-d --writable --storage` |
 | `src/init.zig` | creating, changing and clearing a cache, for `cyc-init`: the span header and the volumes laid out on cleared spans or changed on spans ATS keeps (`CacheDisk::open`, `cplist_reconfigure`, `cplist_update`, `create_volume`), directories cleared (`Stripe::_clear_init`, `_init_dir`) |
 | `src/recover.zig` | ATS's startup recovery (`handle_recover_from_data`): what it clears; `--recover` applies it in memory |
 | `src/report.zig` | the JSON reports, shared by the tools and `cyclone-d` |

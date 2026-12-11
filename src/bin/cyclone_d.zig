@@ -61,10 +61,14 @@ const usage =
     \\  --writable          store objects (PUT). At start, ATS's recovery is run on
     \\                      every stripe and the directories written back, as ATS
     \\                      does, and a stripe ATS would clear is cleared as ATS
-    \\                      clears it; refused while another process has a span
-    \\                      open, or where a directory looks sized with another
-    \\                      --avg-obj-size. On SIGTERM or
-    \\                      SIGINT the directories are written once requests end
+    \\                      clears it. With --storage, the spans are first laid
+    \\                      out to its volumes as ATS lays them out at start
+    \\                      (volumes deleted and created, never resized; see
+    \\                      cyc-init --update), and the stripes made cleared.
+    \\                      Refused while another process has a span open, or
+    \\                      where a directory looks sized with another
+    \\                      --avg-obj-size. On SIGTERM or SIGINT the directories
+    \\                      are written once requests end
     \\  --max-put BYTES     the longest PUT body taken (default 0: no limit but the
     \\                      stripe's; bodies are streamed to the span, not held)
     \\  --body-timeout S    a PUT body read waiting longer for the client drops
@@ -141,6 +145,36 @@ const Shared = struct {
 fn socketShutdown(io: Io, handle: net.Socket.Handle, how: net.ShutdownHow) void {
     const stream: net.Stream = .{ .socket = .{ .handle = handle, .address = .{ .ip4 = .loopback(0) } } };
     stream.shutdown(io, how) catch {};
+}
+
+/// `--writable --storage`: the layout ATS would make at start (the spans'
+/// headers changed to storage.yaml and the directories of the stripes made
+/// cleared, `layout.apply`), before the spans are opened.
+fn layOut(arena: std.mem.Allocator, io: Io, common: *const cli.Common, c: cyclone.storage.Config, opts: cyclone.store.Options) !void {
+    var buf: [1024]u8 = undefined;
+    var stderr = Io.File.stderr().writerStreaming(io, &buf);
+    const warn = &stderr.interface;
+    var refusal: []const u8 = "";
+    const now: i64 = if (opts.insert.now) |t| t else Io.Clock.real.now(io).toSeconds();
+    const applied = cyclone.layout.apply(arena, io, common, try c.layoutVolumes(arena), opts.force_sector_size, now, warn, &refusal) catch |err| {
+        warn.flush() catch {};
+        switch (err) {
+            error.Refused => cli.fatal("--storage: {s}; nothing written", .{refusal}),
+            error.BadHeader => cli.fatal("--storage: a span header ATS would accept but that does not add up (num_volumes, num_diskvol_blks); nothing written", .{}),
+            error.SpanTooSmall => cli.fatal("--storage: a span too small for a span header; nothing written", .{}),
+            else => cli.fatal("--storage: laying out the spans: {s}", .{@errorName(err)}),
+        }
+    };
+    var kept: usize = 0;
+    for (applied.stripes) |p| {
+        if (p.kept) {
+            kept += 1;
+            continue;
+        }
+        try warn.print("cyclone-d: layout: {s} {d}:{d} volume {d}: new, directory cleared\n", .{ common.spans.items[p.span].path, p.block.offset, p.block.len, p.block.number });
+    }
+    try warn.print("cyclone-d: layout: {d} of {d} stripe(s) kept, {d} span header(s) written\n", .{ kept, applied.stripes.len, applied.written });
+    try warn.flush();
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -268,6 +302,9 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("cyclone-d: warning: CYCLONE_INSERT_FAULT={s}: writing a broken cache on purpose\n", .{f});
         }
         try cyclone.offline.checkSafe(arena, io, common.spans.items, shm_prefix, "starting --writable", "writes");
+        if (common.fragmentSizeVolume()) |v| cli.fatal("--storage: volume {d} sets fragment_size, which cyclone's writer does not port", .{v});
+        // As ATS at start: the spans laid out to storage.yaml's volumes.
+        if (common.storage) |c| try layOut(arena, io, &common, c, store_opts);
     }
     // For check 19 only: the writer waits after writing each buffer while
     // this file exists (insert.write_pause).
@@ -326,7 +363,7 @@ pub fn main(init: std.process.Init) !void {
     if (writable) {
         const t0 = Io.Clock.awake.now(io);
         store = cyclone.store.Store.open(gpa, io, &cache, store_opts) catch |err| cli.fatal("--writable: {s}", .{switch (err) {
-            error.GeometryMismatch => "a stripe's entries are not where their keys put them with this --avg-obj-size (see cyc-doc stripe); nothing written",
+            error.GeometryMismatch => if (common.storage != null) "a stripe's entries are not where their keys put them with this --avg-obj-size (see cyc-doc stripe); no directory written (the --storage layout was)" else "a stripe's entries are not where their keys put them with this --avg-obj-size (see cyc-doc stripe); nothing written",
             error.DirectoryNotFound => "a stripe has a directory header but no footer where --avg-obj-size puts it (see cyc-doc stripe); not cleared",
             else => @errorName(err),
         }});

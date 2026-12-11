@@ -31,6 +31,9 @@ pub const store = @import("store.zig");
 pub const guard = @import("guard.zig");
 pub const offline = @import("offline.zig");
 pub const init = @import("init.zig");
+pub const storage = @import("storage.zig");
+pub const layout = @import("layout.zig");
+pub const yaml = @import("yaml.zig");
 /// The text form of alternates shared with the ATS harness (tests and tools).
 pub const alt_spec = @import("alt_spec.zig");
 pub const format = struct {
