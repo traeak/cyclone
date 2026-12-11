@@ -31,6 +31,25 @@ The span length ATS works with is `blocks = size / 8192 - skip / 8192`
 store blocks. For a file, `size` is the file size. For a block device, it is
 the device size (`BLKGETSIZE64`).
 
+What `Span::init` (Store.cc) takes from a span, through
+`ink_file_get_geometry` (ink_file.cc) for a device:
+
+| | regular file | block or character device |
+|---|---|---|
+| size | the file's | `BLKGETSIZE64` |
+| `hw_sector_size` | `f_bsize` of its file system (statvfs) | `BLKSSZGET`, the logical sector size |
+| `alignment` | 0 | `BLKALIGNOFF` |
+
+ATS refuses a device whose size or sector size it cannot read.
+`CacheProcessor::start_internal` then makes the stripes' sector size: raised
+to `proxy.config.cache.force_sector_size`, and 8192 when above that or when
+`hw_sector_size` is not positive; and puts the header, with no offset
+configured, at `ROUND_TO_STORE_BLOCK(START_POS + alignment)`. cyclone does
+the same (`span.geometry`, `sectorSize`, `defaultSkip`). Checked on loop
+devices of 512- and 4096-byte sectors (check 29): ATS writes 512 into a
+stripe's `sector_size` on the first, where a file on the same file system
+would give 4096.
+
 ### `DiskHeader` (32 bytes + entries)
 
 | Offset | Type | Field | Meaning |
@@ -250,7 +269,8 @@ free list bucket by bucket, row by row (`_init_dir`, `free_entry`: each on
 the front, so the list starts at the last bucket's row 3, `4 * buckets -
 1`). The header gets the magic, version 24.3, `create_time` now,
 `write_pos = last_write_pos = agg_pos = start`, `sector_size` the span's
-(`f_bsize` of a file's file system), and the rest 0, `sync_serial`
+(above: `f_bsize` of a file's file system, a device's logical sector
+size), and the rest 0, `sync_serial`
 included. The footer is `*footer = *header`: the members only, so
 `freelist[0]` is copied and the padding after it, where the header's
 `freelist[1]` lies, is not (0 in the footer of a stripe of several

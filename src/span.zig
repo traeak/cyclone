@@ -26,7 +26,7 @@ pub const OpenError = error{
     CorruptHeader,
     /// Span is shorter than its header.
     Truncated,
-} || Io.File.OpenError || Io.File.StatError || Io.File.ReadPositionalError || std.mem.Allocator.Error || error{Unexpected};
+} || Io.File.OpenError || Io.File.StatError || Io.File.ReadPositionalError || std.mem.Allocator.Error || error{ Unexpected, Unsupported, NoDeviceGeometry, UnsupportedSpanType };
 
 pub const Span = struct {
     path: []const u8,
@@ -196,30 +196,68 @@ fn readHeader(io: Io, file: Io.File, size: u64, skip: u64, buf: *[fmt.header_fix
     return if (h.magic == fmt.disk_header_magic) h else null;
 }
 
-/// Size in bytes of a regular file or a block device.
-/// `hw_sector_size` as `Span::init` sets it for a file: the file system's
-/// `f_bsize` (statvfs).
-pub fn hwSectorSize(f: Io.File) ?u32 {
-    if (@import("builtin").os.tag != .linux) return null;
+/// What `Span::init` (Store.cc) takes from a span: its size in bytes, its
+/// `hw_sector_size` and its `alignment`. For a regular file, the file's
+/// size, the file system's `f_bsize` (statvfs) and 0; for a block or
+/// character device, `ink_file_get_geometry` (ink_file.cc): BLKGETSIZE64,
+/// BLKSSZGET (the logical sector size) and BLKALIGNOFF. ATS refuses a
+/// device whose size or sector size it cannot read.
+pub const Geometry = struct {
+    size: u64,
+    hw_sector_size: u32,
+    alignment: u32,
+    device: bool,
+};
+
+pub fn geometry(io: Io, file: Io.File) !Geometry {
+    if (@import("builtin").os.tag != .linux) return error.Unsupported;
     const linux = std.os.linux;
-    // struct statfs on 64-bit Linux: f_type, then f_bsize, both 8 bytes.
-    var buf: [120]u8 align(8) = undefined;
-    if (linux.errno(linux.syscall2(.fstatfs, @bitCast(@as(isize, f.handle)), @intFromPtr(&buf))) != .SUCCESS) return null;
-    return @intCast(std.mem.readInt(i64, buf[8..16], .little));
+    const st = try file.stat(io);
+    switch (st.kind) {
+        .file => {
+            // struct statfs on 64-bit Linux: f_type, then f_bsize, both 8 bytes.
+            var buf: [120]u8 align(8) = undefined;
+            if (linux.errno(linux.syscall2(.fstatfs, @bitCast(@as(isize, file.handle)), @intFromPtr(&buf))) != .SUCCESS) return error.Unexpected;
+            return .{ .size = st.size, .hw_sector_size = @intCast(std.mem.readInt(i64, buf[8..16], .little)), .alignment = 0, .device = false };
+        },
+        .block_device, .character_device => {
+            var size: u64 = 0;
+            var sector: c_int = 0;
+            var alignment: c_int = 0;
+            // BLKGETSIZE64 = _IOR(0x12, 114, size_t), BLKSSZGET = _IO(0x12, 104),
+            // BLKALIGNOFF = _IO(0x12, 122); each failing leaves its zero.
+            _ = linux.ioctl(file.handle, linux.IOCTL.IOR(0x12, 114, u64), @intFromPtr(&size));
+            _ = linux.ioctl(file.handle, linux.IOCTL.IO(0x12, 104), @intFromPtr(&sector));
+            _ = linux.ioctl(file.handle, linux.IOCTL.IO(0x12, 122), @intFromPtr(&alignment));
+            if (size == 0 or sector <= 0) return error.NoDeviceGeometry;
+            return .{ .size = size, .hw_sector_size = @intCast(sector), .alignment = @intCast(@max(alignment, 0)), .device = true };
+        },
+        else => return error.UnsupportedSpanType,
+    }
 }
 
+/// The sector size `CacheProcessor::start_internal` gives a span's stripes
+/// (`Stripe::_clear_init`): `hw_sector_size`, raised to
+/// `proxy.config.cache.force_sector_size`, and the store block size when
+/// that is above it or `hw_sector_size` is not positive.
+pub fn sectorSize(hw_sector_size: u32, force_sector_size: u32) u32 {
+    var s = @max(hw_sector_size, force_sector_size);
+    if (hw_sector_size == 0 or s > fmt.store_block_size) s = fmt.store_block_size;
+    return s;
+}
+
+/// Where ATS puts a span's header with no offset configured
+/// (`CacheProcessor::start_internal`): `ROUND_TO_STORE_BLOCK(START_POS +
+/// alignment)`.
+pub fn defaultSkip(alignment: u32) u64 {
+    return std.mem.alignForward(u64, fmt.start_pos + alignment, fmt.store_block_size);
+}
+
+/// The span's size: a file's from stat alone, a device's from `geometry`.
 fn spanSize(io: Io, file: Io.File) !u64 {
     const st = try file.stat(io);
-    if (st.kind != .block_device) return st.size;
-    if (@import("builtin").os.tag != .linux) return error.Unexpected;
-    const linux = std.os.linux;
-    // BLKGETSIZE64 = _IOR(0x12, 114, u64)
-    const blkgetsize64 = linux.IOCTL.IOR(0x12, 114, u64);
-    var size: u64 = 0;
-    return switch (linux.errno(linux.ioctl(file.handle, blkgetsize64, @intFromPtr(&size)))) {
-        .SUCCESS => size,
-        else => error.Unexpected,
-    };
+    if (st.kind == .file) return st.size;
+    return (try geometry(io, file)).size;
 }
 
 // ---------------------------------------------------------------- tests
@@ -305,4 +343,14 @@ test "probe a moved header and reject non-spans" {
     const empty_path = try tmp.dir.realPathFileAlloc(io, "empty.db", testing.allocator);
     defer testing.allocator.free(empty_path);
     try testing.expectError(error.NoDiskHeader, Span.open(testing.allocator, io, empty_path, .{}));
+}
+
+test "sectorSize and defaultSkip as CacheProcessor" {
+    try testing.expectEqual(@as(u32, 4096), sectorSize(4096, 0));
+    try testing.expectEqual(@as(u32, 512), sectorSize(512, 0));
+    try testing.expectEqual(@as(u32, 4096), sectorSize(512, 4096));
+    try testing.expectEqual(@as(u32, 8192), sectorSize(1 << 20, 0));
+    try testing.expectEqual(@as(u32, 8192), sectorSize(0, 512));
+    try testing.expectEqual(@as(u64, 8192), defaultSkip(0));
+    try testing.expectEqual(@as(u64, 16384), defaultSkip(512));
 }

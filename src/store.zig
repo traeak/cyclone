@@ -92,6 +92,9 @@ pub const Options = struct {
     /// `proxy.config.cache.hit_evacuate_percent` and
     /// `hit_evacuate_size_limit` (evacuate.zig).
     hit_evacuate_percent: u32 = 0,
+    /// `proxy.config.cache.force_sector_size`, for a stripe cleared at
+    /// start (`span.sectorSize`).
+    force_sector_size: u32 = 0,
     hit_evacuate_size_limit: u64 = 0,
     /// `proxy.config.cache.enable_read_while_writer` (1 or 0; 2, which
     /// differs only for an origin, is not taken),
@@ -290,9 +293,9 @@ pub const Store = struct {
             var outcome: recover.Outcome = .unsynced;
             if (s.header()) |h| {
                 outcome = try recover.scan(gpa, io, s.span.file, s.geometry, h);
-                if (outcome == .clear_all) try clearStripe(gpa, io, s, @tagName(outcome.clear_all), opts.insert.now);
+                if (outcome == .clear_all) try clearStripe(gpa, io, s, @tagName(outcome.clear_all), opts);
             } else {
-                try clearStripe(gpa, io, s, "no usable directory copy", opts.insert.now);
+                try clearStripe(gpa, io, s, "no usable directory copy", opts);
             }
             if (outcome == .clear_all) outcome = .unsynced;
 
@@ -1164,16 +1167,16 @@ fn sizedOtherwise(s: *const Stripe) bool {
 /// `handle_recover_from_data`). Copy A written whole and copy B's header
 /// block (`init.clearDirectory`), then the stripe opened again from the
 /// span, as ATS goes on without recovery (`dir_init_done`).
-fn clearStripe(gpa: std.mem.Allocator, io: Io, s: *Stripe, why: []const u8, when: ?u32) !void {
-    // ATS takes a device's sector size from its geometry (Span::init,
-    // `geometry.blocksz`), not checked against a device here: refused.
-    if ((try s.span.file.stat(io)).kind != .file) return error.ClearOnBlockDevice;
+fn clearStripe(gpa: std.mem.Allocator, io: Io, s: *Stripe, why: []const u8, opts: Options) !void {
+    // The sector size ATS gives the stripe (`Span::init`, then
+    // `CacheProcessor::start_internal`): the device's logical sector size,
+    // or the file system's block size for a file.
+    const sector = span_mod.sectorSize((try span_mod.geometry(io, s.span.file)).hw_sector_size, opts.force_sector_size);
     std.debug.print("cyclone-d: clearing cache directory of stripe {s} {d}:{d} ({s}), as ATS does\n", .{ s.span.path, s.block.offset, s.block.len, why });
     const g = s.geometry;
     const raw = try gpa.alloc(u8, @intCast(g.dirLen()));
     defer gpa.free(raw);
-    const sector = span_mod.hwSectorSize(s.span.file) orelse return error.NoSectorSize;
-    init_mod.clearDirectory(raw, g, sector, if (when) |t| t else Io.Clock.real.now(io).toSeconds());
+    init_mod.clearDirectory(raw, g, sector, if (opts.insert.now) |t| t else Io.Clock.real.now(io).toSeconds());
     const file = try Io.Dir.cwd().openFile(io, s.span.path, .{ .mode = .read_write });
     defer file.close(io);
     try file.writePositionalAll(io, raw, g.copyOffset(.a));

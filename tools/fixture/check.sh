@@ -832,4 +832,17 @@ else
   echo "skip  directories loaded as ATS loads them (needs ATS_PREFIX and $wfix)"
 fi
 
+# 29. Block devices as spans (check-device.sh): cyc-init lays out a device
+#     as ATS does (its size and logical sector size from the kernel),
+#     cyclone reads objects written there, and cyclone-d --writable clears
+#     a stripe on it as ATS does. Needs ATS, the wrapped fixture and
+#     CYCLONE_DEVICES: block devices this user may overwrite (loop devices).
+if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ] && [ -n "${CYCLONE_DEVICES:-}" ]; then
+  out=$("$(dirname "$0")/check-device.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  check "block devices laid out, read and cleared as ATS does" "0 problems" "$(echo "$out" | tail -1)"
+else
+  echo "skip  block devices laid out, read and cleared as ATS does (needs ATS_PREFIX, $wfix and CYCLONE_DEVICES)"
+fi
+
 exit $fail

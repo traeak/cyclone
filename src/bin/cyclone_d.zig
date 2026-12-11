@@ -75,6 +75,9 @@ const usage =
     \\                      overwrites are evacuated ahead of it, as ATS does; 0:
     \\                      written over, as ATS does; not given: such a store is
     \\                      refused (409)
+    \\  --force-sector-size N
+    \\                      with --writable: proxy.config.cache.force_sector_size
+    \\                      (default 0), for a stripe cleared at start
     \\  --hit-evacuate-percent N
     \\                      with --writable: proxy.config.cache.hit_evacuate_percent
     \\                      (default 0): a read of an object whose body starts
@@ -163,6 +166,7 @@ pub fn main(init: std.process.Init) !void {
     var update: cyclone.insert.UpdateOptions = .{};
     var pinning: cyclone.insert.Pinning = .unknown;
     var hit_percent: u32 = 0;
+    var force_sector_size: u32 = 0;
     var hit_size_limit: u64 = 0;
     var rww = true;
     var rww_retries: u32 = 10;
@@ -215,6 +219,9 @@ pub fn main(init: std.process.Init) !void {
             sync_interval = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --sync-interval '{s}'", .{text});
         } else if (std.mem.eql(u8, arg, "--permit-pinning")) {
             pinning = cli.parsePinning(it.value(arg));
+        } else if (std.mem.eql(u8, arg, "--force-sector-size")) {
+            const text = it.value(arg);
+            force_sector_size = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --force-sector-size '{s}'", .{text});
         } else if (std.mem.eql(u8, arg, "--hit-evacuate-percent")) {
             const text = it.value(arg);
             hit_percent = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --hit-evacuate-percent '{s}'", .{text});
@@ -249,7 +256,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (common.spans.items.len == 0) cli.fatal("give every --span, in storage.yaml order\n\n{s}", .{usage});
     if (unix_paths.items.len == 0 and tcp.items.len == 0) cli.fatal("give at least one --unix PATH or --listen HOST:PORT", .{});
-    var store_opts: cyclone.store.Options = .{ .update = update, .insert = .{ .pinning = pinning }, .hit_evacuate_percent = hit_percent, .hit_evacuate_size_limit = hit_size_limit, .read_while_writer = rww, .read_while_writer_max_retries = rww_retries, .read_while_writer_delay_ms = rww_delay };
+    var store_opts: cyclone.store.Options = .{ .update = update, .insert = .{ .pinning = pinning }, .hit_evacuate_percent = hit_percent, .force_sector_size = force_sector_size, .hit_evacuate_size_limit = hit_size_limit, .read_while_writer = rww, .read_while_writer_max_retries = rww_retries, .read_while_writer_delay_ms = rww_delay };
     if (writable) {
         if (common.recover) cli.fatal("--writable runs ATS's recovery itself; drop --recover", .{});
         if (disk_directories) cli.fatal("--writable keeps the directories in memory; drop --disk-directories", .{});
@@ -318,7 +325,6 @@ pub fn main(init: std.process.Init) !void {
     if (writable) {
         const t0 = Io.Clock.awake.now(io);
         store = cyclone.store.Store.open(gpa, io, &cache, store_opts) catch |err| cli.fatal("--writable: {s}", .{switch (err) {
-            error.ClearOnBlockDevice => "a stripe on a block device would be cleared, which is not ported; start ATS on the spans once, or clear them",
             error.GeometryMismatch => "a stripe's entries are not where their keys put them with this --avg-obj-size (see cyc-doc stripe); nothing written",
             error.DirectoryNotFound => "a stripe has a directory header but no footer where --avg-obj-size puts it (see cyc-doc stripe); not cleared",
             else => @errorName(err),

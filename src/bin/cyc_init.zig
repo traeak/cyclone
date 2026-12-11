@@ -21,10 +21,12 @@ const usage =
     \\afterwards uses them as they are.
     \\
     \\Give the spans and volumes as storage.yaml lists them, in its order:
-    \\  --span PATH         a span: a file that exists, its size the span's
-    \\    --size BYTES      storage.yaml size, if smaller than the file
+    \\  --span PATH         a span: a file that exists or a block device, its
+    \\                      size the span's
+    \\    --size BYTES      storage.yaml size, if smaller than the span
     \\                      (K, M, G, T: powers of 1024)
-    \\    --skip BYTES      span header offset (default 8192)
+    \\    --skip BYTES      span header offset (default 8192, or past a device's
+    \\                      alignment offset, as ATS)
     \\  --volume ID[=SIZE]  a volume: SIZE is N% or BYTES (K, M, G, T); without
     \\                      it, the volume shares what the others leave. Without
     \\                      any --volume, one volume 0 fills every span.
@@ -46,13 +48,18 @@ const usage =
     \\the objects in it are no longer reachable.
     \\
     \\ATS MUST NOT BE RUNNING. It refuses spans another process has open.
-    \\Not ported: block devices, spans given to one volume (a volume's
-    \\`spans:`), and changing the layout of spans ATS would keep.
+    \\A device's size and sector size come from the kernel (BLKGETSIZE64,
+    \\BLKSSZGET, BLKALIGNOFF), a file's from the file and its file system, as
+    \\ATS takes them.
+    \\Not ported: spans given to one volume (a volume's `spans:`), and
+    \\changing the layout of spans ATS would keep.
     \\
     \\other options:
     \\  --dry-run           show the layout; write nothing
     \\  --replace           lay out spans that already have a header (see above)
     \\  --shm-prefix NAME   proxy.config.cache.shm.name_prefix (default: ats)
+    \\  --force-sector-size N
+    \\                      proxy.config.cache.force_sector_size (default 0)
     \\
     \\Output: one line per stripe: PATH  OFFSET:BLOCKS  volume N  cleared
     \\Exit status: 0 when every span was written, 2 on a usage error or when
@@ -78,6 +85,7 @@ pub fn main(process: std.process.Init) !void {
     var replace = false;
     var dry_run = false;
     var shm_prefix: []const u8 = "ats";
+    var force_sector_size: u32 = 0;
 
     var it: cli.ArgIterator = .init(args);
     while (it.next()) |arg| {
@@ -103,6 +111,8 @@ pub fn main(process: std.process.Init) !void {
             dry_run = true;
         } else if (std.mem.eql(u8, arg, "--shm-prefix")) {
             shm_prefix = it.value(arg);
+        } else if (std.mem.eql(u8, arg, "--force-sector-size")) {
+            force_sector_size = std.fmt.parseInt(u32, it.value(arg), 10) catch cli.fatal("bad --force-sector-size", .{});
         } else {
             cli.fatal("unknown argument '{s}'\n\n{s}", .{ arg, usage });
         }
@@ -124,12 +134,18 @@ pub fn main(process: std.process.Init) !void {
     // Every file is opened and checked before anything is written.
     const files = try arena.alloc(Io.File, spans.len);
     const sector = try arena.alloc(u32, spans.len);
-    for (spans, files, sector) |s, *f, *sec| {
+    const geo = try arena.alloc(cyclone.span.Geometry, spans.len);
+    for (spans, files, sector, geo) |s, *f, *sec, *g| {
         f.* = Io.Dir.cwd().openFile(io, s.path, .{ .mode = if (dry_run) .read_only else .read_write }) catch |err|
             cli.fatal("{s}: {s}", .{ s.path, @errorName(err) });
-        const st = try f.stat(io);
-        if (st.kind != .file) cli.fatal("{s}: not a regular file; block devices are not ported", .{s.path});
-        sec.* = cyclone.span.hwSectorSize(f.*) orelse cli.fatal("{s}: cannot read the file system's block size", .{s.path});
+        // Span::init: a file's size and f_bsize, a device's geometry.
+        g.* = cyclone.span.geometry(io, f.*) catch |err|
+            cli.fatal("{s}: {s}", .{ s.path, switch (err) {
+                error.NoDeviceGeometry => "cannot read the device's size or sector size (ATS refuses it too)",
+                error.UnsupportedSpanType => "neither a regular file nor a device",
+                else => @errorName(err),
+            } });
+        sec.* = cyclone.span.sectorSize(g.hw_sector_size, force_sector_size);
     }
     defer for (files) |f| f.close(io);
 
@@ -149,10 +165,9 @@ pub fn main(process: std.process.Init) !void {
         }
     } else {
         const disks = try arena.alloc(init_.Disk, spans.len);
-        for (spans, files, sizes.items, disks) |s, f, want, *d| {
-            const st = try f.stat(io);
-            const size = if (want) |w| @min(w, st.size) else st.size;
-            const skip = s.skip orelse span_fmt.start_pos;
+        for (spans, files, sizes.items, geo, disks) |s, f, want, g, *d| {
+            const size = if (want) |w| @min(w, g.size) else g.size;
+            const skip = s.skip orelse cyclone.span.defaultSkip(g.alignment);
             var magic: [4]u8 = undefined;
             if (try f.readPositionalAll(io, &magic, skip) == 4 and
                 std.mem.readInt(u32, &magic, .little) == span_fmt.disk_header_magic and !replace)

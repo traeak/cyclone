@@ -166,7 +166,8 @@ directory empty. A span that has a header already is refused without
 `--replace`, which lays it out anew as `traffic_server -C clear` does.
 `--clear` keeps the layout and empties every directory: the same as
 `-C clear` with storage.yaml unchanged. The objects in the content area
-are not touched, only no longer reachable. Not ported: block devices, and
+are not touched, only no longer reachable. A span may be a file or a block
+device, its size and sector size taken as ATS takes them. Not ported:
 volumes given spans of their own (storage.yaml volume `spans:`).
 
 ## The service
@@ -215,7 +216,7 @@ source:
   in front of a test origin, fills two small spans with known objects
   (several fragments, Vary alternates, ETags), records what ATS logged and
   served, and stops it cleanly. A second fixture has one stripe that has
-  wrapped. `tools/fixture/check.sh` then runs 28 checks of
+  wrapped. `tools/fixture/check.sh` then runs 29 checks of
   the tools and `cyclone-d` against that fixture, comparing them with ATS's
   logs and responses and with the bodies the origin sent.
 - **ATS reading what cyclone wrote.** For `cyc-delete`, the real ATS is

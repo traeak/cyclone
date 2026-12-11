@@ -280,8 +280,10 @@ writing anything, `cyclone-d --writable`, `cyc-insert` and `cyc-delete`
 read the Docs of up to 32 entries ATS would trust whose Doc keys give
 the entry's tag, and refuse unless most of those keys also give the
 entry's segment and bucket (`dir.geometryConfirmed`; not an ATS check).
-A stripe on a block device that would be cleared is refused too: ATS
-takes a device's sector size from its geometry, which is not ported.
+A stripe is cleared with the sector size ATS gives it: a device's logical
+sector size, or its file system's block size for a file
+(docs/format.md; `--force-sector-size` is ATS's
+`proxy.config.cache.force_sector_size`).
 
 ```
 curl -X PUT --data-binary @a.js.http \
