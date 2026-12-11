@@ -13,7 +13,8 @@ a conditional request, without running Traffic Server.
 Everything is **offline**: ATS must not be running on the spans while
 cyclone uses them. Everything is also **read-only**, except `cyc-delete`,
 which removes objects by changing stripe directories as ATS's own remove
-does, `cyc-insert`, which writes objects as ATS's own writer does, and
+does, `cyc-insert`, which writes objects as ATS's own writer does,
+`cyc-init`, which creates or clears a cache as ATS does, and
 `cyclone-d --writable`, which stores objects the same way while it serves.
 
 ## Status
@@ -42,6 +43,7 @@ zig build test                     # unit tests, including the ATS golden data
 | `cyc-doc` | read whole objects, and inspect spans, stripes, directories and single Docs |
 | `cyc-delete` | remove objects (writes to the spans) |
 | `cyc-insert` | write objects from saved responses (writes to the spans) |
+| `cyc-init` | create a cache on new spans, or clear one (writes to the spans) |
 | `cyclone-d` | serve lookups, objects and bodies over HTTP/1.1 |
 
 `zig build cyc-key -- ARGS` builds and runs one tool. Each has `--help`.
@@ -149,6 +151,24 @@ refused. The
 same rules apply as for deleting: stop ATS first, and mind shared-memory
 directories.
 
+## Creating and clearing a cache
+
+```
+$ truncate -s 300M span0.db; truncate -s 500M span1.db
+$ cyc-init --span /cache/span0.db --span /cache/span1.db --volume 1=30% --volume 2=70%
+$ cyc-init --clear --span /cache/span0.db --span /cache/span1.db
+```
+
+`cyc-init` lays out new spans as ATS does on first start: the span
+headers, the volumes of storage.yaml (`--volume ID[=SIZE]`, in its order;
+none for one volume 0) carved out as ATS carves them, and every stripe's
+directory empty. A span that has a header already is refused without
+`--replace`, which lays it out anew as `traffic_server -C clear` does.
+`--clear` keeps the layout and empties every directory: the same as
+`-C clear` with storage.yaml unchanged. The objects in the content area
+are not touched, only no longer reachable. Not ported: block devices, and
+volumes given spans of their own (storage.yaml volume `spans:`).
+
 ## The service
 
 ```
@@ -195,7 +215,7 @@ source:
   in front of a test origin, fills two small spans with known objects
   (several fragments, Vary alternates, ETags), records what ATS logged and
   served, and stops it cleanly. A second fixture has one stripe that has
-  wrapped. `tools/fixture/check.sh` then runs 22 checks of
+  wrapped. `tools/fixture/check.sh` then runs 27 checks of
   the tools and `cyclone-d` against that fixture, comparing them with ATS's
   logs and responses and with the bodies the origin sent.
 - **ATS reading what cyclone wrote.** For `cyc-delete`, the real ATS is

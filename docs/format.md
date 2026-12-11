@@ -95,6 +95,48 @@ Verified against the fixture (`tools/fixture/make-fixture.sh`): ATS logged
 `Stripe seed-span1 16384:16384` and `.../span0.db 134234112:32768`, and
 `cyc-doc span` reports the same values.
 
+### Laying out a cleared span (`cplist_reconfigure`, `create_volume`)
+
+ATS clears a span whose header it does not accept (wrong magic, or
+`num_blocks` not the span's length: "disk header different ... clearing
+the disk"), and every span when started with `-C clear`. `CacheDisk::open`
+sizes the header as above and `delete_all_volumes` leaves one free block
+of all the span: `vol_info[0] = {start, num_usable_blocks, 0, NONE, free}`,
+`num_free` and `num_diskvol_blks` 1, `num_blocks = len`. With
+`-C clear` the header buffer is zeroed first; on a span ATS did not accept,
+what was read from the disk stays in the bytes `delete_all_volumes` does
+not set (cyclone writes them as zero; on a new, zero file both agree).
+
+The volumes are then made, in storage.yaml order (`cplist_reconfigure`):
+
+- **No volumes:** each span gets one volume 0 of all its free space, in
+  `free_space * 8192 / 512 TB + 1` stripes (one, below 512 TB). Not rounded
+  to 128 MB.
+- **Volumes:** a volume without a size gets an equal share of the percent
+  the others leave, in whole percent (`ConfigVolumes::complement`). The
+  total is each span's usable blocks rounded down to 128 MB, summed. Each
+  percentage in order becomes `(percent / percent_remaining) * total` (a
+  double), in MB, rounded down to 128 MB; that much leaves the total, and
+  its percent leaves `percent_remaining` unless it came to under 128 MB.
+  An absolute size (bytes / 1 MB) takes nothing from the total, so a
+  percentage after it is of everything. A volume under 128 MB is not
+  created ("volume N is not created"). A percent above what remains, or a
+  volume that does not fit ("not enough space to create volume"), and ATS
+  creates no volume at all: it runs without a cache, its spans left as
+  cleared (`cyc-init` refuses and writes nothing).
+- **Placing a volume** (the static `create_volume`): 128 MB pieces dealt
+  round the spans, continuing from the span after the previous volume's
+  last, each span taking one while its free space holds what it has
+  already taken plus 128 MB. Each span's share is cut from its free blocks
+  by `CacheDisk::create_volume`: the first block big enough, else the
+  largest, cut down to 128 MB multiples; what is left of the block, if
+  128 MB or more, becomes a new free block at the end of `vol_info`, else
+  it is lost and `num_free` drops.
+
+`CacheDisk::sync` then writes the header, `header_len` bytes, at `skip`.
+Checked byte for byte against spans ATS master laid out (check 27): one
+volume, none, two, absolute and shared sizes, two spans.
+
 ## Stripe
 
 One used `DiskStripeBlock` = one stripe (`src/iocore/cache/Stripe.{h,cc}`,
@@ -170,6 +212,28 @@ else:                                     no usable copy (ATS clears the stripe)
 ```
 The chosen copy must then have the magic in header and footer, and a major
 version in 21–24 (`handle_dir_read`).
+
+### Clearing a directory (`Stripe::_clear_init`, `clear_dir_aio`)
+
+A stripe on a cleared span, one whose directory ATS cannot use ("clearing
+cache directory"), and every stripe under `-C clear` is cleared: the
+directory zeroed, then each segment's entries in rows 1 to 3 pushed on its
+free list bucket by bucket, row by row (`_init_dir`, `free_entry`: each on
+the front, so the list starts at the last bucket's row 3, `4 * buckets -
+1`). The header gets the magic, version 24.3, `create_time` now,
+`write_pos = last_write_pos = agg_pos = start`, `sector_size` the span's
+(`f_bsize` of a file's file system), and the rest 0, `sync_serial`
+included. The footer is `*footer = *header`: the members only, so
+`freelist[0]` is copied and the padding after it, where the header's
+`freelist[1]` lies, is not (0 in the footer of a stripe of several
+segments).
+
+`clear_dir_aio` writes copy A whole, then only copy B's first 8 KB (its
+header block, copy A's first 8 KB again). Copy B's footer and entries keep
+what they had, so copy B is not whole unless its footer happens to say
+sync serial 0, and with both serials 0, A wins anyway. The content area
+is not touched. Checked byte for byte against ATS (check 27), for new
+spans and for `-C clear` on the wrapped fixture.
 
 ## Directory
 

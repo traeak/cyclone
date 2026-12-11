@@ -7,6 +7,7 @@ const tools = [_]struct { name: []const u8, src: []const u8, desc: []const u8 }{
     .{ .name = "cyc-lookup", .src = "src/bin/cyc_lookup.zig", .desc = "Locate a cache key in the cache volumes" },
     .{ .name = "cyc-delete", .src = "src/bin/cyc_delete.zig", .desc = "Remove objects from the cache" },
     .{ .name = "cyc-insert", .src = "src/bin/cyc_insert.zig", .desc = "Write objects into the cache" },
+    .{ .name = "cyc-init", .src = "src/bin/cyc_init.zig", .desc = "Create or clear a cache" },
     .{ .name = "cyclone-d", .src = "src/bin/cyclone_d.zig", .desc = "Serve lookups and objects over HTTP/1.1" },
 };
 

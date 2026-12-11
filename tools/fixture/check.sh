@@ -802,4 +802,19 @@ else
   echo "skip  reads while an object is stored (needs ATS_PREFIX and $wfix)"
 fi
 
+# 27. Creating and clearing a cache (check-init.sh): cyc-init lays out new
+#     spans byte for byte as ATS master does (but create_time), for seven
+#     layouts, and clears the wrapped fixture as `traffic_server -C clear`
+#     does; ATS on the result logs no clearing, serves nothing of the
+#     cleared copy, caches on a new span and serves it after a restart.
+#     Negative controls: a byte changed, a span header and a directory
+#     ATS must clear. Needs ATS and the wrapped fixture.
+if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
+  out=$("$(dirname "$0")/check-init.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  check "a cache created and cleared as ATS creates and clears it" "0 problems" "$(echo "$out" | tail -1)"
+else
+  echo "skip  a cache created and cleared (needs ATS_PREFIX and $wfix)"
+fi
+
 exit $fail

@@ -52,6 +52,17 @@ pub const DiskHeader = struct {
         };
     }
 
+    /// The inverse of `decode`; the padding at 20 is written as 0.
+    pub fn encode(self: DiskHeader, b: *[header_fixed_len]u8) void {
+        @memset(b, 0);
+        std.mem.writeInt(u32, b[0..4], self.magic, .little);
+        std.mem.writeInt(u32, b[4..8], self.num_volumes, .little);
+        std.mem.writeInt(u32, b[8..12], self.num_free, .little);
+        std.mem.writeInt(u32, b[12..16], self.num_used, .little);
+        std.mem.writeInt(u32, b[16..20], self.num_diskvol_blks, .little);
+        std.mem.writeInt(u64, b[24..32], self.num_blocks, .little);
+    }
+
     /// Bytes needed to hold the header and all of its stripe blocks.
     pub fn len(self: DiskHeader) u64 {
         return header_fixed_len + @as(u64, self.num_diskvol_blks) * stripe_block_len;
@@ -75,9 +86,18 @@ pub const StripeBlock = struct {
             .offset = u64At(b, 0),
             .len = u64At(b, 8),
             .number = @bitCast(u32At(b, 16)),
-            .type = @enumFromInt(@as(u3, @truncate(bits))),
+            .type = @fromBackingInt(@intCast(@as(u3, @truncate(bits)))),
             .free = (bits >> 3) & 1 != 0,
         };
+    }
+
+    /// The inverse of `decode`; the bits of the last word past `free`
+    /// are written as 0, as a header ATS zeroed has them.
+    pub fn encode(self: StripeBlock, b: *[stripe_block_len]u8) void {
+        std.mem.writeInt(u64, b[0..8], self.offset, .little);
+        std.mem.writeInt(u64, b[8..16], self.len, .little);
+        std.mem.writeInt(u32, b[16..20], @bitCast(self.number), .little);
+        std.mem.writeInt(u32, b[20..24], @as(u32, @backingInt(self.type)) | @as(u32, @intFromBool(self.free)) << 3, .little);
     }
 
     pub fn byteLen(self: StripeBlock) u64 {

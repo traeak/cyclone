@@ -1,0 +1,245 @@
+//! cyc-init: create a cache on new spans, or clear one, as ATS does.
+
+const std = @import("std");
+const Io = std.Io;
+const cyclone = @import("cyclone");
+const cli = cyclone.cli;
+const init_ = cyclone.init;
+const span_fmt = cyclone.format.span;
+const stripe_fmt = cyclone.format.stripe;
+
+const usage =
+    \\usage: cyc-init --span PATH [--size BYTES]... [--volume ID[=SIZE]]... [options]
+    \\       cyc-init --clear --span PATH... [options]
+    \\
+    \\Lay out a cache on spans and clear it, as ATS does when it clears a span:
+    \\a span whose header it does not accept (a new one: "disk header
+    \\different ... clearing the disk"), and every span with
+    \\`traffic_server -C clear`. Each span gets a header listing its stripes,
+    \\the volumes of storage.yaml laid out as ATS lays them out on cleared
+    \\spans, and each stripe an empty directory. ATS started on the spans
+    \\afterwards uses them as they are.
+    \\
+    \\Give the spans and volumes as storage.yaml lists them, in its order:
+    \\  --span PATH         a span: a file that exists, its size the span's
+    \\    --size BYTES      storage.yaml size, if smaller than the file
+    \\                      (K, M, G, T: powers of 1024)
+    \\    --skip BYTES      span header offset (default 8192)
+    \\  --volume ID[=SIZE]  a volume: SIZE is N% or BYTES (K, M, G, T); without
+    \\                      it, the volume shares what the others leave. Without
+    \\                      any --volume, one volume 0 fills every span.
+    \\  --avg-obj-size [VOL=]N
+    \\                      proxy.config.cache.min_average_object_size, or a
+    \\                      volume's avg_obj_size: what sizes the directories
+    \\                      (default 8000)
+    \\
+    \\A span that already has a span header is refused unless --replace is
+    \\given: its objects would be lost. With --replace, its layout is made anew
+    \\from the options, as `traffic_server -C clear` does.
+    \\
+    \\With --clear, the spans keep their layout (span headers unchanged) and
+    \\only each stripe's directory is cleared: what `traffic_server -C clear`
+    \\does when storage.yaml has not changed. --volume and --size do not apply.
+    \\
+    \\Each directory is cleared as ATS clears it: copy A written whole and
+    \\copy B's header block, nothing else. The content area is not touched;
+    \\the objects in it are no longer reachable.
+    \\
+    \\ATS MUST NOT BE RUNNING. It refuses spans another process has open.
+    \\Not ported: block devices, spans given to one volume (a volume's
+    \\`spans:`), and changing the layout of spans ATS would keep.
+    \\
+    \\other options:
+    \\  --dry-run           show the layout; write nothing
+    \\  --replace           lay out spans that already have a header (see above)
+    \\  --shm-prefix NAME   proxy.config.cache.shm.name_prefix (default: ats)
+    \\
+    \\Output: one line per stripe: PATH  OFFSET:BLOCKS  volume N  cleared
+    \\Exit status: 0 when every span was written, 2 on a usage error or when
+    \\ATS would create no volumes (nothing is written then).
+    \\
+;
+
+const SpanOpt = struct {
+    arg: cli.SpanArg,
+    size: ?u64 = null,
+};
+
+pub fn main(process: std.process.Init) !void {
+    const gpa = process.gpa;
+    const io = process.io;
+    const arena = process.arena.allocator();
+    const args = try process.minimal.args.toSlice(arena);
+
+    var common: cli.Common = .{};
+    var sizes: std.ArrayList(?u64) = .empty;
+    var volumes: std.ArrayList(init_.Volume) = .empty;
+    var clear = false;
+    var replace = false;
+    var dry_run = false;
+    var shm_prefix: []const u8 = "ats";
+
+    var it: cli.ArgIterator = .init(args);
+    while (it.next()) |arg| {
+        if (cli.isHelp(arg)) {
+            std.debug.print("{s}", .{usage});
+            return;
+        } else if (std.mem.eql(u8, arg, "--recover")) {
+            cli.fatal("--recover does not apply to cyc-init", .{});
+        } else if (try common.parse(arena, arg, &it)) {
+            while (sizes.items.len < common.spans.items.len) try sizes.append(arena, null);
+        } else if (std.mem.eql(u8, arg, "--size")) {
+            if (sizes.items.len == 0) cli.fatal("--size must follow a --span", .{});
+            sizes.items[sizes.items.len - 1] = parseBytes(it.value(arg)) orelse cli.fatal("bad --size", .{});
+        } else if (std.mem.eql(u8, arg, "--volume")) {
+            const v = parseVolume(it.value(arg));
+            for (volumes.items) |o| if (o.number == v.number) cli.fatal("--volume: duplicate volume id {d}", .{v.number});
+            try volumes.append(arena, v);
+        } else if (std.mem.eql(u8, arg, "--clear")) {
+            clear = true;
+        } else if (std.mem.eql(u8, arg, "--replace")) {
+            replace = true;
+        } else if (std.mem.eql(u8, arg, "--dry-run")) {
+            dry_run = true;
+        } else if (std.mem.eql(u8, arg, "--shm-prefix")) {
+            shm_prefix = it.value(arg);
+        } else {
+            cli.fatal("unknown argument '{s}'\n\n{s}", .{ arg, usage });
+        }
+    }
+    const spans = common.spans.items;
+    if (spans.len == 0) cli.fatal("no --span given\n\n{s}", .{usage});
+    if (clear and (volumes.items.len != 0 or replace)) cli.fatal("--clear keeps the layout: no --volume or --replace", .{});
+    if (clear) for (sizes.items) |s| if (s != null) cli.fatal("--clear keeps the layout: no --size", .{});
+
+    if (!dry_run) try cyclone.offline.checkSafe(arena, io, spans, shm_prefix, "laying out or clearing them", "spans");
+
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout = Io.File.stdout().writer(io, &stdout_buf);
+    const out = &stdout.interface;
+    var stderr_buf: [1024]u8 = undefined;
+    var stderr = Io.File.stderr().writer(io, &stderr_buf);
+    const warn = &stderr.interface;
+
+    // Every file is opened and checked before anything is written.
+    const files = try arena.alloc(Io.File, spans.len);
+    const sector = try arena.alloc(u32, spans.len);
+    for (spans, files, sector) |s, *f, *sec| {
+        f.* = Io.Dir.cwd().openFile(io, s.path, .{ .mode = if (dry_run) .read_only else .read_write }) catch |err|
+            cli.fatal("{s}: {s}", .{ s.path, @errorName(err) });
+        const st = try f.stat(io);
+        if (st.kind != .file) cli.fatal("{s}: not a regular file; block devices are not ported", .{s.path});
+        sec.* = sectorSize(f.*) orelse cli.fatal("{s}: cannot read the file system's block size", .{s.path});
+    }
+    defer for (files) |f| f.close(io);
+
+    const now = Io.Clock.real.now(io).toSeconds();
+    var stripes: std.ArrayList(Planned) = .empty;
+    var headers: std.ArrayList(Header) = .empty;
+
+    if (clear) {
+        for (spans, sector, 0..) |s, sec, si| {
+            var sp = cyclone.Span.open(gpa, io, s.path, .{ .skip = s.skip }) catch |err|
+                cli.fatal("{s}: {s}: no span header to keep (lay it out without --clear)", .{ s.path, @errorName(err) });
+            defer sp.close(gpa, io);
+            for (sp.blocks) |b| {
+                if (b.free) continue;
+                try stripes.append(arena, .{ .span = si, .block = b, .sector = sec });
+            }
+        }
+    } else {
+        const disks = try arena.alloc(init_.Disk, spans.len);
+        for (spans, files, sizes.items, disks) |s, f, want, *d| {
+            const st = try f.stat(io);
+            const size = if (want) |w| @min(w, st.size) else st.size;
+            const skip = s.skip orelse span_fmt.start_pos;
+            var magic: [4]u8 = undefined;
+            if (try f.readPositionalAll(io, &magic, skip) == 4 and
+                std.mem.readInt(u32, &magic, .little) == span_fmt.disk_header_magic and !replace)
+                cli.fatal("{s} has a span header: its cache would be lost. Use --replace to lay it out anew, or --clear to keep its layout", .{s.path});
+            d.* = init_.Disk.init(arena, size / span_fmt.store_block_size, skip) catch
+                cli.fatal("{s}: too small for a span", .{s.path});
+        }
+        init_.layOut(arena, disks, volumes.items, warn) catch |err| {
+            warn.flush() catch {};
+            switch (err) {
+                error.OverHundredPercent, error.NotEnoughSpace => cli.fatal("ATS would create no volumes; nothing written", .{}),
+                else => return err,
+            }
+        };
+        try warn.flush();
+        for (disks, sector, 0..) |d, sec, si| {
+            const raw = try arena.alloc(u8, d.header_len);
+            d.encodeHeader(raw);
+            try headers.append(arena, .{ .span = si, .skip = d.skip, .raw = raw });
+            for (d.vol_info.items) |b| {
+                if (b.free) continue;
+                try stripes.append(arena, .{ .span = si, .block = b, .sector = sec });
+            }
+        }
+        for (disks) |d| if (d.header.num_used == 0)
+            try warn.print("cyc-init: note: a span has no stripe (ATS logs no volume on it)\n", .{});
+    }
+
+    // As ATS: the span header (clearDisk, then CacheDisk::sync), then each
+    // stripe's directory (clear_dir_aio).
+    if (!dry_run) for (headers.items) |h| try files[h.span].writePositionalAll(io, h.raw, h.skip);
+    for (stripes.items) |p| {
+        const g = stripe_fmt.Geometry.compute(p.block.offset, p.block.byteLen(), common.avgObjSize(p.block.number));
+        if (!dry_run) {
+            const raw = try gpa.alloc(u8, g.dirLen());
+            defer gpa.free(raw);
+            init_.clearDirectory(raw, g, p.sector, now);
+            const f = files[p.span];
+            try f.writePositionalAll(io, raw, g.copyOffset(.a));
+            try f.writePositionalAll(io, raw[0..init_.copyBHeaderLen(g)], g.copyOffset(.b));
+        }
+        try out.print("{s}\t{d}:{d}\tvolume {d}\t{s}\n", .{ spans[p.span].path, p.block.offset, p.block.len, p.block.number, if (dry_run) "would clear" else "cleared" });
+    }
+    if (!dry_run) for (files) |f| try f.sync(io);
+    try out.flush();
+}
+
+const Planned = struct { span: usize, block: span_fmt.StripeBlock, sector: u32 };
+const Header = struct { span: usize, skip: u64, raw: []const u8 };
+
+/// `hw_sector_size` as `Span::init` sets it for a file: the file system's
+/// `f_bsize` (statvfs).
+fn sectorSize(f: Io.File) ?u32 {
+    if (@import("builtin").os.tag != .linux) return null;
+    const linux = std.os.linux;
+    // struct statfs on 64-bit Linux: f_type, then f_bsize, both 8 bytes.
+    var buf: [120]u8 align(8) = undefined;
+    if (linux.errno(linux.syscall2(.fstatfs, @bitCast(@as(isize, f.handle)), @intFromPtr(&buf))) != .SUCCESS) return null;
+    return @intCast(std.mem.readInt(i64, buf[8..16], .little));
+}
+
+/// `ink_atoi64`'s suffixes, as storage.yaml sizes use them.
+fn parseBytes(text: []const u8) ?u64 {
+    if (text.len == 0) return null;
+    const shift: u6 = switch (text[text.len - 1]) {
+        'K' => 10,
+        'M' => 20,
+        'G' => 30,
+        'T' => 40,
+        else => 0,
+    };
+    const digits = if (shift == 0) text else text[0 .. text.len - 1];
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    return n << shift;
+}
+
+fn parseVolume(text: []const u8) init_.Volume {
+    const eq = std.mem.indexOfScalar(u8, text, '=');
+    const id_text = if (eq) |e| text[0..e] else text;
+    const number = std.fmt.parseInt(i32, id_text, 10) catch cli.fatal("--volume: bad id '{s}'", .{id_text});
+    if (number < 1 or number > 255) cli.fatal("--volume: ids are 1 to 255", .{});
+    const size_text = if (eq) |e| text[e + 1 ..] else return .{ .number = number, .size = .empty };
+    if (std.mem.endsWith(u8, size_text, "%")) {
+        const pc = std.fmt.parseInt(i32, size_text[0 .. size_text.len - 1], 10) catch cli.fatal("--volume: bad size '{s}'", .{size_text});
+        if (pc < 0 or pc > 100) cli.fatal("--volume: a percentage is 0 to 100", .{});
+        return .{ .number = number, .size = .{ .percent = pc } };
+    }
+    const bytes = parseBytes(size_text) orelse cli.fatal("--volume: bad size '{s}'", .{size_text});
+    return .{ .number = number, .size = .{ .mb = @intCast(bytes / 1024 / 1024) } };
+}
