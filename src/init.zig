@@ -318,19 +318,9 @@ pub fn clearDirectory(raw: []u8, g: Geometry, sector_size: u32, create_time: i64
     std.debug.assert(raw.len == g.dirLen());
     @memset(raw, 0);
     const entries = raw[g.headerLen()..][0 .. g.entryCount() * stripe_fmt.dir_entry_len];
-    const per_segment = g.buckets * stripe_fmt.dir_depth;
+    const n = g.buckets * stripe_fmt.dir_depth * stripe_fmt.dir_entry_len;
     for (0..g.segments) |s| {
-        // Directory::free_entry pushes each entry on the front of the list.
-        var head: u16 = 0;
-        const seg = entries[s * per_segment * stripe_fmt.dir_entry_len ..][0 .. per_segment * stripe_fmt.dir_entry_len];
-        for (1..stripe_fmt.dir_depth) |l| {
-            for (0..g.buckets) |b| {
-                const eo: u16 = @intCast(b * stripe_fmt.dir_depth + l);
-                std.mem.writeInt(u16, entryWord(seg, eo, 3), head, .little); // dir_set_next
-                if (head != 0) std.mem.writeInt(u16, entryWord(seg, head, 2), eo, .little); // dir_set_prev
-                head = eo;
-            }
-        }
+        const head = dir_fmt.initSegment(entries[s * n ..][0..n], g.buckets);
         std.mem.writeInt(u16, raw[stripe_fmt.freelist_offset + 2 * s ..][0..2], head, .little);
     }
 
@@ -350,10 +340,6 @@ pub fn clearDirectory(raw: []u8, g: Geometry, sector_size: u32, create_time: i64
     const footer = g.footerOffset(.a) - g.skip;
     const members = stripe_fmt.freelist_offset + 2;
     @memcpy(raw[footer..][0..members], h[0..members]);
-}
-
-fn entryWord(seg: []u8, index: u16, word: usize) *[2]u8 {
-    return seg[@as(usize, index) * stripe_fmt.dir_entry_len + word * 2 ..][0..2];
 }
 
 /// What `clear_dir_aio` writes, after `clearDirectory`: copy A whole, then

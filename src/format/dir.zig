@@ -177,6 +177,56 @@ pub const Slot = struct {
     }
 };
 
+/// `Directory::init_segment`: segment `seg` (`buckets * depth` entries)
+/// emptied, the entries of rows 1 to 3 pushed on its free list bucket by
+/// bucket, row by row, each on the front (`free_entry`). Returns the free
+/// list's new head, `freelist[s]`.
+pub fn initSegment(seg: []u8, buckets: u64) u16 {
+    @memset(seg[0 .. buckets * depth * entry_len], 0);
+    var head: u16 = 0;
+    for (1..depth) |l| {
+        for (0..buckets) |b| {
+            const eo: u16 = @intCast(b * depth + l);
+            std.mem.writeInt(u16, seg[@as(usize, eo) * entry_len + 6 ..][0..2], head, .little); // dir_set_next
+            if (head != 0) std.mem.writeInt(u16, seg[@as(usize, head) * entry_len + 4 ..][0..2], eo, .little); // dir_set_prev
+            head = eo;
+        }
+    }
+    return head;
+}
+
+/// What `Directory::clear_corrupt_segments` clears a segment for: its
+/// links (`segment_links_valid`: every chain from a bucket's head, then the
+/// free list, may reach only entries of rows 1 to 3 inside the segment,
+/// each once in all) or an entry's offset past `max_offset`, the stripe's
+/// last block (`segment_offsets_valid`).
+pub fn segmentCorrupt(seg: []const u8, buckets: u64, freelist_head: u16, max_offset: u64) bool {
+    const entries = buckets * depth;
+    var seen: std.StaticBitSet(1 << 16) = .empty;
+    for (0..buckets) |b| {
+        if (!walkLinks(seg, entries, &seen, nextOf(seg, b * depth))) return true;
+    }
+    if (!walkLinks(seg, entries, &seen, freelist_head)) return true;
+    for (0..entries) |e| {
+        if (Dir.decode(seg[e * entry_len ..][0..entry_len]).offset() > max_offset) return true;
+    }
+    return false;
+}
+
+fn nextOf(seg: []const u8, i: u64) u16 {
+    return std.mem.readInt(u16, seg[i * entry_len + 6 ..][0..2], .little);
+}
+
+fn walkLinks(seg: []const u8, entries: u64, seen: *std.StaticBitSet(1 << 16), start: u16) bool {
+    var next = start;
+    while (next != 0) {
+        if (next >= entries or next % depth == 0 or seen.isSet(next)) return false;
+        seen.set(next);
+        next = nextOf(seg, next);
+    }
+    return true;
+}
+
 test "decode entry bits" {
     // offset 0x12_3456_789A, big 2, size 5, tag 0xABC, phase 1, head 1,
     // pinned 0, next 77.
@@ -242,4 +292,24 @@ test "approximate sizes as the fixture's entries have them" {
     try std.testing.expectEqual(32768, roundToApproxDirSize(32768));
     try std.testing.expectEqual(36864, roundToApproxDirSize(32769));
     try std.testing.expectEqual(2 * 1024 * 1024 + 256 * 1024, roundToApproxDirSize(2 * 1024 * 1024 + 1));
+}
+
+test "segment checks as ATS's" {
+    const buckets = 8;
+    var seg: [buckets * depth * entry_len]u8 = undefined;
+    var head = initSegment(&seg, buckets);
+    try std.testing.expectEqual(buckets * depth - 1, head);
+    try std.testing.expect(!segmentCorrupt(&seg, buckets, head, 100));
+    // A free list through a bucket head.
+    try std.testing.expect(segmentCorrupt(&seg, buckets, 4, 100));
+    // A chain from bucket 0 into an entry of the free list: seen twice.
+    std.mem.writeInt(u16, seg[6..8], 5, .little);
+    try std.testing.expect(segmentCorrupt(&seg, buckets, head, 100));
+    head = initSegment(&seg, buckets);
+    // An offset past the stripe.
+    var d = Dir.decode(seg[0..entry_len]);
+    d.setOffset(101);
+    d.encode(seg[0..entry_len]);
+    try std.testing.expect(segmentCorrupt(&seg, buckets, head, 100));
+    try std.testing.expect(!segmentCorrupt(&seg, buckets, head, 101));
 }

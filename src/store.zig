@@ -283,6 +283,7 @@ pub const Store = struct {
             errdefer gpa.destroy(live);
             live.* = .{ .dir = try Directory.read(gpa, io, s), .io = io };
             errdefer live.dir.deinit(gpa);
+            if (live.dir.cleared_segments != 0) std.debug.print("cyc: warning: stripe {s} {d}:{d}: cleared {d} of {d} directory segments with corrupt links or offsets, as ATS does when it loads them\n", .{ s.span.path, s.block.offset, s.block.len, live.dir.cleared_segments, s.geometry.segments });
             if (outcome == .clear) {
                 // handle_recover_from_data, Ldone: the serial is already
                 // the next one, of the other copy's parity.

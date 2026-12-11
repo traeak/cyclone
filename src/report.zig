@@ -473,7 +473,17 @@ pub fn stripeReport(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, sp
     const g = s.geometry;
     var hash_text: Io.Writer.Allocating = .init(arena);
     try s.hashText(&hash_text.writer);
-    const issues = try s.check(arena);
+    var issues: std.ArrayList(span_mod.Issue) = .fromOwnedSlice(try s.check(arena));
+    // The segments ATS clears when it loads the directory.
+    if (s.chosen != null) {
+        var cleared: u64 = s.cleared_segments;
+        if (s.entries == null) {
+            for (0..g.segments) |seg| {
+                if (try s.segmentCleared(io, seg)) cleared += 1;
+            }
+        }
+        if (cleared != 0) try issues.append(arena, .{ .severity = .warning, .message = try std.fmt.allocPrint(arena, "{d} of {d} directory segments have corrupt links or offsets: ATS clears them when it loads the directory, and cyclone reads them as empty", .{ cleared, g.segments }) });
+    }
 
     // Only worth the scan when the footer is missing but header A is there.
     var diagnosis: ?stripe_mod.Diagnosis = null;
@@ -508,7 +518,7 @@ pub fn stripeReport(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, sp
         .using = if (s.chosen) |c| @tagName(c) else null,
         .header = s.header(),
         .freelist = try arena.dupe(u16, s.freelist),
-        .issues = issues,
+        .issues = issues.items,
         .diagnosis = diagnosis,
         .recovery = s.recovery,
     };

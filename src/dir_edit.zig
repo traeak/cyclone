@@ -57,6 +57,9 @@ pub const Directory = struct {
     overwritten: u64 = 0,
     purges: u64 = 0,
 
+    /// Segments cleared when read, as ATS clears them at load.
+    cleared_segments: u64 = 0,
+
     /// Reads the copy ATS would use.
     pub fn read(gpa: std.mem.Allocator, io: Io, stripe: *const Stripe) !Directory {
         const copy = stripe.chosen orelse return error.NoUsableDirectory;
@@ -64,7 +67,26 @@ pub const Directory = struct {
         const raw = try gpa.alloc(u8, @intCast(g.dirLen()));
         errdefer gpa.free(raw);
         if (try stripe.span.file.readPositionalAll(io, raw, g.copyOffset(copy)) != raw.len) return error.Truncated;
-        return .{ .geometry = g, .source = copy, .raw = raw };
+        var d: Directory = .{ .geometry = g, .source = copy, .raw = raw };
+        d.clearCorruptSegments();
+        return d;
+    }
+
+    /// `Directory::clear_corrupt_segments`, as ATS runs it when it loads a
+    /// directory (`_clear_corrupt_dir_segments`, before recovery): each
+    /// segment with corrupt links or an offset past the stripe emptied
+    /// (`init_segment`, which sets `dirty`).
+    fn clearCorruptSegments(self: *Directory) void {
+        const g = self.geometry;
+        const n: usize = @intCast(g.buckets * dir_fmt.depth * dir_fmt.entry_len);
+        for (0..g.segments) |s| {
+            const seg = self.entriesMut()[s * n ..][0..n];
+            if (!dir_fmt.segmentCorrupt(seg, g.buckets, self.freelistHead(s), g.maxDirOffset())) continue;
+            const head = dir_fmt.initSegment(seg, g.buckets);
+            std.mem.writeInt(u16, self.raw[stripe_fmt.freelist_offset + 2 * s ..][0..2], head, .little);
+            self.setDirty(1);
+            self.cleared_segments += 1;
+        }
     }
 
     pub fn deinit(self: *Directory, gpa: std.mem.Allocator) void {

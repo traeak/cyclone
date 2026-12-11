@@ -137,6 +137,16 @@ pub const ChainError = enum {
 };
 
 /// One segment of the chosen directory copy, in memory.
+/// A segment read from the span, as ATS has it after loading the
+/// directory: cleared if `_clear_corrupt_dir_segments` clears it. Returns
+/// its free list head. (A directory in memory was cleared when loaded.)
+fn clearIfCorrupt(stripe: *const Stripe, s: u64, raw: []u8) u16 {
+    const g = stripe.geometry;
+    const head = stripe.freelist[@intCast(s)];
+    if (!fmt.segmentCorrupt(raw, g.buckets, head, g.maxDirOffset())) return head;
+    return fmt.initSegment(raw, g.buckets);
+}
+
 pub const Segment = struct {
     index: u64,
     buckets: u64,
@@ -153,7 +163,7 @@ pub const Segment = struct {
         errdefer gpa.free(raw);
         const off = g.entriesOffset(copy) + s * len;
         if (try stripe.span.file.readPositionalAll(io, raw, off) != len) return error.Truncated;
-        return .{ .index = s, .buckets = g.buckets, .freelist_head = stripe.freelist[s], .raw = raw };
+        return .{ .index = s, .buckets = g.buckets, .freelist_head = clearIfCorrupt(stripe, s, raw), .raw = raw };
     }
 
     /// Bytes `get` needs in `buf` for a segment of this stripe.
@@ -182,12 +192,11 @@ pub const Segment = struct {
             @memcpy(buf[0..n], stripe.entries.?[@intCast(s * n)..][0..n]);
             return .{ .index = s, .buckets = g.buckets, .freelist_head = stripe.live.?.dir.freelistHead(s), .raw = buf[0..n] };
         }
-        const raw = if (stripe.entries) |mem| mem[@intCast(s * n)..][0..n] else blk: {
-            const b = buf[0..n];
-            if (try stripe.span.file.readPositionalAll(io, b, g.entriesOffset(copy) + s * n) != n) return error.Truncated;
-            break :blk b;
-        };
-        return .{ .index = s, .buckets = g.buckets, .freelist_head = stripe.freelist[s], .raw = raw };
+        if (stripe.entries) |mem|
+            return .{ .index = s, .buckets = g.buckets, .freelist_head = stripe.freelist[s], .raw = mem[@intCast(s * n)..][0..n] };
+        const b = buf[0..n];
+        if (try stripe.span.file.readPositionalAll(io, b, g.entriesOffset(copy) + s * n) != n) return error.Truncated;
+        return .{ .index = s, .buckets = g.buckets, .freelist_head = clearIfCorrupt(stripe, s, b), .raw = b };
     }
 
     pub fn deinit(self: *Segment, gpa: std.mem.Allocator) void {
@@ -268,6 +277,11 @@ pub const BucketChain = struct {
             .entries = entries,
             .next_index = bucket * fmt.depth,
         };
+        // A segment ATS clears when it loads the directory has no entries.
+        if (stripe.entries == null and try stripe.segmentCleared(io, segment)) {
+            it.next_index = null;
+            return it;
+        }
         // An empty head means an empty bucket, as for `Segment.chain`.
         const head = try it.read(bucket * fmt.depth);
         if (head.isEmpty()) it.next_index = null;

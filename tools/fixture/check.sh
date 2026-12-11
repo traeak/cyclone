@@ -817,4 +817,17 @@ else
   echo "skip  a cache created and cleared (needs ATS_PREFIX and $wfix)"
 fi
 
+# 28. ATS's checks when it loads a directory (check-dirload.sh): a segment
+#     with corrupt links or an offset past the stripe cleared, a directory
+#     with write_pos past the stripe cleared; cyclone reads them as ATS
+#     does (with --recover and from the span), cyclone-d writes the
+#     cleared segments back. Needs ATS and the wrapped fixture.
+if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
+  out=$("$(dirname "$0")/check-dirload.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  check "directories loaded as ATS loads them (segments and positions checked)" "0 problems" "$(echo "$out" | tail -1)"
+else
+  echo "skip  directories loaded as ATS loads them (needs ATS_PREFIX and $wfix)"
+fi
+
 exit $fail

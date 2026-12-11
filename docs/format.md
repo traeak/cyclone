@@ -210,8 +210,36 @@ if ha == fa and (ha >= hb or hb != fb):  use A
 elif hb == fb:                            use B
 else:                                     no usable copy (ATS clears the stripe)
 ```
-The chosen copy must then have the magic in header and footer, and a major
-version in 21–24 (`handle_dir_read`).
+The chosen copy must then have the magic in header and footer, a major
+version in 21–24, and `write_pos`, `last_write_pos` and `agg_pos` all in
+`[start, skip + len]` (`_dir_header_is_valid`; "write position outside the
+stripe"). Otherwise ATS clears the directory. cyclone then uses no copy:
+lookups in the stripe fail, as for any stripe ATS clears, and writers
+refuse it.
+
+### Segments cleared at load (`_clear_corrupt_dir_segments`)
+
+Before recovery, ATS clears (`init_segment`, which sets `dirty`) every
+segment of the loaded directory that `Directory::clear_corrupt_segments`
+finds corrupt, and warns "cleared N of M cache directory segments with
+corrupt links or offsets". A segment is corrupt when:
+
+- **links** (`segment_links_valid`): following `next` from each bucket's
+  head, and then the free list from `freelist[s]`, reaches an entry that is
+  past the segment, in row 0 (a bucket head), or was reached before, in
+  any chain or the free list;
+- **offsets** (`segment_offsets_valid`): any entry, used or not, has an
+  offset above `offset_to_vol_offset(skip + len - 1)`, `(skip + len - 1 -
+  start + 512) / 512`.
+
+cyclone does the same wherever it reads a directory: a directory loaded
+into memory (`Stripe.loadDirectory`), copies read to be changed
+(`Directory.read`: `cyc-delete`, `cyc-insert`, `cyclone-d --writable`, which
+so write the cleared segments back, as ATS's recovery does), and a lookup
+reading a bucket from the span, which checks its segment once
+(`Stripe.segmentCleared`). `cyc-doc stripe` reports such segments. Checked
+against ATS master (check 28): a free list through a bucket head, a free
+list loop, an offset past the stripe, `write_pos` past the stripe.
 
 ### Clearing a directory (`Stripe::_clear_init`, `clear_dir_aio`)
 

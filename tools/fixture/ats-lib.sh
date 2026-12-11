@@ -48,7 +48,7 @@ PY
   echo "$1: $n served as they must be, the rest not"
 }
 
-start_ats() { # SPAN_DIR LOG
+start_ats() { # SPAN_DIR LOG (span_size: storage.yaml size, default 160M)
   # A job (alts-lib.sh) has its own runroot, for its own port.
   rr=${job_rr:-$tmp/runroot}
   if [ ! -d "$rr" ]; then
@@ -71,7 +71,7 @@ cache:
   spans:
     - name: span0
       path: $1/span0.db
-      size: 160M
+      size: ${span_size:-160M}
       hash_seed: $fix/spans/span0.db
   volumes:
     - id: 1

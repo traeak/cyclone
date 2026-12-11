@@ -73,6 +73,7 @@ pub const Deleter = struct {
         errdefer self.gpa.destroy(d);
         d.* = try Directory.read(self.gpa, self.io, s);
         errdefer d.deinit(self.gpa);
+        if (d.cleared_segments != 0) std.debug.print("cyc: warning: stripe {s} {d}:{d}: cleared {d} of {d} directory segments with corrupt links or offsets, as ATS does when it loads them\n", .{ s.span.path, s.block.offset, s.block.len, d.cleared_segments, s.geometry.segments });
         try self.dirs.put(self.gpa, s, d);
         return d;
     }

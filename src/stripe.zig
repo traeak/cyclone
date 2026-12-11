@@ -11,6 +11,11 @@ const StripeBlock = span_mod.StripeBlock;
 const Issue = span_mod.Issue;
 const recover_mod = @import("recover.zig");
 const Directory = @import("dir_edit.zig").Directory;
+const dir_fmt = @import("format/dir.zig");
+
+const seg_unknown = 0;
+const seg_ok = 1;
+const seg_corrupt = 2;
 
 pub const Geometry = fmt.Geometry;
 pub const HeaderFooter = fmt.HeaderFooter;
@@ -47,6 +52,14 @@ pub const Stripe = struct {
     /// segment), once `loadDirectory` has read them. Null: lookups read
     /// the directory from the span.
     entries: ?[]u8 = null,
+    /// Per segment, whether ATS clears it when it loads the directory
+    /// (`_clear_corrupt_dir_segments`), as far as known: `seg_unknown`,
+    /// `seg_ok` or `seg_corrupt`. Found when a lookup first reads the
+    /// segment from the span; a directory loaded into memory has its
+    /// corrupt segments cleared there (`cleared_segments`).
+    seg_state: []std.atomic.Value(u8) = &.{},
+    /// Segments `loadDirectory` cleared as ATS clears them at load.
+    cleared_segments: u64 = 0,
     /// What ATS's startup recovery does to this stripe, once
     /// `recoverInMemory` has applied it to `entries`.
     recovery: ?Recovery = null,
@@ -92,8 +105,11 @@ pub const Stripe = struct {
             chosen = fmt.chooseCopy(copies[0].header.?.sync_serial, copies[0].footer.?.sync_serial, copies[1].header.?.sync_serial, copies[1].footer.?.sync_serial);
         }
         if (chosen) |c| {
-            const info = copies[@intFromEnum(c)];
+            const info = copies[@backingInt(c)];
             if (!info.header.?.usable() or info.footer.?.magic != fmt.stripe_magic) chosen = null;
+            // _dir_header_is_valid: ATS clears a directory whose positions
+            // lie outside the stripe.
+            if (chosen != null and !g.positionsInside(info.header.?)) chosen = null;
         }
 
         var freelist: []u16 = &.{};
@@ -104,6 +120,9 @@ pub const Stripe = struct {
             freelist = try gpa.alloc(u16, g.segments);
             for (freelist, 0..) |*f, i| f.* = std.mem.readInt(u16, raw[i * 2 ..][0..2], .little);
         }
+        errdefer gpa.free(freelist);
+        const seg_state = try gpa.alloc(std.atomic.Value(u8), freelist.len);
+        @memset(seg_state, .init(seg_unknown));
 
         return .{
             .span = span,
@@ -114,11 +133,13 @@ pub const Stripe = struct {
             .copies = copies,
             .chosen = chosen,
             .freelist = freelist,
+            .seg_state = seg_state,
         };
     }
 
     pub fn close(self: *Stripe, gpa: std.mem.Allocator) void {
         gpa.free(self.freelist);
+        gpa.free(self.seg_state);
         // A writer's entries are its directory's, freed with it.
         if (self.live == null) if (self.entries) |e| gpa.free(e);
         self.* = undefined;
@@ -138,9 +159,15 @@ pub const Stripe = struct {
         const seg_len = g.buckets * fmt.dir_depth * fmt.dir_entry_len;
         const base = g.entriesOffset(copy);
         var off: u64 = 0;
-        while (off < raw.len) : (off += seg_len) {
+        var s: usize = 0;
+        while (off < raw.len) : ({
+            off += seg_len;
+            s += 1;
+        }) {
             const chunk = raw[@intCast(off)..][0..@intCast(seg_len)];
             if (try self.span.file.readPositionalAll(io, chunk, base + off) != chunk.len) return error.Truncated;
+            if (self.clearIfCorrupt(s, chunk)) self.cleared_segments += 1;
+            self.seg_state[s].store(seg_ok, .release);
         }
         self.entries = raw;
     }
@@ -176,6 +203,37 @@ pub const Stripe = struct {
         self.recovery = .{ .outcome = outcome, .cleared = cleared };
     }
 
+    /// `Directory::clear_corrupt_segments` for segment `s`, read from the
+    /// span into `seg`: when ATS would clear it at load, it is cleared
+    /// (`init_segment`) and its free list head set. Returns whether it was.
+    pub fn clearIfCorrupt(self: *const Stripe, s: usize, seg: []u8) bool {
+        const g = self.geometry;
+        if (!dir_fmt.segmentCorrupt(seg, g.buckets, self.freelist[s], g.maxDirOffset())) return false;
+        self.freelist[s] = dir_fmt.initSegment(seg, g.buckets);
+        return true;
+    }
+
+    /// Whether ATS clears segment `s` when it loads the directory, for a
+    /// stripe read from the span (`entries` null): read and checked the
+    /// first time it is asked.
+    pub fn segmentCleared(self: *const Stripe, io: Io, s: u64) !bool {
+        switch (self.seg_state[@intCast(s)].load(.acquire)) {
+            seg_ok => return false,
+            seg_corrupt => return true,
+            else => {},
+        }
+        const copy = self.chosen orelse return error.NoUsableDirectory;
+        const g = self.geometry;
+        const n: usize = @intCast(g.buckets * fmt.dir_depth * fmt.dir_entry_len);
+        // Up to 640 KB: not on a connection thread's stack.
+        const buf = try std.heap.page_allocator.alloc(u8, n);
+        defer std.heap.page_allocator.free(buf);
+        if (try self.span.file.readPositionalAll(io, buf, g.entriesOffset(copy) + s * n) != n) return error.Truncated;
+        const bad = dir_fmt.segmentCorrupt(buf[0..n], g.buckets, self.freelist[@intCast(s)], g.maxDirOffset());
+        self.seg_state[@intCast(s)].store(if (bad) seg_corrupt else seg_ok, .release);
+        return bad;
+    }
+
     /// Hands the stripe to a writer: from now on `header()` and `entries`
     /// are `live`'s, which must outlive the stripe's use.
     pub fn goLive(self: *Stripe, gpa: std.mem.Allocator, live: *Live) void {
@@ -209,7 +267,7 @@ pub const Stripe = struct {
     pub fn headerLocked(self: *const Stripe) ?HeaderFooter {
         if (self.live) |l| return l.dir.header();
         const c = self.chosen orelse return null;
-        return self.copies[@intFromEnum(c)].header;
+        return self.copies[@backingInt(c)].header;
     }
 
     /// The text ATS hashes to place this stripe.
@@ -237,6 +295,16 @@ pub const Stripe = struct {
             return issues.items;
         }
         const h = self.header() orelse {
+            const by_serial = fmt.chooseCopy(
+                if (self.copies[0].header) |x| x.sync_serial else 0,
+                if (self.copies[0].footer) |x| x.sync_serial else 0,
+                if (self.copies[1].header) |x| x.sync_serial else 0,
+                if (self.copies[1].footer) |x| x.sync_serial else 0,
+            );
+            if (by_serial) |c| if (self.copies[@backingInt(c)].header) |ch| if (!g.positionsInside(ch)) {
+                try add(&issues, arena, .warning, "write position outside the stripe in copy {s}: ATS clears this directory", .{@tagName(c)});
+                return issues.items;
+            };
             try add(&issues, arena, .warning, "no usable directory copy (sync serials disagree, or the version is unsupported); ATS would clear this stripe", .{});
             return issues.items;
         };
@@ -389,10 +457,11 @@ fn writeTestStripe(io: Io, dir: Io.Dir, name: []const u8, serials: [4]u32) !Geom
         std.mem.writeInt(u16, hf[6..8], 3, .little);
         std.mem.writeInt(i64, hf[8..16], 1700000000, .little);
         std.mem.writeInt(i64, hf[16..24], @intCast(g.start), .little);
+        std.mem.writeInt(i64, hf[24..32], @intCast(g.start), .little);
         std.mem.writeInt(i64, hf[32..40], @intCast(g.start), .little);
         std.mem.writeInt(u32, hf[52..56], serial, .little);
         std.mem.writeInt(u32, hf[64..68], 4096, .little);
-        std.mem.writeInt(u16, hf[72..74], 4181 * 4, .little); // freelist[0]
+        std.mem.writeInt(u16, hf[72..74], 4181 * 4 + 3, .little); // freelist[0]
         try file.writePositionalAll(io, &hf, off);
     }
     return g;
@@ -413,7 +482,7 @@ test "open a stripe and choose its directory copy" {
 
     try testing.expectEqual(Copy.a, stripe.chosen.?);
     try testing.expectEqual(3, stripe.header().?.sync_serial);
-    try testing.expectEqualSlices(u16, &.{4181 * 4}, stripe.freelist);
+    try testing.expectEqualSlices(u16, &.{4181 * 4 + 3}, stripe.freelist);
     try testing.expectEqual(g.start, stripe.geometry.start);
 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -456,4 +525,24 @@ test "wrong avg_obj_size: no copy, and the footer scan finds the real size" {
     const first = d.candidates[0].avg_min;
     const last = d.candidates[d.candidates.len - 1].avg_max;
     try testing.expect(first <= fmt.default_avg_obj_size and fmt.default_avg_obj_size <= last);
+}
+
+test "a directory with its write position outside the stripe is not used" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const g = try writeTestStripe(io, tmp.dir, "s.db", .{ 3, 3, 2, 2 });
+    const file = try tmp.dir.openFile(io, "s.db", .{ .mode = .read_write });
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(i64, &b, @intCast(g.skip + g.len + 8192), .little);
+    try file.writePositionalAll(io, &b, g.copyOffset(.a) + 16);
+    file.close(io);
+    const path = try tmp.dir.realPathFileAlloc(io, "s.db", testing.allocator);
+    defer testing.allocator.free(path);
+    var span = try Span.open(testing.allocator, io, path, .{});
+    defer span.close(testing.allocator, io);
+    var stripe = try Stripe.open(testing.allocator, io, &span, 0, fmt.default_avg_obj_size);
+    defer stripe.close(testing.allocator);
+    // ATS: "write position outside the stripe ... clearing".
+    try testing.expectEqual(null, stripe.chosen);
 }

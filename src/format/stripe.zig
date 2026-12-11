@@ -170,11 +170,33 @@ pub const Geometry = struct {
         return g.copyOffset(copy) + g.headerLen();
     }
 
+    /// `Stripe::offset_to_vol_offset(skip + len - 1)`: the directory offset
+    /// of the block holding the stripe's last byte, the largest an entry
+    /// may have (`StripeSM::_clear_corrupt_dir_segments`).
+    pub fn maxDirOffset(g: Geometry) u64 {
+        return (g.skip + g.len - 1 - g.start + dir_cache_block) / dir_cache_block;
+    }
+
+    /// `StripeSM::_dir_header_is_valid`'s second check: `write_pos`,
+    /// `last_write_pos` and `agg_pos` within `[start, skip + len]`. Else ATS
+    /// clears the directory ("write position outside the stripe").
+    pub fn positionsInside(g: Geometry, h: HeaderFooter) bool {
+        const lo: i64 = @intCast(g.start);
+        const hi: i64 = @intCast(g.skip + g.len);
+        for ([_]i64{ h.write_pos, h.last_write_pos, h.agg_pos }) |p| {
+            if (p < lo or p > hi) return false;
+        }
+        return true;
+    }
+
     /// Bytes of content area (`data_blocks` × 8 KB).
     pub fn dataLen(g: Geometry) u64 {
         return (g.len - (g.start - g.skip)) / span.store_block_size * span.store_block_size;
     }
 };
+
+/// `CACHE_BLOCK_SIZE`, the unit of a directory offset.
+const dir_cache_block = 512;
 
 fn roundStore(n: u64) u64 {
     return std.mem.alignForward(u64, n, span.store_block_size);
