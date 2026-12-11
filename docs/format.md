@@ -201,8 +201,18 @@ in span order. Then `cplist_reconfigure`:
   other volumes cleared first. Then only a configured volume with no
   stripe yet is created (`create_volume`, in the free space); one that
   has stripes is left as it is whatever its size now: ATS never grows or
-  shrinks a volume (its grow path is reached only by a volume with no
-  stripe).
+  shrinks a volume. Its grow path is reached only by a volume of 128 MB
+  or more with no stripe, which a volume whose spans of its own have no
+  usable blocks (a span of 16 KB: skip and header) is after
+  `fillExclusiveDisks` (its size a percentage of the other spans, bytes,
+  or its `spans:` entries' sizes); ATS then reads the largest of the
+  volume's stripes, of which there is none, and crashes at every start
+  (Debug: the assertion `cp->disk_stripes[sorted_vols[gndisks - 1]]`;
+  Release: SIGSEGV in `cplist_reconfigure`; reproduced on the 11.0.0
+  builds check 27 runs, the code that of 5c9ba32006 too). `cyc-init` and `cyclone-d
+  --writable --storage` refuse that layout; under 128 MB the volume is
+  made nothing and ATS goes on, as they do. Checked by check 27 on new
+  spans and on spans laid out already.
 - **The header written** (`CacheDisk::sync`, at every start, unless no
   volume could be made) is the buffer read from the span with the fields
   and the used `vol_info` entries set: bytes past them stay as they were.

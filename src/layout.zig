@@ -72,7 +72,7 @@ pub fn clearStripe(gpa: std.mem.Allocator, io: Io, file: Io.File, block: span_fm
 pub fn layOutRefusal(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.OverHundredPercent, error.NotEnoughSpace => "ATS would create no volumes",
-        error.NotPorted => "a span used whole by a volume got no stripe; what ATS does then is not ported",
+        error.AtsCrashesGrowing => "a volume's spans of its own have no usable blocks: ATS master would crash at every start (cplist_reconfigure, growing a volume with no stripe)",
         error.AtsCrashes => "ATS master would write these span headers and then crash at every start (or use another volume's stripes)",
         else => null,
     };

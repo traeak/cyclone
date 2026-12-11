@@ -387,10 +387,20 @@ pub const Error = error{
     OverHundredPercent,
     /// "not enough space to create volume": the same.
     NotEnoughSpace,
-    /// A volume that exists with no stripe (a span exclusive to it that
-    /// got none): ATS grows it (the rest of `cplist_reconfigure`), not
-    /// ported.
-    NotPorted,
+    /// A volume of 128 MB or more that exists with no stripe: its spans
+    /// are exclusive to it and have no usable blocks (a span of exactly
+    /// its skip and header), so `fillExclusiveDisks` made none. ATS then
+    /// takes the grow path of `cplist_reconfigure` (`cp->size` below the
+    /// size configured) and reads the largest of the volume's stripes on
+    /// the spans, of which there is none (5c9ba32006: CacheProcessor.cc
+    /// 1065 and 1066). Reproduced on the ATS 11.0.0 builds check 27 runs
+    /// (whose `cplist_reconfigure` differs from 5c9ba32006's only in
+    /// `create_volume`'s `next_disk`): the assertion
+    /// `cp->disk_stripes[sorted_vols[gndisks - 1]]` fails (Debug) or
+    /// SIGSEGV (Release) at every start. This is the only way
+    /// to that path, as a volume with stripes is never grown (above), so
+    /// it is refused and there is nothing more of it to port.
+    AtsCrashesGrowing,
     /// A volume left pointing at its old stripes on a span that was
     /// cleared for another volume (`fillExclusiveDisks` on a span other
     /// volumes have stripes on): ATS's `DiskStripe` for them survives, its
@@ -604,7 +614,8 @@ pub fn layOut(gpa: std.mem.Allocator, disks: []Disk, volumes: []const Volume, wa
         if (size < min_volume_mb) continue;
         if (c) |cp| {
             if (cp.num_vols > 0) continue;
-            return error.NotPorted;
+            try warn.print("ERROR: volume {d} has spans of its own but no stripe on them: ATS master crashes at start on this (cplist_reconfigure)\n", .{v.number});
+            return error.AtsCrashesGrowing;
         }
         const cp = try arena.create(CacheVol);
         cp.* = .{ .number = v.number, .disk_stripes = try arena.alloc(?*DiskVol, disks.len) };
@@ -914,4 +925,33 @@ test "cleared directory as ATS's for a 128 MB stripe" {
     const h = stripe_fmt.HeaderFooter.decode(raw[0..stripe_fmt.header_footer_len]);
     try testing.expectEqual(@as(i64, @intCast(g.start)), h.write_pos);
     try testing.expectEqual(4096, h.sector_size);
+}
+
+test "a volume of 128 MB or more on a span with no usable blocks: ATS crashes" {
+    const gpa = testing.allocator;
+    // Span b is 16 KB, its skip and header: no usable blocks, so
+    // fillExclusiveDisks makes volume 1 no stripe there.
+    for ([_]Volume{
+        .{ .number = 1, .size = .{ .percent = 50 }, .spans = &.{.{ .use = "b", .size = .{ .percent = 100 } }} },
+        .{ .number = 1, .size = .{ .mb = 256 }, .spans = &.{.{ .use = "b", .size = .{ .percent = 100 } }} },
+        .{ .number = 1, .size = .{ .mb = 100 }, .spans = &.{.{ .use = "b", .size = .{ .percent = 100 } }} },
+    }, [_]bool{ true, true, false }) |v, crashes| {
+        const disks = try gpa.alloc(Disk, 2);
+        disks[0] = try .init(gpa, 600 * 1024 * 1024 / store_block, span_fmt.start_pos);
+        disks[1] = try .init(gpa, 2, span_fmt.start_pos);
+        defer freeDisks(gpa, disks);
+        disks[0].name = "a";
+        disks[1].name = "b";
+        try testing.expectEqual(0, disks[1].num_usable_blocks);
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        const r = layOut(gpa, disks, &.{ v, .{ .number = 2, .size = .{ .percent = 50 } } }, &w);
+        if (crashes) {
+            try testing.expectError(error.AtsCrashesGrowing, r);
+        } else {
+            // Under 128 MB: "volume 1 is not created", and ATS goes on.
+            try r;
+            for (disks[0].vol_info.items) |b| if (!b.free) try testing.expectEqual(2, b.number);
+        }
+    }
 }

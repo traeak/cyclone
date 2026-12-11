@@ -824,9 +824,12 @@ fi
 #     starts with another storage.yaml (cyc-init --update and cyclone-d
 #     --writable --storage, twelve cases and one over objects, the headers,
 #     spans and cleared directories ATS writes;
-#     --replace the control), refusing the change ATS master crashes on,
-#     reading ATS's storage.yaml with --storage; and clears the wrapped fixture as `traffic_server -C clear`
-#     does; ATS on the result logs no clearing, serves nothing of the
+#     --replace the control), refusing the layouts ATS master crashes on
+#     (a span made exclusive under another volume's stripes; a volume of
+#     128 MB or more whose own span has no usable blocks, ATS's grow
+#     path; under 128 MB laid out as ATS does), reading ATS's storage.yaml
+#     with --storage; and clears the wrapped fixture as
+#     `traffic_server -C clear` does; ATS on the result logs no clearing, serves nothing of the
 #     cleared copy, caches on a new span and serves it after a restart.
 #     Negative controls: a byte changed, a span header and a directory
 #     ATS must clear. Needs ATS and the wrapped fixture.

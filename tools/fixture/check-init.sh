@@ -14,7 +14,11 @@
 #    size in bytes (taken from every span), two volumes sharing a span.
 #    Each of those differs from the layout of its volumes without spans:
 #    (negative control). One that does not fit: ATS creates
-#    no volumes, cyc-init refuses and writes nothing.
+#    no volumes, cyc-init refuses and writes nothing. A span with no
+#    usable blocks exclusive to a volume: laid out as ATS lays it out when
+#    the volume is under 128 MB; otherwise ATS crashes at start (its grow
+#    path, on new spans and on spans laid out already), and cyc-init and
+#    cyclone-d --writable --storage refuse, writing nothing.
 #    Spans laid out already, storage.yaml then changed (cplist_update):
 #    ATS started with the new one changes the layout; cyc-init --update on
 #    a copy must write the span headers ATS writes (ATS started on them
@@ -153,7 +157,7 @@ layout() { # DIR SIZES VOLUMES
 }
 
 # 1. New spans.
-fresh() { # NAME "SIZES" "VOLUMES"
+fresh() { # NAME "SIZES" "VOLUMES" [nocontrol]
   mkdir -p "$tmp/a.$1" "$tmp/c.$1"
   layout "$tmp/a.$1" "$2" "$3" > /dev/null
   run_ats "$tmp/a.$1" "$tmp/a.$1/storage.yaml" "$tmp/a.$1/ts.log"
@@ -173,7 +177,8 @@ fresh() { # NAME "SIZES" "VOLUMES"
   done
   # Negative control, for volumes given spans: the same volumes without
   # their spans: (no --use) must lay out something else.
-  case $3 in
+  case ${4:-}$3 in
+    nocontrol*) ;;
     *@*)
       mkdir -p "$tmp/n.$1"
       args=$(layout "$tmp/n.$1" "$2" "$(for v in $3; do printf '%s ' "${v%%@*}"; done)")
@@ -205,6 +210,70 @@ fresh pctexcl "300M 500M" "1=100%@span1 2"
 fresh part "600M 300M" "1@span0=50% 2=50%"
 fresh bytes "600M 300M" "1@span1=256M 2=50%"
 fresh shared "600M 300M" "1@span0 2@span0 3=50%"
+# A span with no usable blocks (16 KB: its skip and header), exclusive to
+# a volume: fillExclusiveDisks makes no stripe on it. With the volume's
+# size under 128 MB, ATS makes the volume nothing and goes on. Without
+# spans: it gets nothing either, so that control shows nothing here; the
+# cases below, where its size is larger, are theirs.
+fresh tinyexcl "600M 16K" "1@span1 2=100%" nocontrol
+fresh tinysmall "600M 16K" "1=100M@span1=100% 2=50%" nocontrol
+
+# grow_crash NAME "SIZES" "VOLUMES" ["BEFORE"]: the same with the volume's
+# size 128 MB or more (a percentage of the other spans, bytes, or no size
+# and its spans: entries coming to that): ATS
+# takes the grow path of cplist_reconfigure for a volume with no stripe
+# and crashes at start (Debug: its assertion on the volume's largest
+# stripe; Release: SIGSEGV). On new spans, or with BEFORE, on spans ATS
+# laid out with those volumes first. cyc-init and cyclone-d --writable
+# --storage refuse, nothing written.
+grow_crash() {
+  a=$tmp/g.$1.a
+  c=$tmp/g.$1.c
+  mkdir -p "$a" "$c"
+  if [ -n "${4:-}" ]; then
+    layout "$a" "$2" "$4" > /dev/null
+    run_ats "$a" "$a/storage.yaml" "$a/ts1.log"
+    flag=--update
+  else
+    layout "$a" "$2" "" > /dev/null
+    flag=
+  fi
+  i=0
+  for _ in $2; do
+    cp --sparse=always "$a/span$i.db" "$c/span$i.db"
+    cp --sparse=always "$a/span$i.db" "$c/span$i.orig"
+    i=$((i + 1))
+  done
+  layout "$a" "$2" "$3" > /dev/null
+  run_ats "$a" "$a/storage.yaml" "$a/ts2.log" crash
+  layout "$c" "$2" "$3" > /dev/null
+  for f in "$c"/span*.db; do truncate -s "$(stat -c %s "${f%.db}.orig")" "$f"; done
+  same=yes
+  if ! grep -q -e "Segmentation fault" -e "failed assertion .cp->disk_stripes\[sorted_vols" "$a/ts2.log"; then
+    problem "$1: ATS did not crash: $(grep -c total_cache_bytes "$a/ts2.log") initializations"
+    return
+  fi
+  if "$bin/cyc-init" $flag --storage "$c/storage.yaml" > /dev/null 2> "$c/err"; then
+    problem "$1: cyc-init $flag wrote a layout ATS crashes on"
+    return
+  fi
+  if ! grep -q "ATS master would crash" "$c/err"; then problem "$1: cyc-init $flag failed otherwise: $(tail -2 "$c/err")"; return; fi
+  for f in "$c"/span*.db; do cmp -s "$f" "${f%.db}.orig" || same=no; done
+  if [ $same = no ]; then problem "$1: cyc-init $flag refused but wrote"; return; fi
+  if timeout 30 "$bin/cyclone-d" --storage "$c/storage.yaml" --writable --listen "127.0.0.1:$d_port" > "$c/d.log" 2>&1; then
+    problem "$1: cyclone-d --writable --storage started on a layout ATS crashes on"
+    return
+  fi
+  if ! grep -q "ATS master would crash" "$c/d.log"; then problem "$1: cyclone-d --writable --storage failed otherwise: $(tail -2 "$c/d.log")"; return; fi
+  for f in "$c"/span*.db; do cmp -s "$f" "${f%.db}.orig" || same=no; done
+  if [ $same = no ]; then problem "$1: cyclone-d --writable --storage refused but wrote"; return; fi
+  echo "$1: ATS crashes at start ($(grep -o -m1 -e 'Segmentation fault' -e 'failed assertion' "$a/ts2.log")); cyc-init${flag:+ $flag} and cyclone-d --writable --storage refuse: $(grep -o 'ATS master crashes.*' "$c/err" | head -1); nothing written"
+  rm -rf "$a" "$c"
+}
+grow_crash g_pct "600M 16K" "1=50%@span1=100% 2=50%"
+grow_crash g_bytes "600M 16K" "1=256M@span1=100% 2=50%"
+grow_crash g_spans "600M 16K" "1@span1=100%,span0=256M 2=50%"
+grow_crash g_update "600M 16K" "1=50%@span1=100% 2=50%" "2=100%"
 
 # update NAME "SIZES" "VOLUMES" "NEW_SIZES" "NEW_VOLUMES" differ|same: ATS
 # lays out the first, then starts with the second; cyc-init --update with
