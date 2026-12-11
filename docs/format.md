@@ -1424,9 +1424,32 @@ rewrite per run, nothing when the alternate has its first fragment), and
 `cyclone-d --writable` on a `body` read that chooses its alternate,
 again until one is whole or none fits, a read whose range is
 unsatisfiable included (ATS opens the read, the earliest fragment's
-probe included, before it looks at the range). Not ported: the
-rewrite's place at the front of ATS's aggregation queue
-(`f.evac_vector`), which only orders Docs of writes in flight at once.
+probe included, before it looks at the range).
+
+The rewrite's place in ATS's aggregation queue is not ported, and could
+not be checked. ATS pushes the rewriting CacheVC on the front of the
+stripe's pending writers (`add_writer` with `f.evac_vector`), where other
+writers are appended and evacuators go after the evacuators at the front
+(`evacuateWrite`). A writer only waits in that queue while the stripe's
+`io` is busy: `handleWrite` calls `aggWrite` at once otherwise, which
+copies the queue into the buffer until a writer does not fit, and
+`aggWriteDone` calls it again when anything waits. So the front only
+matters for a rewrite that arrives during an aggregation write or an
+evacuation read with other writers, or an evacuator that did not fit,
+already waiting: the vector is copied ahead of them. Alone, it goes where
+any writer would. In cyclone that sole-writer case is what happens:
+`Writer.add` returns only once its evacuators are copied, so none waits
+between writes, and the rewrite's Docs land where ATS's do (check 22
+compares them). Writers waiting during a write are, in cyclone-d, stores
+waiting for the stripe's lock while it is held across the write. A real
+port would need ATS's queue, with the write done outside the lock. Even
+then nothing could check it: ATS logs a writer only when it is copied
+(`agg_read` "copying"), not when it joins the queue, so ATS's order
+cannot be told from arrival order. What it changes is the order of Docs
+in the buffer and how long the read waits; `openReadVecWrite` files the
+new head and a moved resident alternate either way, so nothing is lost.
+(ATS 5c9ba32006, `StripeSM.cc` and `CacheWrite.cc`; the same in the
+11.0.0 builds the checks run.)
 
 ### Entries a read removes
 
