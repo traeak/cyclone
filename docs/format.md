@@ -182,6 +182,60 @@ over both spans), two volumes sharing a span (neither gets anything).
 Each of those differs from ATS's layout when cyc-init is given the same
 volumes without their spans (negative control).
 
+### Spans ATS keeps (`cplist_init`, `cplist_update`)
+
+A span whose header ATS accepts keeps its layout, and ATS changes it to
+its storage.yaml at every start. `update_header` rebuilds its view from
+`vol_info`: the free blocks queued in that order, each volume's blocks in
+that order (`DiskStripe`), and `cplist_init` the volumes across the spans,
+in span order. Then `cplist_reconfigure`:
+
+- **No volumes configured:** a span not holding volume 0 alone is cleared
+  ("Clearing Disk") and given volume 0 as above; one that does is kept.
+- **Volumes configured:** a span holding volume 0 alone is cleared. The
+  sizes are worked out as above, of every span's space whether used or
+  not. A volume no longer configured is deleted from its spans
+  (`delete_volume`): its blocks become free where they are, not merged
+  with free neighbours, queued after the free blocks there were. Spans
+  exclusive to a volume are filled (`fillExclusiveDisks`), a span holding
+  other volumes cleared first. Then only a configured volume with no
+  stripe yet is created (`create_volume`, in the free space); one that
+  has stripes is left as it is whatever its size now: ATS never grows or
+  shrinks a volume (its grow path is reached only by a volume with no
+  stripe).
+- **The header written** (`CacheDisk::sync`, at every start, unless no
+  volume could be made) is the buffer read from the span with the fields
+  and the used `vol_info` entries set: bytes past them stay as they were.
+  A stripe's directory is not touched: ATS reads it at start and clears
+  it if it cannot use it (a new stripe's region holds what was there
+  before, so a valid directory left by a deleted stripe of the same place
+  and size is used again, with its objects).
+- **A crash.** A span made exclusive to a volume while other volumes have
+  stripes on it is cleared for that volume, but the others keep their
+  `DiskStripe` for it, whose blocks are now the exclusive volume's; ATS
+  master (5c9ba32006, Debug and Release) writes the headers and then
+  crashes in `build_vol_hash_table` (SIGSEGV), at every start. `cyc-init
+  --update` refuses any layout leaving a volume such a record.
+
+`cyc-init --update` does this offline: it writes the span headers ATS
+writes and nothing else, so ATS, or `cyclone-d --writable`, clears the
+directories it cannot use when it starts, as for any stripe; it refuses
+the change ATS crashes on, and writes nothing when ATS would make no
+volume (ATS has then already written the cleared header of a span it did
+not accept). Checked by check 27 against ATS master: ATS lays out one
+storage.yaml, then starts with another; `cyc-init --update` on a copy
+writes the headers ATS wrote (ATS started on them leaves them as they
+are), and after ATS ran on both copies they are the same, byte for byte
+but `create_time`: a volume deleted; one deleted and another created in
+its space; percentages changed (kept as they were); volumes to none and
+none to volumes; a span added; a span made exclusive to the volume
+already on it, and a new span made exclusive; a span whose size changed
+(cleared); two volumes to none, and two volumes on a span whose size
+changed, where the header written keeps a stale second entry past the
+used one. Negative control: `--replace` with the new storage.yaml (laid
+out anew, its buffer zero) gives other headers in seven of those cases. The crash case: ATS
+master crashes, `cyc-init --update` refuses and writes nothing.
+
 ## Stripe
 
 One used `DiskStripeBlock` = one stripe (`src/iocore/cache/Stripe.{h,cc}`,

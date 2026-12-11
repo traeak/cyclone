@@ -127,6 +127,16 @@ EOF
     curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" && break
     sleep 0.2
   done
+  # ATS answers on its port before its cache is initialized, and
+  # proxies without caching until then: wait for "cache enabled"
+  # (CacheProcessor::cacheInitialized), or "cache disabled", which every
+  # failure ends with; not the bare word ("read while writing disabled").
+  for _ in $(seq 600); do
+    grep -q -e "cache enabled" -e "cache disabled" "$logdir/diags.log" 2> /dev/null && break
+    kill -0 $ts_pid 2> /dev/null || break
+    sleep 0.05
+  done
+  if ! grep -q -e "cache enabled" -e "cache disabled" "$logdir/diags.log" 2> /dev/null; then problem "ATS's cache not ready after 30 s: $(tail -3 "$tmp/ts.out")"; fi
 
   # cyc-delete refuses while ATS has the spans open.
   if echo "$origin/small/2" | "$bin/cyc-delete" $spans - > /dev/null 2> "$tmp/refused"; then

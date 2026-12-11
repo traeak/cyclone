@@ -165,7 +165,10 @@ none for one volume 0) carved out as ATS carves them, and every stripe's
 directory empty. A span that has a header already is refused without
 `--replace`, which lays it out anew as `traffic_server -C clear` does.
 `--clear` keeps the layout and empties every directory: the same as
-`-C clear` with storage.yaml unchanged. The objects in the content area
+`-C clear` with storage.yaml unchanged. `--update` changes the layout of
+spans laid out already to a storage.yaml that changed, as ATS changes it
+when it starts (volumes deleted and created, never resized), and writes
+only the span headers. The objects in the content area
 are not touched, only no longer reachable. A span may be a file or a block
 device, its size and sector size taken as ATS takes them. Volumes may
 be given spans (storage.yaml volume `spans:`: `--name` and `--use`), laid

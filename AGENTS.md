@@ -112,7 +112,7 @@ without `tests/fixtures/wrapped` checks 15 to 22 and 24 to 30 are; without
 | `src/evacuate.zig` | ATS's preservation table: pinned objects evacuated ahead of the writes (`evac_range`), the lookaside, with `--permit-pinning 1`; in `cyclone-d`, readers' holds (`begin_read`) and hit evacuation |
 | `src/follow.zig` | `cyclone-d --writable`: a read following a store under way (ATS's read while writer); `store.zig` finds the store and waits for it |
 | `src/store.zig`, `src/response.zig` | `cyclone-d --writable`: recovery at start, stores (`PUT`), syncs, the stripe locks; saved responses as alternates (shared with `cyc-insert`) |
-| `src/init.zig` | creating and clearing a cache, for `cyc-init`: the span header and the volumes laid out on cleared spans (`CacheDisk::open`, `cplist_reconfigure`, `create_volume`), directories cleared (`Stripe::_clear_init`, `_init_dir`) |
+| `src/init.zig` | creating, changing and clearing a cache, for `cyc-init`: the span header and the volumes laid out on cleared spans or changed on spans ATS keeps (`CacheDisk::open`, `cplist_reconfigure`, `cplist_update`, `create_volume`), directories cleared (`Stripe::_clear_init`, `_init_dir`) |
 | `src/recover.zig` | ATS's startup recovery (`handle_recover_from_data`): what it clears; `--recover` applies it in memory |
 | `src/report.zig` | the JSON reports, shared by the tools and `cyclone-d` |
 | `src/service.zig` | `cyclone-d`'s operations, independent of transport; bodies are a pull `Source` |

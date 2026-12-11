@@ -8,9 +8,10 @@
 //!
 //! ATS clears a span when its header is not one it accepts ("disk header
 //! different ... clearing the disk": a new span) and on every span with
-//! `traffic_server -C clear`. Only that path is ported: every span is
-//! cleared and the volumes are created from nothing. Spans already laid
-//! out that ATS keeps, grows or partly deletes (`cplist_update`) are not.
+//! `traffic_server -C clear`; it keeps the others' layout and changes it
+//! to its storage.yaml at every start (`cplist_init`, `cplist_update`):
+//! volumes no longer configured deleted, volumes not yet made created in
+//! the space free, volumes made kept as they are (never grown or shrunk).
 //! Volumes given spans (storage.yaml volume `spans:`) are laid out as ATS
 //! lays them out, quirks included: a span a volume uses at 100% is the
 //! volume's alone ("exclusive", `forced_volume_num`), filled first
@@ -61,8 +62,22 @@ pub const SpanUse = struct {
     size: Size = .empty,
 };
 
-/// One span as `CacheDisk::open` and `clearDisk` leave it, and the volumes
-/// later carved out of it.
+/// `DiskStripe`: one volume's blocks on one span, in the order ATS queues
+/// them (`update_header` in `vol_info` order, then as `create_volume`
+/// adds them). Never freed while the span is laid out: as ATS's, a record
+/// a volume list still points to after its span was cleared keeps its
+/// last `size`.
+pub const DiskVol = struct {
+    number: i32,
+    size: u64 = 0,
+    num_volblocks: u64 = 0,
+    /// Indexes into the span's `vol_info`.
+    blocks: std.ArrayList(usize) = .empty,
+};
+
+/// One span as `CacheDisk::open` leaves it (its header accepted, or
+/// cleared: `clearDisk`, `delete_all_volumes`), and the volumes later
+/// carved out of it or deleted from it.
 pub const Disk = struct {
     /// The span's storage.yaml `name`, which volumes' `spans:` use.
     name: []const u8 = "",
@@ -83,17 +98,70 @@ pub const Disk = struct {
     /// The free blocks in ATS's queue order, as indexes into `vol_info`.
     free_queue: std.ArrayList(usize) = .empty,
     free_space: u64,
-    /// The volume numbers of `disk_stripes`, in order: `num_volumes`.
-    volumes: std.ArrayList(i32) = .empty,
+    /// `disk_stripes[0 .. num_volumes]`.
+    vols: std.ArrayList(*DiskVol) = .empty,
+    /// Every `DiskVol` made, for `deinit`.
+    pool: std.ArrayList(*DiskVol) = .empty,
+    /// `cleared`: the span was cleared (`delete_all_volumes`), at open or
+    /// later.
+    cleared: bool = false,
+    /// The header buffer as ATS has it before it sets the fields: zero
+    /// for a new span and with `-C clear`, the bytes read from the span
+    /// otherwise. `encodeHeader` writes over it.
+    raw: []u8 = &.{},
 
     /// `CacheDisk::open` and `clearDisk` for a span of `blocks` store
     /// blocks (the file's size, or storage.yaml's `size` if smaller), its
-    /// header at `skip`.
+    /// header at `skip`: a cleared span, its header buffer zero.
     pub fn init(gpa: std.mem.Allocator, blocks: u64, skip: u64) !Disk {
+        var d = try sized(gpa, blocks, skip);
+        errdefer d.deinit(gpa);
+        try d.deleteAll(gpa);
+        return d;
+    }
+
+    /// `CacheDisk::open` on a span whose header is `bytes` (at least
+    /// `headerLen` of them): kept if ATS accepts it (`openStart`: the
+    /// magic and `num_blocks`, or the 3.2 count, which it corrects), and
+    /// cleared otherwise ("disk header different ... clearing the disk"),
+    /// the rest of the bytes kept in the buffer.
+    pub fn open(gpa: std.mem.Allocator, blocks: u64, skip: u64, bytes: []const u8) !Disk {
+        var d = try sized(gpa, blocks, skip);
+        errdefer d.deinit(gpa);
+        @memcpy(d.raw, bytes[0..d.raw.len]);
+        var h = DiskHeader.decode(d.raw[0..span_fmt.header_fixed_len]);
+        var ok = h.magic == span_fmt.disk_header_magic and h.num_blocks == d.len;
+        if (h.magic == span_fmt.disk_header_magic and !ok and d.len == h.num_blocks + span_fmt.blocksDelta32(skip)) {
+            h.num_blocks += span_fmt.blocksDelta32(skip);
+            ok = true;
+        }
+        const capacity = (d.raw.len - span_fmt.header_fixed_len) / span_fmt.stripe_block_len;
+        if (!ok or h.num_diskvol_blks == 0 or h.num_diskvol_blks > capacity) {
+            if (ok) return error.BadHeader;
+            try d.deleteAll(gpa);
+            return d;
+        }
+        d.header = h;
+        for (0..h.num_diskvol_blks) |i|
+            try d.vol_info.append(gpa, StripeBlock.decode(d.raw[span_fmt.header_fixed_len + i * span_fmt.stripe_block_len ..][0..span_fmt.stripe_block_len]));
+        try d.updateHeader(gpa);
+        if (d.vols.items.len != h.num_volumes) return error.BadHeader;
+        return d;
+    }
+
+    /// `header_len` for a span of `blocks` store blocks, its header at
+    /// `skip`: the bytes `open` needs.
+    pub fn headerLenOf(gpa: std.mem.Allocator, blocks: u64, skip: u64) !u64 {
+        var d = try sized(gpa, blocks, skip);
+        defer d.deinit(gpa);
+        return d.header_len;
+    }
+
+    /// The header's size by successive approximation, as `CacheDisk::open`.
+    fn sized(gpa: std.mem.Allocator, blocks: u64, skip: u64) !Disk {
         if (blocks <= skip / store_block) return error.SpanTooSmall;
         // CacheProcessor::start_internal: blocks - (skip >> STORE_BLOCK_SHIFT).
         const len = blocks - skip / store_block;
-        // The header's size by successive approximation, as CacheDisk::open.
         var start = skip;
         var header_len: u64 = 0;
         for (0..3) |_| {
@@ -107,37 +175,103 @@ pub const Disk = struct {
         header_len = std.mem.alignForward(u64, header_len, store_block);
         start = skip + header_len;
         if (len * store_block < start - skip) return error.SpanTooSmall;
-        const usable = (len * store_block - (start - skip)) / store_block;
-
-        var d: Disk = .{
+        const raw = try gpa.alloc(u8, header_len);
+        @memset(raw, 0);
+        return .{
             .skip = skip,
             .len = len,
             .header_len = header_len,
             .start = start,
-            .num_usable_blocks = usable,
+            .num_usable_blocks = (len * store_block - (start - skip)) / store_block,
             .header = undefined,
             .free_space = 0,
+            .raw = raw,
         };
-        errdefer d.deinit(gpa);
-        // delete_all_volumes, then update_header: one free block of all.
+    }
+
+    pub fn deinit(d: *Disk, gpa: std.mem.Allocator) void {
+        d.vol_info.deinit(gpa);
+        d.free_queue.deinit(gpa);
+        d.vols.deinit(gpa);
+        for (d.pool.items) |v| {
+            v.blocks.deinit(gpa);
+            gpa.destroy(v);
+        }
+        d.pool.deinit(gpa);
+        gpa.free(d.raw);
+    }
+
+    fn newVol(d: *Disk, gpa: std.mem.Allocator, number: i32) !*DiskVol {
+        const v = try gpa.create(DiskVol);
+        errdefer gpa.destroy(v);
+        v.* = .{ .number = number };
+        try d.pool.append(gpa, v);
+        return v;
+    }
+
+    /// `get_diskvol`.
+    pub fn diskVol(d: *const Disk, number: i32) ?*DiskVol {
+        for (d.vols.items) |v| if (v.number == number) return v;
+        return null;
+    }
+
+    /// `update_header`: the free queue and the volumes' records rebuilt
+    /// from `vol_info`, in its order.
+    fn updateHeader(d: *Disk, gpa: std.mem.Allocator) !void {
+        d.free_queue.clearRetainingCapacity();
+        d.vols.clearRetainingCapacity();
+        d.free_space = 0;
+        for (d.vol_info.items, 0..) |b, i| {
+            if (b.free) {
+                try d.free_queue.append(gpa, i);
+                d.free_space += b.len;
+                continue;
+            }
+            const v = d.diskVol(b.number) orelse blk: {
+                const v = try d.newVol(gpa, b.number);
+                try d.vols.append(gpa, v);
+                break :blk v;
+            };
+            try v.blocks.append(gpa, i);
+            v.num_volblocks += 1;
+            v.size += b.len;
+        }
+    }
+
+    /// `delete_all_volumes`: one free block of all the span.
+    fn deleteAll(d: *Disk, gpa: std.mem.Allocator) !void {
+        d.vol_info.clearRetainingCapacity();
+        try d.vol_info.append(gpa, .{ .offset = d.start, .len = d.num_usable_blocks, .number = 0, .type = .none, .free = true });
         d.header = .{
             .magic = span_fmt.disk_header_magic,
             .num_volumes = 0,
             .num_free = 1,
             .num_used = 0,
             .num_diskvol_blks = 1,
-            .num_blocks = len,
+            .num_blocks = d.len,
         };
-        try d.vol_info.append(gpa, .{ .offset = start, .len = usable, .number = 0, .type = .none, .free = true });
-        try d.free_queue.append(gpa, 0);
-        d.free_space = usable;
-        return d;
+        d.cleared = true;
+        try d.updateHeader(gpa);
     }
 
-    pub fn deinit(d: *Disk, gpa: std.mem.Allocator) void {
-        d.vol_info.deinit(gpa);
-        d.free_queue.deinit(gpa);
-        d.volumes.deinit(gpa);
+    /// `CacheDisk::delete_volume`: the volume's blocks freed where they
+    /// are (not merged), queued after the free ones in its own order.
+    fn deleteVolume(d: *Disk, gpa: std.mem.Allocator, number: i32) !void {
+        for (d.vols.items, 0..) |v, vi| {
+            if (v.number != number) continue;
+            for (v.blocks.items) |bi| {
+                const p = &d.vol_info.items[bi];
+                p.type = .none;
+                p.free = true;
+                d.free_space += p.len;
+                d.header.num_free += 1;
+                d.header.num_used -= 1;
+                try d.free_queue.append(gpa, bi);
+            }
+            _ = d.vols.orderedRemove(vi);
+            d.header.num_volumes -= 1;
+            return;
+        }
     }
 
     /// `CacheDisk::create_volume`: the first free block big enough, else
@@ -171,8 +305,10 @@ pub const Disk = struct {
             var rest = d.vol_info.items[pi];
             rest.len -= size;
             rest.offset += size * store_block;
-            try d.vol_info.append(gpa, rest);
-            try d.free_queue.append(gpa, d.vol_info.items.len - 1);
+            // vol_info[num_diskvol_blks]: an entry past the last.
+            const at = d.header.num_diskvol_blks;
+            if (at < d.vol_info.items.len) d.vol_info.items[at] = rest else try d.vol_info.append(gpa, rest);
+            try d.free_queue.append(gpa, at);
             d.free_space += rest.len;
             d.header.num_diskvol_blks += 1;
         } else {
@@ -185,20 +321,38 @@ pub const Disk = struct {
         p.number = number;
         p.type = .http;
         d.header.num_used += 1;
-        if (std.mem.indexOfScalar(i32, d.volumes.items, number) == null) {
-            try d.volumes.append(gpa, number);
+        if (d.diskVol(number)) |v| {
+            try v.blocks.append(gpa, pi);
+            v.num_volblocks += 1;
+            v.size += size;
+        } else {
+            const v = try d.newVol(gpa, number);
+            try v.blocks.append(gpa, pi);
+            v.num_volblocks = 1;
+            v.size = size;
+            try d.vols.append(gpa, v);
             d.header.num_volumes += 1;
         }
         return pi;
     }
 
+    /// The used and free blocks, `vol_info[0 .. num_diskvol_blks]`.
+    pub fn stripeBlocks(d: *const Disk) []const StripeBlock {
+        return d.vol_info.items[0..d.header.num_diskvol_blks];
+    }
+
     /// The header as `CacheDisk::sync` writes it: `header_len` bytes, the
-    /// rest zero.
+    /// fields and `vol_info[0 .. num_diskvol_blks]` over the buffer
+    /// (`raw`), whose other bytes stay as they were.
     pub fn encodeHeader(d: *const Disk, out: []u8) void {
         std.debug.assert(out.len == d.header_len);
-        @memset(out, 0);
-        d.header.encode(out[0..span_fmt.header_fixed_len]);
-        for (d.vol_info.items, 0..) |b, i|
+        @memcpy(out, d.raw);
+        var fixed: [span_fmt.header_fixed_len]u8 = undefined;
+        d.header.encode(&fixed);
+        // The fields, not the padding at 20.
+        @memcpy(out[0..20], fixed[0..20]);
+        @memcpy(out[24..32], fixed[24..32]);
+        for (d.stripeBlocks(), 0..) |b, i|
             b.encode(out[span_fmt.header_fixed_len + i * span_fmt.stripe_block_len ..][0..span_fmt.stripe_block_len]);
     }
 };
@@ -212,21 +366,54 @@ pub const Error = error{
     OverHundredPercent,
     /// "not enough space to create volume": the same.
     NotEnoughSpace,
-    /// A span exclusive to a volume that got no stripe on it: ATS goes on
-    /// to grow the volume (the rest of `cplist_reconfigure`), not ported.
+    /// A volume that exists with no stripe (a span exclusive to it that
+    /// got none): ATS grows it (the rest of `cplist_reconfigure`), not
+    /// ported.
     NotPorted,
+    /// A volume left pointing at its old stripes on a span that was
+    /// cleared for another volume (`fillExclusiveDisks` on a span other
+    /// volumes have stripes on): ATS's `DiskStripe` for them survives, its
+    /// blocks now another volume's. The case reproduced (a span shared by
+    /// two volumes made exclusive to one) crashes ATS master 5c9ba32006,
+    /// Debug and Release, at every start (`build_vol_hash_table`, SIGSEGV)
+    /// after it writes the headers; any other would at best give the volume
+    /// stripes that are another's. Refused.
+    AtsCrashes,
 } || std.mem.Allocator.Error;
 
-/// `cplist_reconfigure` on spans all cleared: creates the volumes of
+/// `CacheVol`: a volume across the spans.
+const CacheVol = struct {
+    number: i32,
+    /// From its blocks' type; ATS master has only HTTP.
+    scheme: span_fmt.CacheType = .http,
+    size: u64 = 0,
+    num_vols: u64 = 0,
+    /// `disk_stripes[]`, per span.
+    disk_stripes: []?*DiskVol,
+};
+
+/// `cplist_reconfigure` (with `cplist_init` and `cplist_update`), on spans
+/// as `Disk.init` or `Disk.open` left them: creates the volumes of
 /// `volumes` (storage.yaml order), or with none one HTTP volume 0 filling
-/// every span. Prints ATS's warnings to `warn`.
+/// every span. Volumes that exist and are still configured are kept as
+/// they are: ATS creates only those with no stripe, so it never grows or
+/// shrinks one. Volumes no longer configured are deleted, their blocks
+/// freed. Prints ATS's warnings and notes to `warn`.
 pub fn layOut(gpa: std.mem.Allocator, disks: []Disk, volumes: []const Volume, warn: *std.Io.Writer) (Error || std.Io.Writer.Error)!void {
     if (volumes.len == 0) {
         for (disks) |*d| {
-            const vols = d.free_space * store_block / (max_stripe_blocks * store_block) + 1;
-            for (0..vols) |p| {
-                const b = d.free_space / (vols - p);
-                _ = try d.createVolume(gpa, 0, b);
+            // "The user had created several volumes before - clear the
+            // disk and create one volume for http".
+            if (d.vols.items.len != 1 or d.vols.items[0].number != 0) {
+                if (!d.cleared or d.header.num_volumes != 0) try warn.print("NOTE: Clearing Disk: {s}\n", .{d.name});
+                try d.deleteAll(gpa);
+            }
+            if (d.cleared) {
+                const vols = d.free_space * store_block / (max_stripe_blocks * store_block) + 1;
+                for (0..vols) |p| {
+                    const b = d.free_space / (vols - p);
+                    _ = try d.createVolume(gpa, 0, b);
+                }
             }
         }
         return;
@@ -251,6 +438,29 @@ pub fn layOut(gpa: std.mem.Allocator, disks: []Disk, volumes: []const Volume, wa
         };
     }
 
+    // cplist_init: the volumes the spans hold, in span and volume order.
+    var cp_list: std.ArrayList(*CacheVol) = .empty;
+    for (disks, 0..) |d, i| for (d.vols.items) |dv| {
+        const cp = for (cp_list.items) |cp| {
+            if (cp.number == dv.number) break cp;
+        } else blk: {
+            const cp = try arena.create(CacheVol);
+            cp.* = .{ .number = dv.number, .scheme = d.vol_info.items[dv.blocks.items[0]].type, .disk_stripes = try arena.alloc(?*DiskVol, disks.len) };
+            @memset(cp.disk_stripes, null);
+            try cp_list.append(arena, cp);
+            break :blk cp;
+        };
+        cp.size += dv.size;
+        cp.num_vols += dv.num_volblocks;
+        cp.disk_stripes[i] = dv;
+    };
+
+    // A span holding volume 0 alone is cleared for the volumes.
+    for (disks) |*d| if (d.vols.items.len == 1 and d.vols.items[0].number == 0) {
+        try warn.print("NOTE: Clearing Disk: {s}\n", .{d.name});
+        try d.deleteAll(gpa);
+    };
+
     // Each `spans:` entry's size in MB (`absolute_value`): bytes as given;
     // a percentage only of an exclusive span, so 100%.
     const span_mb = try arena.alloc([]i64, vols.len);
@@ -261,8 +471,8 @@ pub fn layOut(gpa: std.mem.Allocator, disks: []Disk, volumes: []const Volume, wa
             else => 0,
         };
     }
-    // Percentages to MB, of the space left on the shared spans in 128 MB
-    // pieces; exclusive spans are left out.
+    // Percentages to MB, of the space on the shared spans in 128 MB
+    // pieces, used or not; exclusive spans are left out.
     var tot_space_in_blks: i64 = 0;
     for (disks) |d| {
         const whole: i64 = @intCast(d.num_usable_blocks / blocks_per_vol * blocks_per_vol);
@@ -313,49 +523,116 @@ pub fn layOut(gpa: std.mem.Allocator, disks: []Disk, volumes: []const Volume, wa
         }
     }
 
-    // cplist_update, on spans all cleared: each volume with exclusive
-    // spans fills them first, in storage.yaml order.
-    const made = try arena.alloc(?u64, vols.len);
-    for (vols, made) |v, *m| {
-        m.* = null;
+    // cplist_update: volumes no longer configured deleted from every span
+    // (one of another scheme too, but from the spans exclusive to it).
+    const cachep = try arena.alloc(?*CacheVol, vols.len);
+    @memset(cachep, null);
+    var ci: usize = 0;
+    while (ci < cp_list.items.len) {
+        const cp = cp_list.items[ci];
+        var keep = false;
+        for (vols, cachep) |v, *c| {
+            if (v.number != cp.number) continue;
+            if (cp.scheme == .http) {
+                c.* = cp;
+                keep = true;
+            } else for (cp.disk_stripes, disks) |*ds, *d| {
+                if (ds.* == null) continue;
+                if (d.forced == cp.number) {
+                    keep = true;
+                    c.* = cp;
+                } else {
+                    try d.deleteVolume(gpa, cp.number);
+                    ds.* = null;
+                }
+            }
+            break;
+        }
+        if (keep) {
+            ci += 1;
+            continue;
+        }
+        for (cp.disk_stripes, disks) |ds, *d| if (ds != null) try d.deleteVolume(gpa, cp.number);
+        _ = cp_list.orderedRemove(ci);
+    }
+    // Spans exclusive to a volume filled, first.
+    for (vols, cachep) |v, *c| {
+        if (c.*) |cp| {
+            _ = try fillExclusive(gpa, disks, cp, warn);
+            continue;
+        }
         for (disks) |d| if (d.forced == v.number) {
-            m.* = try fillExclusive(gpa, disks, v.number);
+            const cp = try arena.create(CacheVol);
+            cp.* = .{ .number = v.number, .disk_stripes = try arena.alloc(?*DiskVol, disks.len) };
+            @memset(cp.disk_stripes, null);
+            c.* = cp;
+            _ = try fillExclusive(gpa, disks, cp, warn);
+            try cp_list.append(arena, cp);
             break;
         };
     }
 
+    // The volumes made: only those with no stripe yet.
     var next_disk: usize = 0;
-    for (vols, absolute, span_mb, made) |v, abs, mb, m| {
+    for (vols, absolute, span_mb, cachep) |v, abs, mb, c| {
         var size = abs;
         if (v.size == .empty) {
             size = 0;
             for (mb) |x| size += x;
         }
         if (size < min_volume_mb) continue;
-        if (m) |stripes| {
-            if (stripes > 0) continue;
+        if (c) |cp| {
+            if (cp.num_vols > 0) continue;
             return error.NotPorted;
         }
+        const cp = try arena.create(CacheVol);
+        cp.* = .{ .number = v.number, .disk_stripes = try arena.alloc(?*DiskVol, disks.len) };
+        @memset(cp.disk_stripes, null);
         const size_in_blocks: u64 = @intCast(@divTrunc(size * 1024 * 1024, store_block));
-        try createVolume(gpa, disks, v.number, size_in_blocks, &next_disk, warn);
+        try createVolume(gpa, disks, cp, size_in_blocks, &next_disk, warn);
+        try cp_list.append(arena, cp);
     }
+
+    // Cache::open makes a volume's stripes from its records; one no
+    // longer the span's is stale.
+    for (cp_list.items) |cp| for (cp.disk_stripes, disks) |ds, d| {
+        const dv = ds orelse continue;
+        if (d.diskVol(cp.number) != dv) {
+            try warn.print("ERROR: volume {d} keeps its old stripes on {s}, cleared for volume {d}: ATS master crashes at start on this\n", .{ cp.number, d.name, d.forced orelse -1 });
+            return error.AtsCrashes;
+        }
+    };
 }
 
-/// `fillExclusiveDisks` on cleared spans: each span exclusive to volume
-/// `number` given to it whole, as `CacheDisk::create_volume` makes
-/// stripes of its usable blocks. Returns the stripes made.
-fn fillExclusive(gpa: std.mem.Allocator, disks: []Disk, number: i32) !u64 {
-    var made: u64 = 0;
-    for (disks) |*d| {
-        if (d.forced != number) continue;
+/// `fillExclusiveDisks`: each span exclusive to `cp`'s volume given to it
+/// whole, as `CacheDisk::create_volume` makes stripes of its usable
+/// blocks; a span holding other volumes cleared first, one holding only
+/// this one left as it is. Returns the spans exclusive to it.
+fn fillExclusive(gpa: std.mem.Allocator, disks: []Disk, cp: *CacheVol, warn: *std.Io.Writer) (Error || std.Io.Writer.Error)!usize {
+    var count: usize = 0;
+    for (disks, 0..) |*d, i| {
+        if (d.forced != cp.number) continue;
+        count += 1;
+        const others = for (d.vols.items) |v| {
+            if (v.number != cp.number) break true;
+        } else false;
+        if (others) {
+            try warn.print("NOTE: Clearing Disk: {s}\n", .{d.name});
+            try d.deleteAll(gpa);
+        } else if (d.vols.items.len == 1) {
+            continue;
+        }
         var left: u64 = d.num_usable_blocks;
         while (left > 0) {
-            const pi = try d.createVolume(gpa, number, left) orelse break;
-            left -|= d.vol_info.items[pi].len;
-            made += 1;
+            const pi = try d.createVolume(gpa, cp.number, left) orelse break;
+            if (cp.disk_stripes[i] == null) cp.disk_stripes[i] = d.diskVol(cp.number);
+            const got = d.vol_info.items[pi].len;
+            left -|= got;
+            cp.size += got;
+            cp.num_vols += 1;
         }
     }
-    return made;
+    return count;
 }
 
 /// `ConfigVolumes::complement`: volumes without spans and without a
@@ -418,8 +695,11 @@ fn complement(arena: std.mem.Allocator, vols: []Volume, warn: *std.Io.Writer) (s
 
 /// The static `create_volume` in CacheProcessor.cc: 128 MB pieces dealt
 /// round the spans from `next_disk`, each span taking one while it has
-/// room, then each span's share made with `CacheDisk::create_volume`.
-fn createVolume(gpa: std.mem.Allocator, disks: []Disk, number: i32, size_in_blocks: u64, next_disk: *usize, warn: *std.Io.Writer) (Error || std.Io.Writer.Error)!void {
+/// room, then each span's share made with `CacheDisk::create_volume`. (It
+/// tries `fillExclusiveDisks` first, which does nothing here: a volume
+/// with an exclusive span was made by `cplist_update`.)
+fn createVolume(gpa: std.mem.Allocator, disks: []Disk, cp: *CacheVol, size_in_blocks: u64, next_disk: *usize, warn: *std.Io.Writer) (Error || std.Io.Writer.Error)!void {
+    const number = cp.number;
     const sp = try gpa.alloc(u64, disks.len);
     defer gpa.free(sp);
     @memset(sp, 0);
@@ -441,14 +721,17 @@ fn createVolume(gpa: std.mem.Allocator, disks: []Disk, number: i32, size_in_bloc
         i = (i + 1) % disks.len;
     }
     next_disk.* = i;
-    for (disks, sp) |*d, *s| {
+    for (disks, sp, 0..) |*d, *s, di| {
         while (s.* > 0) {
             const pi = try d.createVolume(gpa, number, s.*) orelse return error.NotEnoughSpace;
             const got = d.vol_info.items[pi].len;
             // ATS asserts each piece is at least 128 MB.
             if (got < blocks_per_vol) return error.NotEnoughSpace;
             s.* -|= got;
+            cp.num_vols += 1;
+            cp.size += got;
         }
+        if (s.* == 0 and cp.disk_stripes[di] == null) cp.disk_stripes[di] = d.diskVol(number);
     }
 }
 

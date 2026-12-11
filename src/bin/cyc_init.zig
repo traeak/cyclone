@@ -12,6 +12,7 @@ const usage =
     \\usage: cyc-init --span PATH [--size BYTES] [--name NAME]...
     \\                [--volume ID[=SIZE] [--use NAME[=SIZE]]...]... [options]
     \\       cyc-init --clear --span PATH... [options]
+    \\       cyc-init --update --span PATH... [--volume ...]... [options]
     \\
     \\Lay out a cache on spans and clear it, as ATS does when it clears a span:
     \\a span whose header it does not accept (a new one: "disk header
@@ -46,6 +47,16 @@ const usage =
     \\given: its objects would be lost. With --replace, its layout is made anew
     \\from the options, as `traffic_server -C clear` does.
     \\
+    \\With --update, the spans' layout is changed to the options as ATS
+    \\changes it when it starts with a storage.yaml that changed: volumes no
+    \\longer given are deleted (their space freed), volumes not on the spans
+    \\yet are created in the space free, and volumes there already are kept
+    \\as they are, whatever their size now (ATS never grows or shrinks one);
+    \\a span whose header ATS would not accept (a new span, or one whose size
+    \\changed) is cleared first. Only the span headers are written: ATS, and
+    \\cyclone-d --writable, clear a new stripe's directory when they start, as
+    \\they clear any they cannot use.
+    \\
     \\With --clear, the spans keep their layout (span headers unchanged) and
     \\only each stripe's directory is cleared: what `traffic_server -C clear`
     \\does when storage.yaml has not changed. --volume and --size do not apply.
@@ -58,7 +69,6 @@ const usage =
     \\A device's size and sector size come from the kernel (BLKGETSIZE64,
     \\BLKSSZGET, BLKALIGNOFF), a file's from the file and its file system, as
     \\ATS takes them.
-    \\Not ported: changing the layout of spans ATS would keep.
     \\
     \\other options:
     \\  --dry-run           show the layout; write nothing
@@ -68,6 +78,7 @@ const usage =
     \\                      proxy.config.cache.force_sector_size (default 0)
     \\
     \\Output: one line per stripe: PATH  OFFSET:BLOCKS  volume N  cleared
+    \\(with --update: kept, or new)
     \\Exit status: 0 when every span was written, 2 on a usage error or when
     \\ATS would create no volumes (nothing is written then).
     \\
@@ -91,6 +102,7 @@ pub fn main(process: std.process.Init) !void {
     var volumes: std.ArrayList(init_.Volume) = .empty;
     var clear = false;
     var replace = false;
+    var update = false;
     var dry_run = false;
     var shm_prefix: []const u8 = "ats";
     var force_sector_size: u32 = 0;
@@ -123,6 +135,8 @@ pub fn main(process: std.process.Init) !void {
             clear = true;
         } else if (std.mem.eql(u8, arg, "--replace")) {
             replace = true;
+        } else if (std.mem.eql(u8, arg, "--update")) {
+            update = true;
         } else if (std.mem.eql(u8, arg, "--dry-run")) {
             dry_run = true;
         } else if (std.mem.eql(u8, arg, "--shm-prefix")) {
@@ -135,7 +149,8 @@ pub fn main(process: std.process.Init) !void {
     }
     const spans = common.spans.items;
     if (spans.len == 0) cli.fatal("no --span given\n\n{s}", .{usage});
-    if (clear and (volumes.items.len != 0 or replace)) cli.fatal("--clear keeps the layout: no --volume or --replace", .{});
+    if (clear and (volumes.items.len != 0 or replace or update)) cli.fatal("--clear keeps the layout: no --volume, --replace or --update", .{});
+    if (update and replace) cli.fatal("--update keeps what ATS keeps, --replace nothing: not both", .{});
     for (volumes.items, uses.items) |*v, u| v.spans = u.items;
     // A name a --use gives that no span has: ATS ignores the entry.
     for (volumes.items) |v| for (v.spans) |u| {
@@ -189,15 +204,36 @@ pub fn main(process: std.process.Init) !void {
         }
     } else {
         const disks = try arena.alloc(init_.Disk, spans.len);
-        for (spans, files, sizes.items, names.items, geo, disks) |s, f, want, name, g, *d| {
+        // With --update, each span's stripes before, if ATS keeps its header.
+        const before = try arena.alloc([]const span_fmt.StripeBlock, spans.len);
+        for (spans, files, sizes.items, names.items, geo, disks, before) |s, f, want, name, g, *d, *b| {
             const size = if (want) |w| @min(w, g.size) else g.size;
             const skip = s.skip orelse cyclone.span.defaultSkip(g.alignment);
-            var magic: [4]u8 = undefined;
-            if (try f.readPositionalAll(io, &magic, skip) == 4 and
-                std.mem.readInt(u32, &magic, .little) == span_fmt.disk_header_magic and !replace)
-                cli.fatal("{s} has a span header: its cache would be lost. Use --replace to lay it out anew, or --clear to keep its layout", .{s.path});
-            d.* = init_.Disk.init(arena, size / span_fmt.store_block_size, skip) catch
-                cli.fatal("{s}: too small for a span", .{s.path});
+            const blocks = size / span_fmt.store_block_size;
+            b.* = &.{};
+            if (update) {
+                // CacheDisk::open reads the header, header_len bytes.
+                const len = init_.Disk.headerLenOf(arena, blocks, skip) catch
+                    cli.fatal("{s}: too small for a span", .{s.path});
+                const bytes = try arena.alloc(u8, len);
+                @memset(bytes, 0);
+                _ = try f.readPositionalAll(io, bytes, skip);
+                d.* = init_.Disk.open(arena, blocks, skip, bytes) catch |err| switch (err) {
+                    error.BadHeader => cli.fatal("{s}: a span header ATS would accept but that does not add up (num_volumes, num_diskvol_blks); not changed", .{s.path}),
+                    error.SpanTooSmall => cli.fatal("{s}: too small for a span", .{s.path}),
+                    else => return err,
+                };
+                if (d.cleared) {
+                    try warn.print("WARNING: disk header different for disk {s}: clearing the disk\n", .{s.path});
+                } else b.* = try arena.dupe(span_fmt.StripeBlock, d.stripeBlocks());
+            } else {
+                var magic: [4]u8 = undefined;
+                if (try f.readPositionalAll(io, &magic, skip) == 4 and
+                    std.mem.readInt(u32, &magic, .little) == span_fmt.disk_header_magic and !replace)
+                    cli.fatal("{s} has a span header: its cache would be lost. Use --replace to lay it out anew, --update to change it as ATS does, or --clear to keep its layout", .{s.path});
+                d.* = init_.Disk.init(arena, blocks, skip) catch
+                    cli.fatal("{s}: too small for a span", .{s.path});
+            }
             d.name = name orelse s.path;
         }
         init_.layOut(arena, disks, volumes.items, warn) catch |err| {
@@ -205,17 +241,21 @@ pub fn main(process: std.process.Init) !void {
             switch (err) {
                 error.OverHundredPercent, error.NotEnoughSpace => cli.fatal("ATS would create no volumes; nothing written", .{}),
                 error.NotPorted => cli.fatal("a span used whole by a volume got no stripe; what ATS does then is not ported; nothing written", .{}),
+                error.AtsCrashes => cli.fatal("ATS master would write these span headers and then crash at every start (or use another volume's stripes); nothing written", .{}),
                 else => return err,
             }
         };
         try warn.flush();
-        for (disks, sector, 0..) |d, sec, si| {
+        for (disks, sector, before, 0..) |d, sec, old, si| {
             const raw = try arena.alloc(u8, d.header_len);
             d.encodeHeader(raw);
             try headers.append(arena, .{ .span = si, .skip = d.skip, .raw = raw });
-            for (d.vol_info.items) |b| {
+            for (d.stripeBlocks()) |b| {
                 if (b.free) continue;
-                try stripes.append(arena, .{ .span = si, .block = b, .sector = sec });
+                const kept = for (old) |o| {
+                    if (!o.free and o.offset == b.offset and o.len == b.len and o.number == b.number) break true;
+                } else false;
+                try stripes.append(arena, .{ .span = si, .block = b, .sector = sec, .kept = kept });
             }
         }
         for (disks) |d| if (d.header.num_used == 0)
@@ -226,6 +266,11 @@ pub fn main(process: std.process.Init) !void {
     // stripe's directory (clear_dir_aio).
     if (!dry_run) for (headers.items) |h| try files[h.span].writePositionalAll(io, h.raw, h.skip);
     for (stripes.items) |p| {
+        if (update) {
+            // Only headers: the directories are ATS's at its start.
+            try out.print("{s}\t{d}:{d}\tvolume {d}\t{s}\n", .{ spans[p.span].path, p.block.offset, p.block.len, p.block.number, if (p.kept) "kept" else "new" });
+            continue;
+        }
         const g = stripe_fmt.Geometry.compute(p.block.offset, p.block.byteLen(), common.avgObjSize(p.block.number));
         if (!dry_run) {
             const raw = try gpa.alloc(u8, g.dirLen());
@@ -241,7 +286,7 @@ pub fn main(process: std.process.Init) !void {
     try out.flush();
 }
 
-const Planned = struct { span: usize, block: span_fmt.StripeBlock, sector: u32 };
+const Planned = struct { span: usize, block: span_fmt.StripeBlock, sector: u32, kept: bool = false };
 const Header = struct { span: usize, skip: u64, raw: []const u8 };
 
 /// `ink_atoi64`'s suffixes, as storage.yaml sizes use them.

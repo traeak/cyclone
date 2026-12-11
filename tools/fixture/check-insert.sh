@@ -253,10 +253,20 @@ EOF
     "$prefix/bin/traffic_server" --run-root="$rr/runroot.yaml" > "$2" 2>&1 &
   ts_pid=$!
   for _ in $(seq 100); do
-    curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" && return 0
+    curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" && break
     sleep 0.2
   done
-  problem "ATS did not start: $(tail -5 "$2")"
+  curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" || { problem "ATS did not start: $(tail -5 "$2")"; return 0; }
+  # ATS answers on its port before its cache is initialized, and
+  # proxies without caching until then: wait for "cache enabled"
+  # (CacheProcessor::cacheInitialized), or "cache disabled", which every
+  # failure ends with; not the bare word ("read while writing disabled").
+  for _ in $(seq 600); do
+    grep -q -e "cache enabled" -e "cache disabled" "$logdir/diags.log" 2> /dev/null && break
+    kill -0 $ts_pid 2> /dev/null || break
+    sleep 0.05
+  done
+  if ! grep -q -e "cache enabled" -e "cache disabled" "$logdir/diags.log" 2> /dev/null; then problem "ATS's cache not ready after 30 s: $(tail -3 "$2")"; fi
 }
 stop_ats() { # LOG
   kill -TERM $ts_pid

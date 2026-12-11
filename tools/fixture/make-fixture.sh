@@ -111,6 +111,7 @@ echo "map http://origin.test/ http://127.0.0.1:$origin_port/" > "$etc/remap.conf
 
 python3 "$here/origin.py" $origin_port &
 origin_pid=$!
+log_at=$(wc -c < "$logdir/diags.log" 2> /dev/null || echo 0)
 "$prefix/bin/traffic_server" --run-root="$out/runroot/runroot.yaml" > "$out/traffic_server.out" 2>&1 &
 ts_pid=$!
 trap 'kill $origin_pid $ts_pid 2>/dev/null || true' EXIT
@@ -118,6 +119,15 @@ trap 'kill $origin_pid $ts_pid 2>/dev/null || true' EXIT
 for _ in $(seq 100); do
   curl -s -o /dev/null "http://127.0.0.1:$origin_port/small/1" && curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" && break
   sleep 0.2
+done
+# ATS answers on its port before its cache is initialized, and
+# proxies without caching until then: wait for "cache enabled"
+# (CacheProcessor::cacheInitialized), or "cache disabled", which every
+# failure ends with; not the bare word ("read while writing disabled").
+for _ in $(seq 600); do
+  tail -c +$((log_at + 1)) "$logdir/diags.log" 2> /dev/null | grep -q -e "cache enabled" -e "cache disabled" && break
+  kill -0 $ts_pid 2> /dev/null || break
+  sleep 0.05
 done
 
 # path<TAB>request header ("-" for none)

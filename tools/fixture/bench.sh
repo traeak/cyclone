@@ -117,6 +117,7 @@ cache:
     - id: 1
       size: 100%
 EOF
+  log_at=$(wc -c < "$rr/var/log/trafficserver/diags.log" 2> /dev/null || echo 0)
   if [ -n "${2:-}" ]; then
     PROXY_CONFIG_CACHE_RAM_CACHE_SIZE=$2 PROXY_CONFIG_HTTP_CACHE_WHEN_TO_REVALIDATE=3 \
       "$prefix/bin/traffic_server" --run-root="$rr/runroot.yaml" > "$tmp/ts.log" 2>&1 &
@@ -125,8 +126,17 @@ EOF
       "$prefix/bin/traffic_server" --run-root="$rr/runroot.yaml" > "$tmp/ts.log" 2>&1 &
   fi
   ts_pid=$!
-  for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" && return 0; sleep 0.2; done
-  echo "ATS did not start: $(tail -3 "$tmp/ts.log")"; exit 1
+  for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" && break; sleep 0.2; done
+  curl -s -o /dev/null "http://127.0.0.1:$proxy_port/" || { echo "ATS did not start: $(tail -3 "$tmp/ts.log")"; exit 1; }
+  # ATS answers on its port before its cache is initialized, and
+  # proxies without caching until then: wait for "cache enabled"
+  # (CacheProcessor::cacheInitialized), or "cache disabled", which every
+  # failure ends with; not the bare word ("read while writing disabled").
+  for _ in $(seq 600); do
+    tail -c +$((log_at + 1)) "$rr/var/log/trafficserver/diags.log" 2> /dev/null | grep -q -e "cache enabled" -e "cache disabled" && break
+    kill -0 $ts_pid 2> /dev/null || break
+    sleep 0.05
+  done
 }
 stop_ats() { kill -TERM "$ts_pid"; wait "$ts_pid" || true; ts_pid=; }
 

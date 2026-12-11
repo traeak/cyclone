@@ -15,6 +15,16 @@
 #    Each of those differs from the layout of its volumes without spans:
 #    (negative control). One that does not fit: ATS creates
 #    no volumes, cyc-init refuses and writes nothing.
+#    Spans laid out already, storage.yaml then changed (cplist_update):
+#    ATS started with the new one changes the layout; cyc-init --update on
+#    a copy must write the span headers ATS writes (ATS started on them
+#    afterwards leaves them as they are), and after ATS ran on both, the
+#    spans must be the same. Cases: a volume deleted; a volume deleted and
+#    another created in its space; volumes whose percentages changed (kept
+#    as they are); volumes to none and none to volumes; a span added; a
+#    span made exclusive to a volume; a span whose size changed. Negative
+#    control: --replace with the new storage.yaml (laid out anew) differs
+#    in the cases where what ATS keeps matters.
 # 2. Clearing: `traffic_server -C clear` on a copy of the wrapped fixture,
 #    and cyc-init --clear and --replace on two more: the same bytes.
 # 3. ATS on what cyc-init wrote, logging no clearing: on the cleared copy,
@@ -59,9 +69,9 @@ same_bytes() {
   esac
 }
 
-# run_ats DIR YAML LOG [clear]: ATS on DIR with YAML as storage.yaml,
+# run_ats DIR YAML LOG [clear|crash]: ATS on DIR with YAML as storage.yaml,
 # stopped once its cache is initialized; with "clear", `-C clear`, which
-# exits by itself.
+# exits by itself; with "crash", ATS is expected to die on the way.
 rr2=$tmp/rr2
 "$prefix/bin/traffic_layout" init --path "$rr2" --copy-style soft --absolute >/dev/null 2>&1 || true
 sed -i -e "s|^runtimedir:.*|runtimedir: $rr2/var/run|" -e "s|^logdir:.*|logdir: $rr2/var/log/trafficserver|" \
@@ -85,10 +95,11 @@ run_ats() {
   # Initialized, or given up ("theCache is nullptr": no volume created).
   for _ in $(seq 600); do
     grep -q -e "total_cache_bytes" -e "theCache is nullptr" "$3" && break
+    kill -0 $ts_pid 2> /dev/null || break
     sleep 0.05
   done
-  grep -q -e "total_cache_bytes" -e "theCache is nullptr" "$3" || problem "ATS did not initialize its cache: $(tail -3 "$3")"
-  kill -TERM $ts_pid
+  if ! grep -q -e "total_cache_bytes" -e "theCache is nullptr" "$3" && [ "${4:-}" != crash ]; then problem "ATS did not initialize its cache: $(tail -3 "$3")"; fi
+  kill -TERM $ts_pid 2> /dev/null || true
   { wait $ts_pid; } 2>/dev/null || true
   ts_pid=
   cat "$rr2/var/log/trafficserver/diags.log" >> "$3" 2>/dev/null || true
@@ -179,6 +190,92 @@ fresh pctexcl "300M 500M" "1=100%@span1 2"
 fresh part "600M 300M" "1@span0=50% 2=50%"
 fresh bytes "600M 300M" "1@span1=256M 2=50%"
 fresh shared "600M 300M" "1@span0 2@span0 3=50%"
+
+# update NAME "SIZES" "VOLUMES" "NEW_SIZES" "NEW_VOLUMES" differ|same: ATS
+# lays out the first, then starts with the second; cyc-init --update with
+# the second on a copy of the first. The last argument: whether --replace
+# with the second must lay out another header than ATS's (the control).
+update() {
+  a=$tmp/u.$1.a
+  c=$tmp/u.$1.c
+  r=$tmp/u.$1.r
+  mkdir -p "$a" "$c" "$r"
+  layout "$a" "$2" "$3" > /dev/null
+  run_ats "$a" "$a/storage.yaml" "$a/ts1.log"
+  for f in "$a"/span*.db; do
+    cp --sparse=always "$f" "$c/"
+    cp --sparse=always "$f" "$r/"
+  done
+  layout "$a" "$4" "$5" > /dev/null
+  run_ats "$a" "$a/storage.yaml" "$a/ts2.log"
+  args=$(layout "$c" "$4" "$5")
+  if ! "$bin/cyc-init" --update $args > "$c/out" 2> "$c/err"; then
+    problem "$1: cyc-init --update failed: $(grep -v 'could not see' "$c/err")"
+    return
+  fi
+  i=0
+  for _ in $4; do
+    head -c 16384 "$c/span$i.db" > "$c/span$i.hdr"
+    i=$((i + 1))
+  done
+  run_ats "$c" "$c/storage.yaml" "$c/ts.log"
+  if grep -q "clearing the disk" "$c/ts.log"; then problem "$1: ATS cleared a span cyc-init --update wrote"; fi
+  args=$(layout "$r" "$4" "$5")
+  "$bin/cyc-init" --replace $args > /dev/null 2>&1 || true
+  i=0
+  differ=0
+  for _ in $4; do
+    head -c 16384 "$c/span$i.db" > "$c/span$i.after"
+    if ! cmp -s "$c/span$i.hdr" "$c/span$i.after"; then problem "$1 span$i: ATS changed the header cyc-init --update wrote"; fi
+    same_bytes "$1 span$i (--update: $(grep -c kept "$c/out") of $(wc -l < "$c/out") stripes kept)" "$a/span$i.db" "$c/span$i.db"
+    head -c 16384 "$a/span$i.db" > "$a/span$i.hdr"
+    head -c 16384 "$r/span$i.db" > "$r/span$i.hdr"
+    if ! cmp -s "$a/span$i.hdr" "$r/span$i.hdr"; then differ=$((differ + 1)); fi
+    i=$((i + 1))
+  done
+  if [ "$6" = differ ] && [ "$differ" = 0 ]; then
+    problem "$1: control: --replace lays out ATS's header too; the case shows nothing"
+  elif [ "$6" = differ ]; then
+    echo "$1: control: --replace differs from ATS in $differ span header(s)"
+  fi
+  rm -rf "$a" "$c" "$r"
+}
+update u_del "600M" "1=50% 2=50%" "600M" "1=50%" differ
+update u_new "600M" "1=50% 2=50%" "600M" "1=50% 3=25%" differ
+update u_keep "600M" "1=25% 2=75%" "600M" "1=50% 2=50%" differ
+update u_novol "600M" "1=100%" "600M" "" same
+update u_vol0 "600M" "" "600M" "1=100%" same
+update u_span "300M" "1=100%" "300M 300M" "1=50% 2=50%" differ
+update u_excl "300M 500M" "1=30% 2=70%" "300M 500M" "1=30% 2@span1" differ
+update u_exnew "300M" "1=100%" "300M 500M" "1=100% 2@span1" same
+
+# A span made exclusive to a volume while another has a stripe on it: ATS
+# clears it for the one, the other keeps its old record of it, and ATS
+# master crashes at start (build_vol_hash_table), after writing the span
+# headers. cyc-init --update refuses and writes nothing.
+mkdir -p "$tmp/u.crash.a" "$tmp/u.crash.c"
+layout "$tmp/u.crash.a" "300M 500M" "1=50% 2=50%" > /dev/null
+run_ats "$tmp/u.crash.a" "$tmp/u.crash.a/storage.yaml" "$tmp/u.crash.a/ts1.log"
+cp --sparse=always "$tmp/u.crash.a/span0.db" "$tmp/u.crash.a/span1.db" "$tmp/u.crash.c/"
+cp --sparse=always "$tmp/u.crash.a/span1.db" "$tmp/u.crash.c/span1.orig"
+layout "$tmp/u.crash.a" "300M 500M" "1@span1 2=100%" > /dev/null
+run_ats "$tmp/u.crash.a" "$tmp/u.crash.a/storage.yaml" "$tmp/u.crash.a/ts2.log" crash
+args=$(layout "$tmp/u.crash.c" "300M 500M" "1@span1 2=100%")
+if ! grep -q "Segmentation fault" "$tmp/u.crash.a/ts2.log"; then
+  problem "u_crash: ATS did not crash: $(grep -c total_cache_bytes "$tmp/u.crash.a/ts2.log") initializations"
+elif "$bin/cyc-init" --update $args > /dev/null 2> "$tmp/u.crash.c/err"; then
+  problem "u_crash: cyc-init --update wrote a layout ATS crashes on"
+elif ! cmp -s "$tmp/u.crash.c/span1.db" "$tmp/u.crash.c/span1.orig"; then
+  problem "u_crash: cyc-init --update refused but wrote"
+else
+  echo "u_crash: ATS crashes at start (build_vol_hash_table); cyc-init --update refuses, nothing written"
+fi
+rm -rf "$tmp/u.crash.a" "$tmp/u.crash.c"
+update u_size "600M" "1=100%" "400M" "1=100%" same
+# Two entries, then one: ATS writes the buffer it read, the stale second
+# entry past num_diskvol_blks kept (--replace zeroes it, the control).
+update u_clear "600M" "1=50% 2=50%" "600M" "" differ
+update u_shrink "600M" "1=50% 2=50%" "400M" "1=100%" differ
 
 # A layout that does not fit: ATS creates no volume ("not enough space"),
 # cyc-init writes nothing.
