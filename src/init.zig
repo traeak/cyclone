@@ -10,8 +10,13 @@
 //! different ... clearing the disk": a new span) and on every span with
 //! `traffic_server -C clear`. Only that path is ported: every span is
 //! cleared and the volumes are created from nothing. Spans already laid
-//! out that ATS keeps, grows or partly deletes (`cplist_update`), and
-//! spans given to one volume (storage.yaml volume `spans:`), are not.
+//! out that ATS keeps, grows or partly deletes (`cplist_update`) are not.
+//! Volumes given spans (storage.yaml volume `spans:`) are laid out as ATS
+//! lays them out, quirks included: a span a volume uses at 100% is the
+//! volume's alone ("exclusive", `forced_volume_num`), filled first
+//! (`fillExclusiveDisks`); a span used at less than 100% gives the volume
+//! no space at all, and one used with a size in bytes gives it that size
+//! dealt over every span with room, as a volume without spans.
 
 const std = @import("std");
 const span_fmt = @import("format/span.zig");
@@ -45,11 +50,25 @@ pub const Size = union(enum) {
 pub const Volume = struct {
     number: i32,
     size: Size,
+    /// Its `spans:`, in order.
+    spans: []const SpanUse = &.{},
+};
+
+/// One entry of a volume's `spans:` (`ConfigVol::Span`).
+pub const SpanUse = struct {
+    /// The span's storage.yaml `name`.
+    use: []const u8,
+    size: Size = .empty,
 };
 
 /// One span as `CacheDisk::open` and `clearDisk` leave it, and the volumes
 /// later carved out of it.
 pub const Disk = struct {
+    /// The span's storage.yaml `name`, which volumes' `spans:` use.
+    name: []const u8 = "",
+    /// `forced_volume_num`: the volume this span is exclusive to (a
+    /// `spans:` entry of 100% for it), set by `layOut`.
+    forced: ?i32 = null,
     skip: u64,
     /// Store blocks from `skip` to the end: the header's `num_blocks`.
     len: u64,
@@ -193,6 +212,9 @@ pub const Error = error{
     OverHundredPercent,
     /// "not enough space to create volume": the same.
     NotEnoughSpace,
+    /// A span exclusive to a volume that got no stripe on it: ATS goes on
+    /// to grow the volume (the rest of `cplist_reconfigure`), not ported.
+    NotPorted,
 } || std.mem.Allocator.Error;
 
 /// `cplist_reconfigure` on spans all cleared: creates the volumes of
@@ -210,15 +232,52 @@ pub fn layOut(gpa: std.mem.Allocator, disks: []Disk, volumes: []const Volume, wa
         return;
     }
 
-    const vols = try gpa.dupe(Volume, volumes);
-    defer gpa.free(vols);
-    try complement(vols, warn);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const vols = try arena.dupe(Volume, volumes);
+    for (vols) |*v| v.spans = try arena.dupe(SpanUse, v.spans);
+    try complement(arena, vols, warn);
 
-    // Percentages to MB, of the space left on all spans in 128 MB pieces.
+    // CacheProcessor::start_internal: a span is exclusive to a volume
+    // whose `spans:` use it at 100%; the last such volume wins.
+    for (disks) |*d| {
+        d.forced = null;
+        for (vols) |v| for (v.spans) |u| {
+            if (std.mem.eql(u8, u.use, d.name) and u.size == .percent and u.size.percent == 100) {
+                d.forced = v.number;
+                break;
+            }
+        };
+    }
+
+    // Each `spans:` entry's size in MB (`absolute_value`): bytes as given;
+    // a percentage only of an exclusive span, so 100%.
+    const span_mb = try arena.alloc([]i64, vols.len);
+    for (vols, span_mb) |v, *mb| {
+        mb.* = try arena.alloc(i64, v.spans.len);
+        for (v.spans, mb.*) |u, *m| m.* = switch (u.size) {
+            .mb => |x| x,
+            else => 0,
+        };
+    }
+    // Percentages to MB, of the space left on the shared spans in 128 MB
+    // pieces; exclusive spans are left out.
     var tot_space_in_blks: i64 = 0;
-    for (disks) |d| tot_space_in_blks += @intCast(d.num_usable_blocks / blocks_per_vol * blocks_per_vol);
-    const absolute = try gpa.alloc(i64, vols.len);
-    defer gpa.free(absolute);
+    for (disks) |d| {
+        const whole: i64 = @intCast(d.num_usable_blocks / blocks_per_vol * blocks_per_vol);
+        if (d.forced == null) {
+            tot_space_in_blks += whole;
+            continue;
+        }
+        for (vols, span_mb) |v, mb| for (v.spans, mb) |u, *m| {
+            if (!std.mem.eql(u8, u.use, d.name) or u.size != .percent) continue;
+            var space = @divTrunc(whole * u.size.percent, 100);
+            space >>= 20 - 13;
+            m.* = (space >> 7) << 7; // round down to 128 MB
+        };
+    }
+    const absolute = try arena.alloc(i64, vols.len);
     var percent_remaining: f64 = 100.0;
     for (vols, absolute) |v, *abs| {
         abs.* = 0;
@@ -230,12 +289,22 @@ pub fn layOut(gpa: std.mem.Allocator, disks: []Disk, volumes: []const Volume, wa
                     try warn.print("WARNING: total volume sizes added up to more than 100%!\nWARNING: no volumes created\n", .{});
                     return error.OverHundredPercent;
                 }
-                var space: i64 = @intFromFloat(@as(f64, @floatFromInt(pc)) / percent_remaining * @as(f64, @floatFromInt(tot_space_in_blks)));
+                // A volume with exclusive spans takes them whole.
+                var forced_space: i64 = 0;
+                for (disks) |d| if (d.forced == v.number) {
+                    forced_space += @intCast(d.num_usable_blocks / blocks_per_vol * blocks_per_vol);
+                };
+                var space: i64 = if (forced_space != 0)
+                    forced_space
+                else
+                    @intFromFloat(@as(f64, @floatFromInt(pc)) / percent_remaining * @as(f64, @floatFromInt(tot_space_in_blks)));
                 space >>= 20 - 13;
                 space = (space >> 7) << 7; // round down to 128 MB
                 abs.* = space;
-                tot_space_in_blks -= space << (20 - 13);
-                if (space >= min_volume_mb) percent_remaining -= @floatFromInt(pc);
+                if (forced_space == 0) {
+                    tot_space_in_blks -= space << (20 - 13);
+                    if (space >= min_volume_mb) percent_remaining -= @floatFromInt(pc);
+                }
             },
         }
         if (v.size != .empty and abs.* < min_volume_mb) {
@@ -244,33 +313,106 @@ pub fn layOut(gpa: std.mem.Allocator, disks: []Disk, volumes: []const Volume, wa
         }
     }
 
+    // cplist_update, on spans all cleared: each volume with exclusive
+    // spans fills them first, in storage.yaml order.
+    const made = try arena.alloc(?u64, vols.len);
+    for (vols, made) |v, *m| {
+        m.* = null;
+        for (disks) |d| if (d.forced == v.number) {
+            m.* = try fillExclusive(gpa, disks, v.number);
+            break;
+        };
+    }
+
     var next_disk: usize = 0;
-    for (vols, absolute) |v, size| {
+    for (vols, absolute, span_mb, made) |v, abs, mb, m| {
+        var size = abs;
+        if (v.size == .empty) {
+            size = 0;
+            for (mb) |x| size += x;
+        }
         if (size < min_volume_mb) continue;
+        if (m) |stripes| {
+            if (stripes > 0) continue;
+            return error.NotPorted;
+        }
         const size_in_blocks: u64 = @intCast(@divTrunc(size * 1024 * 1024, store_block));
         try createVolume(gpa, disks, v.number, size_in_blocks, &next_disk, warn);
     }
 }
 
-/// `ConfigVolumes::complement`: volumes without a size share what the
-/// percentages leave, in whole percent.
-fn complement(vols: []Volume, warn: *std.Io.Writer) std.Io.Writer.Error!void {
-    var empty_node: i32 = 0;
-    var remaining: i32 = 100;
-    for (vols) |v| switch (v.size) {
-        .empty => empty_node += 1,
-        .percent => |pc| {
-            if (remaining < pc) {
-                try warn.print("ERROR: Total volume size (in percent) exceeded 100%\n", .{});
-                continue;
+/// `fillExclusiveDisks` on cleared spans: each span exclusive to volume
+/// `number` given to it whole, as `CacheDisk::create_volume` makes
+/// stripes of its usable blocks. Returns the stripes made.
+fn fillExclusive(gpa: std.mem.Allocator, disks: []Disk, number: i32) !u64 {
+    var made: u64 = 0;
+    for (disks) |*d| {
+        if (d.forced != number) continue;
+        var left: u64 = d.num_usable_blocks;
+        while (left > 0) {
+            const pi = try d.createVolume(gpa, number, left) orelse break;
+            left -|= d.vol_info.items[pi].len;
+            made += 1;
+        }
+    }
+    return made;
+}
+
+/// `ConfigVolumes::complement`: volumes without spans and without a
+/// size share what the others leave, in whole percent; so do a span's
+/// `spans:` entries without a size, of that span.
+fn complement(arena: std.mem.Allocator, vols: []Volume, warn: *std.Io.Writer) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+    const Tracker = struct { use: []const u8, empty_node: i32 = 0, remaining: i32 = 100 };
+    var volume_tracker: Tracker = .{ .use = "" };
+    var span_trackers: std.ArrayList(Tracker) = .empty;
+    for (vols) |v| {
+        if (v.spans.len == 0) {
+            switch (v.size) {
+                .empty => volume_tracker.empty_node += 1,
+                .percent => |pc| {
+                    if (volume_tracker.remaining < pc) {
+                        try warn.print("ERROR: Total volume size (in percent) exceeded 100%\n", .{});
+                        continue;
+                    }
+                    volume_tracker.remaining -= pc;
+                },
+                .mb => {},
             }
-            remaining -= pc;
-        },
-        .mb => {},
-    };
-    if (empty_node == 0) return;
+            continue;
+        }
+        for (v.spans) |u| {
+            const t = for (span_trackers.items) |*t| {
+                if (std.mem.eql(u8, t.use, u.use)) break t;
+            } else blk: {
+                try span_trackers.append(arena, .{ .use = u.use });
+                break :blk &span_trackers.items[span_trackers.items.len - 1];
+            };
+            switch (u.size) {
+                .empty => t.empty_node += 1,
+                .percent => |pc| {
+                    if (t.remaining < pc) {
+                        try warn.print("ERROR: Total volume size (in percent) exceeded 100% - span.use={s}\n", .{u.use});
+                        continue;
+                    }
+                    t.remaining -= pc;
+                },
+                .mb => {},
+            }
+        }
+    }
     for (vols) |*v| {
-        if (v.size == .empty) v.size = .{ .percent = @divTrunc(remaining, empty_node) };
+        if (v.spans.len == 0) {
+            if (v.size == .empty and volume_tracker.empty_node != 0)
+                v.size = .{ .percent = @divTrunc(volume_tracker.remaining, volume_tracker.empty_node) };
+            continue;
+        }
+        const spans = @constCast(v.spans);
+        for (spans) |*u| {
+            if (u.size != .empty) continue;
+            for (span_trackers.items) |t| if (std.mem.eql(u8, t.use, u.use) and t.empty_node != 0) {
+                u.size = .{ .percent = @divTrunc(t.remaining, t.empty_node) };
+            };
+        }
     }
 }
 
@@ -419,6 +561,41 @@ test "a volume that does not fit creates none" {
     // ATS: "not enough space to create volume: [2], size: [512]".
     try testing.expectError(error.NotEnoughSpace, layOut(gpa, disks, &.{ .{ .number = 1, .size = .{ .mb = 256 } }, .{ .number = 2, .size = .{ .percent = 100 } } }, &w));
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "size: [512]") != null);
+}
+
+test "a span used whole by a volume is its alone, filled first" {
+    const gpa = testing.allocator;
+    const disks = try testDisks(gpa, &.{ 300, 500 });
+    defer freeDisks(gpa, disks);
+    disks[0].name = "a";
+    disks[1].name = "b";
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    // Volume 1 takes span b (its entry's size complemented to 100%);
+    // volume 2, 100%, is of span a alone.
+    try layOut(gpa, disks, &.{
+        .{ .number = 1, .size = .empty, .spans = &.{.{ .use = "b" }} },
+        .{ .number = 2, .size = .{ .percent = 100 } },
+    }, &w);
+    try testing.expectEqual(1, disks[1].vol_info.items.len);
+    try testing.expectEqual(1, disks[1].vol_info.items[0].number);
+    try testing.expectEqual(disks[1].num_usable_blocks, disks[1].vol_info.items[0].len);
+    try testing.expectEqual(2, disks[0].vol_info.items[0].number);
+    try testing.expectEqual(2 * blocks_per_vol, disks[0].vol_info.items[0].len);
+}
+
+test "a span used at less than 100% gives its volume nothing" {
+    const gpa = testing.allocator;
+    const disks = try testDisks(gpa, &.{600});
+    defer freeDisks(gpa, disks);
+    disks[0].name = "a";
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try layOut(gpa, disks, &.{
+        .{ .number = 1, .size = .empty, .spans = &.{.{ .use = "a", .size = .{ .percent = 50 } }} },
+        .{ .number = 2, .size = .{ .percent = 50 } },
+    }, &w);
+    for (disks[0].vol_info.items) |b| if (!b.free) try testing.expectEqual(2, b.number);
 }
 
 test "cleared directory as ATS's for a 128 MB stripe" {

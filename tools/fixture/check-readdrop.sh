@@ -10,7 +10,7 @@
 # one alternate) is damaged; ATS reads the URL (only-if-cached) and stops,
 # and cyclone-d --writable reads it (GET /v1/body) and stops. The
 # directory copies they leave must be equal (free list heads and every
-# entry), so must their answers (the status, and for a 2xx or a 304 the
+# entry), so must their answers (the status, and for a 2xx, 304 or 412 the
 # body bytes that arrived, the Content-Length and Content-Range sent, and
 # whether the connection closed before them; ATS's 504 for a miss is
 # cyclone-d's 404), and each directory must differ from the directory cyclone-d leaves when
@@ -164,7 +164,7 @@ print(hashlib.sha256(d[72:74] + d[8192:]).hexdigest())
 PY
 }
 
-# answers "S/N/L/R/E ...": an answer's status, and for a 2xx or a 304
+# answers "S/N/L/R/E ...": an answer's status, and for a 2xx, 304 or 412
 # the rest (the body bytes that arrived, the Content-Length and
 # Content-Range, whether it was cut); ATS's 504 (only-if-cached, a miss)
 # as cyclone-d's 404.
@@ -173,7 +173,7 @@ answers() {
     s=${x%%/*}
     case $s in
       504 | 404) printf ' 404' ;;
-      2?? | 304) printf ' %s' "$x" ;;
+      2?? | 304 | 412) printf ' %s' "$x" ;;
       *) printf ' %s' "$s" ;;
     esac
   done

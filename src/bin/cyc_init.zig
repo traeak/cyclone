@@ -9,7 +9,8 @@ const span_fmt = cyclone.format.span;
 const stripe_fmt = cyclone.format.stripe;
 
 const usage =
-    \\usage: cyc-init --span PATH [--size BYTES]... [--volume ID[=SIZE]]... [options]
+    \\usage: cyc-init --span PATH [--size BYTES] [--name NAME]...
+    \\                [--volume ID[=SIZE] [--use NAME[=SIZE]]...]... [options]
     \\       cyc-init --clear --span PATH... [options]
     \\
     \\Lay out a cache on spans and clear it, as ATS does when it clears a span:
@@ -27,9 +28,15 @@ const usage =
     \\                      (K, M, G, T: powers of 1024)
     \\    --skip BYTES      span header offset (default 8192, or past a device's
     \\                      alignment offset, as ATS)
+    \\    --name NAME       storage.yaml name, which --use names (default: PATH)
     \\  --volume ID[=SIZE]  a volume: SIZE is N% or BYTES (K, M, G, T); without
     \\                      it, the volume shares what the others leave. Without
     \\                      any --volume, one volume 0 fills every span.
+    \\    --use NAME[=SIZE] an entry of the volume's spans: (use, size). A span
+    \\                      used at 100% (or the only entry for it, without
+    \\                      SIZE) is the volume's alone. As in ATS, a span
+    \\                      used at less than 100% gives the volume nothing,
+    \\                      and BYTES give it that size taken from every span.
     \\  --avg-obj-size [VOL=]N
     \\                      proxy.config.cache.min_average_object_size, or a
     \\                      volume's avg_obj_size: what sizes the directories
@@ -51,8 +58,7 @@ const usage =
     \\A device's size and sector size come from the kernel (BLKGETSIZE64,
     \\BLKSSZGET, BLKALIGNOFF), a file's from the file and its file system, as
     \\ATS takes them.
-    \\Not ported: spans given to one volume (a volume's `spans:`), and
-    \\changing the layout of spans ATS would keep.
+    \\Not ported: changing the layout of spans ATS would keep.
     \\
     \\other options:
     \\  --dry-run           show the layout; write nothing
@@ -80,6 +86,8 @@ pub fn main(process: std.process.Init) !void {
 
     var common: cli.Common = .{};
     var sizes: std.ArrayList(?u64) = .empty;
+    var names: std.ArrayList(?[]const u8) = .empty;
+    var uses: std.ArrayList(std.ArrayList(init_.SpanUse)) = .empty;
     var volumes: std.ArrayList(init_.Volume) = .empty;
     var clear = false;
     var replace = false;
@@ -96,13 +104,21 @@ pub fn main(process: std.process.Init) !void {
             cli.fatal("--recover does not apply to cyc-init", .{});
         } else if (try common.parse(arena, arg, &it)) {
             while (sizes.items.len < common.spans.items.len) try sizes.append(arena, null);
+            while (names.items.len < common.spans.items.len) try names.append(arena, null);
         } else if (std.mem.eql(u8, arg, "--size")) {
             if (sizes.items.len == 0) cli.fatal("--size must follow a --span", .{});
             sizes.items[sizes.items.len - 1] = parseBytes(it.value(arg)) orelse cli.fatal("bad --size", .{});
+        } else if (std.mem.eql(u8, arg, "--name")) {
+            if (names.items.len == 0) cli.fatal("--name must follow a --span", .{});
+            names.items[names.items.len - 1] = it.value(arg);
         } else if (std.mem.eql(u8, arg, "--volume")) {
             const v = parseVolume(it.value(arg));
             for (volumes.items) |o| if (o.number == v.number) cli.fatal("--volume: duplicate volume id {d}", .{v.number});
             try volumes.append(arena, v);
+            try uses.append(arena, .empty);
+        } else if (std.mem.eql(u8, arg, "--use")) {
+            if (uses.items.len == 0) cli.fatal("--use must follow a --volume", .{});
+            try uses.items[uses.items.len - 1].append(arena, parseUse(it.value(arg)));
         } else if (std.mem.eql(u8, arg, "--clear")) {
             clear = true;
         } else if (std.mem.eql(u8, arg, "--replace")) {
@@ -120,6 +136,14 @@ pub fn main(process: std.process.Init) !void {
     const spans = common.spans.items;
     if (spans.len == 0) cli.fatal("no --span given\n\n{s}", .{usage});
     if (clear and (volumes.items.len != 0 or replace)) cli.fatal("--clear keeps the layout: no --volume or --replace", .{});
+    for (volumes.items, uses.items) |*v, u| v.spans = u.items;
+    // A name a --use gives that no span has: ATS ignores the entry.
+    for (volumes.items) |v| for (v.spans) |u| {
+        const known = for (spans, names.items) |s, n| {
+            if (std.mem.eql(u8, n orelse s.path, u.use)) break true;
+        } else false;
+        if (!known) std.debug.print("cyc-init: note: volume {d} uses '{s}', which no span is named (ATS ignores it)\n", .{ v.number, u.use });
+    };
     if (clear) for (sizes.items) |s| if (s != null) cli.fatal("--clear keeps the layout: no --size", .{});
 
     if (!dry_run) try cyclone.offline.checkSafe(arena, io, spans, shm_prefix, "laying out or clearing them", "spans");
@@ -165,7 +189,7 @@ pub fn main(process: std.process.Init) !void {
         }
     } else {
         const disks = try arena.alloc(init_.Disk, spans.len);
-        for (spans, files, sizes.items, geo, disks) |s, f, want, g, *d| {
+        for (spans, files, sizes.items, names.items, geo, disks) |s, f, want, name, g, *d| {
             const size = if (want) |w| @min(w, g.size) else g.size;
             const skip = s.skip orelse cyclone.span.defaultSkip(g.alignment);
             var magic: [4]u8 = undefined;
@@ -174,11 +198,13 @@ pub fn main(process: std.process.Init) !void {
                 cli.fatal("{s} has a span header: its cache would be lost. Use --replace to lay it out anew, or --clear to keep its layout", .{s.path});
             d.* = init_.Disk.init(arena, size / span_fmt.store_block_size, skip) catch
                 cli.fatal("{s}: too small for a span", .{s.path});
+            d.name = name orelse s.path;
         }
         init_.layOut(arena, disks, volumes.items, warn) catch |err| {
             warn.flush() catch {};
             switch (err) {
                 error.OverHundredPercent, error.NotEnoughSpace => cli.fatal("ATS would create no volumes; nothing written", .{}),
+                error.NotPorted => cli.fatal("a span used whole by a volume got no stripe; what ATS does then is not ported; nothing written", .{}),
                 else => return err,
             }
         };
@@ -233,17 +259,28 @@ fn parseBytes(text: []const u8) ?u64 {
     return n << shift;
 }
 
+/// `--use NAME[=SIZE]`: a `spans:` entry, its size as a volume's.
+fn parseUse(text: []const u8) init_.SpanUse {
+    const eq = std.mem.lastIndexOfScalar(u8, text, '=') orelse return .{ .use = text };
+    if (eq == 0) cli.fatal("--use: no span name in '{s}'", .{text});
+    return .{ .use = text[0..eq], .size = parseSize(text[eq + 1 ..], "--use") };
+}
+
+fn parseSize(size_text: []const u8, what: []const u8) init_.Size {
+    if (std.mem.endsWith(u8, size_text, "%")) {
+        const pc = std.fmt.parseInt(i32, size_text[0 .. size_text.len - 1], 10) catch cli.fatal("{s}: bad size '{s}'", .{ what, size_text });
+        if (pc < 0 or pc > 100) cli.fatal("{s}: a percentage is 0 to 100", .{what});
+        return .{ .percent = pc };
+    }
+    const bytes = parseBytes(size_text) orelse cli.fatal("{s}: bad size '{s}'", .{ what, size_text });
+    return .{ .mb = @intCast(bytes / 1024 / 1024) };
+}
+
 fn parseVolume(text: []const u8) init_.Volume {
     const eq = std.mem.indexOfScalar(u8, text, '=');
     const id_text = if (eq) |e| text[0..e] else text;
     const number = std.fmt.parseInt(i32, id_text, 10) catch cli.fatal("--volume: bad id '{s}'", .{id_text});
     if (number < 1 or number > 255) cli.fatal("--volume: ids are 1 to 255", .{});
     const size_text = if (eq) |e| text[e + 1 ..] else return .{ .number = number, .size = .empty };
-    if (std.mem.endsWith(u8, size_text, "%")) {
-        const pc = std.fmt.parseInt(i32, size_text[0 .. size_text.len - 1], 10) catch cli.fatal("--volume: bad size '{s}'", .{size_text});
-        if (pc < 0 or pc > 100) cli.fatal("--volume: a percentage is 0 to 100", .{});
-        return .{ .number = number, .size = .{ .percent = pc } };
-    }
-    const bytes = parseBytes(size_text) orelse cli.fatal("--volume: bad size '{s}'", .{size_text});
-    return .{ .number = number, .size = .{ .mb = @intCast(bytes / 1024 / 1024) } };
+    return .{ .number = number, .size = parseSize(size_text, "--volume") };
 }

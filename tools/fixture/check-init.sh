@@ -7,7 +7,13 @@
 #    them; cyc-init on files of the same sizes writes the same bytes, but
 #    for each stripe's create_time. Layouts: the fixture's (one volume of
 #    100%), no volumes, two volumes, absolute and shared sizes, two spans,
-#    and a stripe of several segments. One that does not fit: ATS creates
+#    and a stripe of several segments; volumes given spans (`spans:`): a
+#    span a volume uses whole (by its entry complemented to 100%, or given
+#    100%), two such spans, a volume with a percentage and an exclusive
+#    span, a span used at 50% (the volume gets nothing), one used with a
+#    size in bytes (taken from every span), two volumes sharing a span.
+#    Each of those differs from the layout of its volumes without spans:
+#    (negative control). One that does not fit: ATS creates
 #    no volumes, cyc-init refuses and writes nothing.
 # 2. Clearing: `traffic_server -C clear` on a copy of the wrapped fixture,
 #    and cyc-init --clear and --replace on two more: the same bytes.
@@ -89,7 +95,8 @@ run_ats() {
 }
 
 # layout NAME "SIZES" "VOLUMES": the files spanI.db of SIZES in DIR, and
-# storage.yaml and cyc-init's arguments for them; VOLUMES as ID[=SIZE].
+# storage.yaml and cyc-init's arguments for them; VOLUMES as
+# ID[=SIZE][@NAME[=SIZE],...], the part after @ the volume's spans:.
 layout() { # DIR SIZES VOLUMES
   i=0
   args=
@@ -98,15 +105,26 @@ layout() { # DIR SIZES VOLUMES
   for s in $2; do
     truncate -s "$s" "$1/span$i.db"
     printf '    - name: span%d\n      path: %s/span%d.db\n      size: %s\n' "$i" "$1" "$i" "$s" >> "$1/storage.yaml"
-    args="$args --span $1/span$i.db --size $s"
+    args="$args --span $1/span$i.db --size $s --name span$i"
     i=$((i + 1))
   done
   if [ -n "$3" ]; then
     echo "  volumes:" >> "$1/storage.yaml"
-    for v in $3; do
+    for spec in $3; do
+      v=${spec%%@*}
       printf '    - id: %s\n' "${v%%=*}" >> "$1/storage.yaml"
       case $v in *=*) printf '      size: %s\n' "${v#*=}" >> "$1/storage.yaml" ;; esac
       args="$args --volume $v"
+      case $spec in
+        *@*)
+          echo "      spans:" >> "$1/storage.yaml"
+          for u in $(echo "${spec#*@}" | tr , ' '); do
+            printf '        - use: %s\n' "${u%%=*}" >> "$1/storage.yaml"
+            case $u in *=*) printf '          size: %s\n' "${u#*=}" >> "$1/storage.yaml" ;; esac
+            args="$args --use $u"
+          done
+          ;;
+      esac
     done
   fi
   echo "$args"
@@ -127,6 +145,26 @@ fresh() { # NAME "SIZES" "VOLUMES"
     same_bytes "$1 span$i ($(wc -l < "$tmp/c.$1/out") stripes in all)" "$tmp/a.$1/span$i.db" "$tmp/c.$1/span$i.db"
     i=$((i + 1))
   done
+  # Negative control, for volumes given spans: the same volumes without
+  # their spans: (no --use) must lay out something else.
+  case $3 in
+    *@*)
+      mkdir -p "$tmp/n.$1"
+      args=$(layout "$tmp/n.$1" "$2" "$(for v in $3; do printf '%s ' "${v%%@*}"; done)")
+      "$bin/cyc-init" $args > /dev/null 2>&1 || true
+      i=0
+      differ=0
+      for _ in $2; do
+        case $(diff_bytes "$tmp/a.$1/span$i.db" "$tmp/n.$1/span$i.db") in
+          same*) ;;
+          *) differ=$((differ + 1)) ;;
+        esac
+        i=$((i + 1))
+      done
+      if [ "$differ" = 0 ]; then problem "$1: control: without spans: the layout is ATS's too; the case shows nothing"; else echo "$1: control: without spans:, $differ span(s) differ from ATS's"; fi
+      rm -rf "$tmp/n.$1"
+      ;;
+  esac
 }
 fresh one "160M" "1=100%"
 fresh novol "600M" ""
@@ -135,6 +173,12 @@ fresh mb "600M" "1=256M 2=50%"
 fresh share "1G" "1=20% 2 3"
 fresh twospan "300M 500M" "1=30% 2=70%"
 fresh segments "3G" ""
+fresh excl "300M 500M" "1@span1 2=100%"
+fresh excl2 "300M 500M 400M" "1=50% 2@span0=100%,span2=100% 3"
+fresh pctexcl "300M 500M" "1=100%@span1 2"
+fresh part "600M 300M" "1@span0=50% 2=50%"
+fresh bytes "600M 300M" "1@span1=256M 2=50%"
+fresh shared "600M 300M" "1@span0 2@span0 3=50%"
 
 # A layout that does not fit: ATS creates no volume ("not enough space"),
 # cyc-init writes nothing.

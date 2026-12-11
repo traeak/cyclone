@@ -246,8 +246,9 @@ As ATS answers them from the cache (`match_response_to_request_conditionals`,
 | If-Unmodified-Since | 412 when Last-Modified is newer, or missing |
 
 A 304 carries a new Date and the stored ETag, Content-Location, Expires,
-Cache-Control and Vary (duplicates joined), and no length. A 412 has a JSON
-body. A Range is then honoured only on a stored 200, and only when
+Cache-Control and Vary (duplicates joined), and no length. A 412 carries a
+Date and no body (Content-Length 0), as ATS's (`build_base_response`).
+A Range is then honoured only on a stored 200, and only when
 `If-Range` is valid: a strong ETag match, or exactly the Last-Modified date
 (`validate_ifrange_header_if_any`); otherwise the whole body is sent. As
 elsewhere, only the first field of each name counts, and dates parse as

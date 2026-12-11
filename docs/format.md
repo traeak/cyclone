@@ -151,10 +151,36 @@ The volumes are then made, in storage.yaml order (`cplist_reconfigure`):
   largest, cut down to 128 MB multiples; what is left of the block, if
   128 MB or more, becomes a new free block at the end of `vol_info`, else
   it is lost and `num_free` drops.
+- **Volumes given spans** (a volume's `spans:`, entries `use: NAME` and
+  an optional `size`, naming storage.yaml spans by `name`). `complement`
+  gives an entry without a size an equal share, in whole percent, of what
+  the other entries for that span leave; a volume with spans takes no
+  share of the volumes' percent. A span is the volume's alone
+  ("exclusive", `forced_volume_num`, set in `start_internal`) when an
+  entry for it comes to exactly 100%; with several such volumes, the last.
+  Exclusive spans leave the total the percentages are taken of; a
+  volume's percentage with exclusive spans is their space instead. After
+  the sizes, each volume with exclusive spans fills them first, in
+  storage.yaml order (`cplist_update`, `fillExclusiveDisks`): one stripe
+  of all the span's usable blocks (`CacheDisk::create_volume` with
+  `num_usable_blocks`, not rounded to 128 MB, below 512 TB). Quirks
+  ported: a volume's size with spans and no size of its own is the sum of
+  its entries' sizes in MB, and an entry's is only computed for an
+  exclusive span (100%) or given in bytes; so an entry under 100% gives
+  the volume nothing, silently, and an entry in bytes gives it that size
+  placed by `create_volume` over every span with room, as a volume
+  without spans, its span not preferred. A `use` that names no span is
+  ignored (`cyc-init` notes it).
 
 `CacheDisk::sync` then writes the header, `header_len` bytes, at `skip`.
 Checked byte for byte against spans ATS master laid out (check 27): one
-volume, none, two, absolute and shared sizes, two spans.
+volume, none, two, absolute and shared sizes, two spans; and volumes
+given spans: a span used whole (an entry complemented to 100%, or 100%
+given; one volume with two), a volume with a percentage and an exclusive
+span, an entry of 50% (the volume gets nothing), one of 256 MB (dealt
+over both spans), two volumes sharing a span (neither gets anything).
+Each of those differs from ATS's layout when cyc-init is given the same
+volumes without their spans (negative control).
 
 ## Stripe
 

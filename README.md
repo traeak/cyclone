@@ -167,8 +167,9 @@ directory empty. A span that has a header already is refused without
 `--clear` keeps the layout and empties every directory: the same as
 `-C clear` with storage.yaml unchanged. The objects in the content area
 are not touched, only no longer reachable. A span may be a file or a block
-device, its size and sector size taken as ATS takes them. Not ported:
-volumes given spans of their own (storage.yaml volume `spans:`).
+device, its size and sector size taken as ATS takes them. Volumes may
+be given spans (storage.yaml volume `spans:`: `--name` and `--use`), laid
+out as ATS lays them out, quirks included (docs/format.md).
 
 ## The service
 

@@ -806,7 +806,8 @@ fi
 
 # 27. Creating and clearing a cache (check-init.sh): cyc-init lays out new
 #     spans byte for byte as ATS master does (but create_time), for seven
-#     layouts, and clears the wrapped fixture as `traffic_server -C clear`
+#     layouts and six with volumes given spans (each differing without its
+#     spans:, the negative control), and clears the wrapped fixture as `traffic_server -C clear`
 #     does; ATS on the result logs no clearing, serves nothing of the
 #     cleared copy, caches on a new span and serves it after a restart.
 #     Negative controls: a byte changed, a span header and a directory

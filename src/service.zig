@@ -561,7 +561,7 @@ pub const Service = struct {
         if (code == 304 or code == 412) svc.touch(res);
         switch (code) {
             304 => return notModified(arena, svc.cache.io, res.report.key, res.report.selected, stored.fields),
-            412 => return preconditionFailed(arena),
+            412 => return preconditionFailed(arena, svc.cache.io),
             else => return bodyResponse(arena, svc.cache, res, ranged, svc.store == null, if (svc.store != null and req.alt == null and !req.head_method)
                 .{ .ctx = svc, .call = truncated }
             else
@@ -579,7 +579,7 @@ pub const Service = struct {
         const ranged = range != null and code == 200 and conditional.ifRangeValid(req.fields, f.fields);
         switch (code) {
             304 => return notModified(arena, svc.cache.io, key_text, null, f.fields),
-            412 => return preconditionFailed(arena),
+            412 => return preconditionFailed(arena, svc.cache.io),
             else => {},
         }
         var br: object.ByteRange = .{ .start = 0, .end = f.body_len };
@@ -762,11 +762,15 @@ fn storedResponse(head: *const object.Head, alt: ?usize) Stored {
 
 /// A 304 as ATS builds it: a new Date, and the stored ETag,
 /// Content-Location, Expires, Cache-Control and Vary (duplicates joined).
-fn preconditionFailed(arena: std.mem.Allocator) !Response {
+/// A 412 as ATS answers one from the cache (`build_response_from_cache`,
+/// `build_response`): `build_base_response`, a status, reason and Date
+/// only, and no body.
+fn preconditionFailed(arena: std.mem.Allocator, io: Io) !Response {
     const fields = try arena.alloc(Field, 2);
-    fields[0] = json_type[0];
+    const date = try arena.create([29]u8);
+    fields[0] = .{ .name = "Date", .value = conditional.formatDate(date, Io.Clock.real.now(io).toSeconds()) };
     fields[1] = .{ .name = "X-Cyclone-Cache", .value = "hit" };
-    return .{ .status = 412, .fields = fields, .body = .{ .bytes = try stringify(arena, .{ .@"error" = "a precondition (If-Match or If-Unmodified-Since) failed against the cached response" }) } };
+    return .{ .status = 412, .reason = "Precondition Failed", .fields = fields, .body = .empty };
 }
 
 fn notModified(arena: std.mem.Allocator, io: Io, key: []const u8, alt: ?usize, stored: []const Field) !Response {
