@@ -126,6 +126,23 @@ pub const Chain = struct {
     /// the earliest fragment's entry then (`openReadReadDone`, "Document
     /// ... truncated .. clearing").
     read_fails_at: ?usize = null,
+
+    /// Where ATS's answer stops, for a chain whose only fault is a later
+    /// fragment missing or corrupt (`read_fails_at`): the body offset
+    /// that fragment starts at. ATS answers such a read as a hit, its
+    /// earliest fragment read (`openReadStartEarliest`), sends the body
+    /// up to that offset and closes the connection when its read fails
+    /// there (`openReadReadDone`, Lerror; `tunnel_handler_cache_read`).
+    /// Null when the chain is complete or has another fault.
+    pub fn cutAt(c: Chain) ?u64 {
+        const i = c.read_fails_at orelse return null;
+        // That fragment's is the only problem a walk records for it, and
+        // it ends the walk.
+        if (c.problems.len != 1) return null;
+        const last = c.fragments[c.fragments.len - 1];
+        if (last.index != i) return null;
+        return @max(last.body_start, c.range.start);
+    }
 };
 
 /// Body bytes `[start, end)`.
@@ -382,7 +399,8 @@ pub const BodyReader = struct {
     };
 
     pub const Error = error{
-        /// A fragment is missing (the chain was incomplete).
+        /// A fragment is missing (the chain was incomplete): reading
+        /// reached it (`Chain.cutAt`).
         Incomplete,
         /// A fragment's Doc no longer matches the chain: the cache changed.
         FragmentChanged,
@@ -474,7 +492,8 @@ pub const BodyReader = struct {
     /// reading reaches it, and read whole. When it is gone (or its first
     /// valid candidate corrupt), ATS's read probes once more and, finding
     /// nothing, fails and removes the earliest fragment's entry
-    /// (`openReadReadDone`): `on_truncated`.
+    /// (`openReadReadDone`): `on_truncated`. The same when reading reaches
+    /// a fragment the chain found gone already (`locateLive`).
     fn loadLater(r: *BodyReader, f: Fragment) (Error || error{OutOfMemory})!void {
         r.loadLaterOnce(f) catch |err| {
             if (err == error.FragmentChanged) r.truncatedIfGone(f);
@@ -584,12 +603,19 @@ pub const BodyReader = struct {
         if (r.live() == null) return r.locate(max);
         while (r.frag < r.chain.fragments.len) {
             const f = r.chain.fragments[r.frag];
+            if (f.offset == null) {
+                // A later fragment the chain found gone (`Chain.cutAt`;
+                // its `data_len` is 0, so before the test below): ATS's
+                // read probes for it when reading reaches it, and fails
+                // there (`openReadReadDone`).
+                if (f.index > 0 and r.pos >= f.body_start) r.truncatedIfGone(f);
+                return error.Incomplete;
+            }
             if (r.pos >= f.body_start + f.data_len) {
                 r.frag += 1;
                 continue;
             }
             if (f.in_head) return r.locate(max);
-            _ = f.offset orelse return error.Incomplete;
             if (r.pos < f.body_start) return error.Incomplete; // a gap
             if (r.doc_index != f.index) {
                 if (f.index == 0) try r.load(f, .earliest) else try r.loadLater(f);
@@ -665,4 +691,26 @@ test "byte ranges resolve as RFC 9110 says" {
     try t.expectError(error.BadRange, RangeSpec.parse("1-2,5-6"));
     try t.expectError(error.BadRange, RangeSpec.parse("x-"));
     try t.expectError(error.BadRange, RangeSpec.parse("-"));
+}
+
+test "a chain is cut short only at a later fragment, its only fault" {
+    const t = std.testing;
+    const k: CacheKey = undefined;
+    const frags = [_]Fragment{
+        .{ .index = 0, .key = k, .body_start = 0, .offset = 4096, .data_len = 100 },
+        .{ .index = 1, .key = k, .body_start = 100 },
+    };
+    var c: Chain = .{ .alternate = 0, .object_size = 300, .range = .{ .start = 0, .end = 300 }, .fragments = &frags, .covered = 100, .complete = false, .problems = &.{"fragment 1 is missing"}, .earliest = frags[0], .read_fails_at = 1 };
+    try t.expectEqual(@as(?u64, 100), c.cutAt());
+    // A range starting past the fragment's start: nothing before it sent.
+    c.range.start = 150;
+    try t.expectEqual(@as(?u64, 150), c.cutAt());
+    c.range.start = 0;
+    // Another fault too: not answered.
+    c.problems = &.{ "fragment 1 names another object", "fragment 1 is missing" };
+    try t.expectEqual(@as(?u64, null), c.cutAt());
+    // The earliest fragment missing: ATS does not answer from the cache.
+    c.problems = &.{"fragment 0 is missing"};
+    c.read_fails_at = null;
+    try t.expectEqual(@as(?u64, null), c.cutAt());
 }

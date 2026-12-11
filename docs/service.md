@@ -131,10 +131,11 @@ less hop-by-hop fields and Content-Length (set from the body), plus:
 
 | field | |
 |---|---|
-| `X-Cyclone-Cache` | `hit`; or why there is no body: `miss`, `no-match` (no alternate fits the request; ATS would go to the origin), `no-such-alternate`, `incomplete` (a fragment is missing, or the alternate is one ATS refuses), `busy` (with `--writable`: the object is being stored and has no fragment yet; ATS would go to the origin), `error` |
+| `X-Cyclone-Cache` | `hit`; or why there is no body: `miss`, `no-match` (no alternate fits the request; ATS would go to the origin), `no-such-alternate`, `incomplete` (a fragment ATS reads before it answers is missing, the earliest one, or the alternate is one ATS refuses), `busy` (with `--writable`: the object is being stored and has no fragment yet; ATS would go to the origin), `error` |
 | `X-Cyclone-Key` | the key |
 | `X-Cyclone-Alternate` | the alternate read |
 | `X-Cyclone-Dropped` | with `--writable`: the alternates this read dropped from the vector, by the index each had then (see below) |
+| `X-Cyclone-Cut` | the body offset where the body stops, a later fragment being missing or corrupt: the connection is closed there, as ATS closes it (see below) |
 | `X-Cyclone-Writer` | `following`: the body is read as a store under way writes it (see "Reads while storing") |
 
 With `--writable`, a `body` read that chooses its alternate (no `alt`)
@@ -148,8 +149,7 @@ the read before it looks at the range). Such a read also removes the
 entries ATS's read removes (docs/format.md, "Entries a read removes"): a
 head or earliest fragment whose Doc is corrupt, met before the hit, and,
 for a GET that reads the body, the earliest fragment's entry when a
-later fragment is missing or corrupt (the answer is then 404
-"incomplete", where ATS sends the body cut short); each logged as
+later fragment is missing or corrupt, when reading reaches it; each logged as
 ATS warns. Nothing is dropped while the URL is being stored (ATS's
 `open_write` fails; the read just misses), and `object` reads, and reads
 with `alt`, never write.
@@ -251,11 +251,19 @@ body. A Range is then honoured only on a stored 200, and only when
 `If-Range` is valid: a strong ETag match, or exactly the Last-Modified date
 (`validate_ifrange_header_if_any`); otherwise the whole body is sent. As
 elsewhere, only the first field of each name counts, and dates parse as
-ATS's `mime_parse_date` does. An object whose fragments are not all there
-gets 404 (`incomplete`) whatever the conditions.
+ATS's `mime_parse_date` does. An object whose earliest fragment is not
+there gets 404 (`incomplete`) whatever the conditions; one missing only a
+later fragment is answered as a hit, 304 and 412 included.
 
-The fragment chain is followed and checked before the header is sent, so an
-incomplete object is answered with 404 rather than a short body. The body is
+The fragment chain is followed and checked before the header is sent. When
+the earliest fragment is missing, or the chain is wrong otherwise, the
+answer is 404 (`incomplete`), as ATS, which reads the earliest fragment
+before it answers, does not answer from the cache. When only a later
+fragment is missing or corrupt, ATS finds it only when its body read
+reaches it: it answers as a hit, sends the body up to that fragment and
+closes the connection (`openReadReadDone`, `tunnel_handler_cache_read`).
+cyclone-d does the same, the offset given in `X-Cyclone-Cut`; a HEAD, a
+304, or a range that ends before the fragment is answered whole. The body is
 then pulled fragment by fragment into the connection's buffer
 (`object.BodyReader`); each fragment's Doc is checked again when reading
 reaches it, and if it no longer matches, the connection is closed mid-body.

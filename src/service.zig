@@ -548,18 +548,14 @@ pub const Service = struct {
             fields[2] = .{ .name = "X-Cyclone-Cache", .value = "hit" };
             return .{ .status = 416, .fields = fields, .body = .{ .bytes = try stringify(arena, .{ .@"error" = res.report.error_message.? }) } };
         }
-        // What ATS could not read, it would not answer from the cache. With
-        // a store, a GET whose body read fails at a later fragment removes
-        // the earliest fragment's entry, as ATS's does (`openReadReadDone`).
-        if (!res.chain.?.complete) {
-            const c = res.chain.?;
-            if (svc.store) |st| if (req.alt == null and !req.head_method and code == 200 and c.read_fails_at != null) if (c.earliest) |e| {
-                const entry: cache_mod.Candidate = .{ .index = 0, .dir = e.dir.?, .offset = e.offset.?, .valid = true, .mark = e.mark, .agg_valid = true };
-                _ = st.removeForRead(res.head.?.stripe, e.key, &.{entry}, .truncated) catch |err|
-                    std.debug.print("cyclone-d: {s}: removing the earliest fragment's entry failed: {s}\n", .{ req.target, @errorName(err) });
-            };
+        // What ATS could not open, it would not answer from the cache. A
+        // later fragment missing or corrupt it finds only when its body
+        // read reaches it: the answer is a hit, cut short there
+        // (`Chain.cutAt`), and with a store the reader then removes the
+        // earliest fragment's entry, as ATS's does (`openReadReadDone`).
+        // A HEAD, a 304 or a 412 reads no body, and removes nothing.
+        if (!res.chain.?.complete and res.chain.?.cutAt() == null)
             return jsonErrorCache(arena, 404, "incomplete", &res.report);
-        }
         // ATS answers these from a cache read too, opened (the earliest
         // fragment read) and closed: with hit evacuation, the object counts.
         if (code == 304 or code == 412) svc.touch(res);
@@ -815,7 +811,8 @@ fn bodyResponse(arena: std.mem.Allocator, cache: *Cache, res: *report.ObjectResu
     const r = &res.report;
     const head = &res.head.?;
     const c = res.chain.?;
-    if (!c.complete) return jsonErrorCache(arena, 404, "incomplete", r);
+    const cut = c.cutAt();
+    if (!c.complete and cut == null) return jsonErrorCache(arena, 404, "incomplete", r);
 
     var fields: std.ArrayList(Field) = .empty;
     var status: u16 = 200;
@@ -841,6 +838,7 @@ fn bodyResponse(arena: std.mem.Allocator, cache: *Cache, res: *report.ObjectResu
     try fields.append(arena, .{ .name = "X-Cyclone-Cache", .value = "hit" });
     try fields.append(arena, .{ .name = "X-Cyclone-Key", .value = r.key });
     if (c.alternate) |i| try fields.append(arena, .{ .name = "X-Cyclone-Alternate", .value = try std.fmt.allocPrint(arena, "{d}", .{i}) });
+    if (!c.complete) if (cut) |at| try fields.append(arena, .{ .name = "X-Cyclone-Cut", .value = try std.fmt.allocPrint(arena, "{d}", .{at}) });
 
     const reader = try arena.create(object.BodyReader);
     reader.* = .init(cache, head, c);

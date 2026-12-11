@@ -34,7 +34,8 @@ const usage =
     \\the alternate is chosen as ATS would for the request's own header fields.
     \\With --writable, a body read so chosen whose alternate has lost its first
     \\data fragment drops it from the object's vector, as ATS's read does, and
-    \\chooses again (X-Cyclone-Dropped).
+    \\chooses again (X-Cyclone-Dropped). A body whose later fragment is missing
+    \\is sent up to it, then the connection closed, as ATS does (X-Cyclone-Cut).
     \\
     \\options:
     \\

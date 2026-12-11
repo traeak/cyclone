@@ -447,7 +447,10 @@ fn send(arena: std.mem.Allocator, request: *std.http.Server.Request, resp: servi
                 var sent: u64 = 0;
                 while (true) {
                     const dest = try bw.writer.writableSliceGreedy(1);
-                    const n = try body.read(dest);
+                    const n = body.read(dest) catch |err| {
+                        sendBuffered(&bw);
+                        return err;
+                    };
                     if (n == 0) break;
                     bw.writer.advance(n);
                     sent += n;
@@ -461,13 +464,24 @@ fn send(arena: std.mem.Allocator, request: *std.http.Server.Request, resp: servi
 
 const have_sendfile = builtin.os.tag == .linux;
 
+/// A body whose read failed (a fragment gone, `Chain.cutAt`): the bytes
+/// read before are sent, as ATS sends what it read before its cache read
+/// failed, and the caller then closes the connection.
+fn sendBuffered(bw: *std.http.BodyWriter) void {
+    bw.writer.flush() catch return;
+    bw.http_protocol_output.flush() catch {};
+}
+
 /// Sends a body by where its bytes are: those in memory through the body
 /// writer, those on a span by `sendfile`, page cache to socket, never
 /// copied into this process.
 fn sendExtents(bw: *std.http.BodyWriter, body: service.Source, socket: net.Socket.Handle) !void {
     const linux = std.os.linux;
     var sent: u64 = 0;
-    while (try body.next(std.math.maxInt(u64))) |e| switch (e) {
+    while (body.next(std.math.maxInt(u64)) catch |err| {
+        sendBuffered(bw);
+        return err;
+    }) |e| switch (e) {
         .memory => |b| {
             try bw.writer.writeAll(b);
             sent += b.len;

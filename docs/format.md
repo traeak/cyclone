@@ -1312,9 +1312,12 @@ ATS asserts on a wrong magic in `handleReadDone` before any of this.
 The head and earliest removals change nothing that is served: cyclone's
 probe goes on past such a Doc as ATS's does after removing it. The later
 fragment's applies to a GET whose answer reads the body (200 or 206),
-not a HEAD or a 304: ATS reads no body for those. ATS sends the body up
-to the failing fragment and cuts the connection; cyclone-d answers 404
-"incomplete", as before. Every read (cyc-doc and the tools too) now
+not a HEAD or a 304: ATS reads no body for those, and removes it when its
+read reaches the fragment, not before. ATS answers such a read as a hit
+(it opened the read: the head and the earliest fragment), sends the body
+up to the failing fragment and closes the connection; so does cyclone-d,
+with or without `--writable` (`Chain.cutAt`; the entry removed only with
+it, through `BodyReader.on_truncated`). Every read (cyc-doc and the tools too) now
 stops at a later fragment whose first valid candidate is corrupt, where
 it went on to a later candidate before, as ATS's read does.
 
@@ -1327,7 +1330,13 @@ an unsatisfiable range with the earliest fragment lost, a range inside
 the damaged fragment (the earliest's entry removed) and one before it
 (nothing removed), and a later fragment changed while cyclone-d's read is
 paused before reaching it (the body cut short there, as ATS's is, and the
-same entries removed). With a Release ATS (`ATS_RELEASE`), a head's and a
+same entries removed). The answers are compared too: the status, and for
+a hit the body bytes that arrived before the connection closed (2097008
+of 3272797 when fragment 2 fails, then the connection closed, with
+Content-Length 3272797; a 206 for the range inside it with no bytes; the
+200 of the HEADs), the same from cyclone-d without `--writable`; and a
+304 and a 412 for conditional GETs of the damaged object, nothing
+removed. With a Release ATS (`ATS_RELEASE`), a head's and a
 later fragment's magic wrong, too. After ATS's
 read and cyclone-d's, the directory copies they write are equal (free
 list head and every entry); each differs from the one cyclone-d writes
