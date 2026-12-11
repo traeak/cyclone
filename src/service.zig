@@ -26,6 +26,7 @@ const Stripe = @import("stripe.zig").Stripe;
 const hash = @import("hash.zig");
 const conditional = @import("conditional.zig");
 const store_mod = @import("store.zig");
+const follow = @import("follow.zig");
 
 pub const Op = enum {
     /// The cache key of a cache-key URL.
@@ -120,6 +121,20 @@ pub const Source = struct {
             }
         };
         return .{ .ptr = r, .readFn = body_fns.read, .len = r.remaining(), .extentFn = if (extents) body_fns.next else null, .closeFn = body_fns.close };
+    }
+
+    fn ofFollow(r: *follow.Reader) Source {
+        const fns = struct {
+            fn read(ptr: *anyopaque, dest: []u8) anyerror!usize {
+                const fr: *follow.Reader = @ptrCast(@alignCast(ptr));
+                return fr.read(dest);
+            }
+            fn close(ptr: *anyopaque) void {
+                const fr: *follow.Reader = @ptrCast(@alignCast(ptr));
+                fr.close();
+            }
+        };
+        return .{ .ptr = r, .readFn = fns.read, .len = r.range.len(), .closeFn = fns.close };
     }
 };
 
@@ -391,6 +406,21 @@ pub const Service = struct {
         var range: ?object.RangeSpec = null;
         if (first(req.fields, "Range")) |text| range = object.RangeSpec.parse(text) catch null;
 
+        // A store of the URL under way (`openReadFromWriter`).
+        if (svc.store) |st| if (req.alt == null) {
+            const q = svc.query(req, range);
+            switch (try st.readFromWriter(arena, key.*, req.fields, q.select_config, q.now)) {
+                .none => {},
+                .busy => {
+                    const fields = try arena.alloc(Field, 2);
+                    fields[0] = json_type[0];
+                    fields[1] = .{ .name = "X-Cyclone-Cache", .value = "busy" };
+                    return .{ .status = 404, .fields = fields, .body = .{ .bytes = try stringify(arena, .{ .@"error" = "the object is being stored and has no fragment written yet (ATS's ECACHE_DOC_BUSY)" }) } };
+                },
+                .follow => |f| return svc.fromWriter(arena, req, key, range, f),
+            }
+        };
+
         const res = try arena.create(report.ObjectResult);
         res.* = try report.readObject(arena, svc.cache, key, req.target, svc.query(req, range));
         const dropped = try svc.rewriteVector(arena, req, key, range, res);
@@ -470,15 +500,66 @@ pub const Service = struct {
         // fragment read) and closed: with hit evacuation, the object counts.
         if (code == 304 or code == 412) svc.touch(res);
         switch (code) {
-            304 => return notModified(arena, svc.cache.io, res, stored.fields),
-            412 => {
-                const fields = try arena.alloc(Field, 2);
-                fields[0] = json_type[0];
-                fields[1] = .{ .name = "X-Cyclone-Cache", .value = "hit" };
-                return .{ .status = 412, .fields = fields, .body = .{ .bytes = try stringify(arena, .{ .@"error" = "a precondition (If-Match or If-Unmodified-Since) failed against the cached response" }) } };
-            },
+            304 => return notModified(arena, svc.cache.io, res.report.key, res.report.selected, stored.fields),
+            412 => return preconditionFailed(arena),
             else => return bodyResponse(arena, svc.cache, res, ranged, svc.store == null),
         }
+    }
+
+    /// An answer from a store under way, as ATS answers from a read from a
+    /// writer: its alternate's response, the conditionals and a range
+    /// evaluated on it, the body read as the store writes it.
+    fn fromWriter(svc: *Service, arena: std.mem.Allocator, req: Request, key: *const CacheKey, range: ?object.RangeSpec, f: store_mod.Follow) !Response {
+        const key_text = try std.fmt.allocPrint(arena, "{f}", .{key.*});
+        const status: u16 = @intCast(@max(0, f.status));
+        const code = conditional.evaluate(req.fields, f.fields, status, f.received);
+        const ranged = range != null and code == 200 and conditional.ifRangeValid(req.fields, f.fields);
+        switch (code) {
+            304 => return notModified(arena, svc.cache.io, key_text, null, f.fields),
+            412 => return preconditionFailed(arena),
+            else => {},
+        }
+        var br: object.ByteRange = .{ .start = 0, .end = f.body_len };
+        if (ranged) br = range.?.resolve(f.body_len) orelse {
+            const fields = try arena.alloc(Field, 3);
+            fields[0] = .{ .name = "Content-Range", .value = try std.fmt.allocPrint(arena, "bytes */{d}", .{f.body_len}) };
+            fields[1] = json_type[0];
+            fields[2] = .{ .name = "X-Cyclone-Cache", .value = "hit" };
+            return .{ .status = 416, .fields = fields, .body = .{ .bytes = try stringify(arena, .{ .@"error" = "the range is past the end of the body" }) } };
+        };
+        var fields: std.ArrayList(Field) = .empty;
+        var out_status = status;
+        var reason: ?[]const u8 = f.reason;
+        for (f.fields) |x| {
+            const skip = for (not_copied) |n| {
+                if (std.ascii.eqlIgnoreCase(x.name, n)) break true;
+            } else false;
+            if (!skip) try fields.append(arena, x);
+        }
+        if (ranged) {
+            out_status = 206;
+            reason = "Partial Content";
+            try fields.append(arena, .{ .name = "Content-Range", .value = try std.fmt.allocPrint(arena, "bytes {d}-{d}/{d}", .{ br.start, br.end - 1, f.body_len }) });
+        }
+        try fields.append(arena, .{ .name = "X-Cyclone-Cache", .value = "hit" });
+        try fields.append(arena, .{ .name = "X-Cyclone-Key", .value = key_text });
+        try fields.append(arena, .{ .name = "X-Cyclone-Writer", .value = "following" });
+        const reader = try arena.create(follow.Reader);
+        reader.* = .init(svc.cache, f.stripe, f.hook, key.*, f.owner, f.earliest, f.body_len, br);
+        reader.open() catch |err| {
+            reader.close();
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    std.debug.print("cyclone-d: {s}: the read from the store under way failed: {s}\n", .{ req.target, @errorName(err) });
+                    const ef = try arena.alloc(Field, 2);
+                    ef[0] = json_type[0];
+                    ef[1] = .{ .name = "X-Cyclone-Cache", .value = "miss" };
+                    return .{ .status = 404, .fields = ef, .body = .{ .bytes = try stringify(arena, .{ .@"error" = "the store being read ended without its first fragment" }) } };
+                },
+            }
+        };
+        return .{ .status = out_status, .reason = reason, .fields = fields.items, .body = .{ .stream = .ofFollow(reader) } };
     }
 
     /// With a store and hit evacuation, a read opened and closed: what ATS's
@@ -618,7 +699,14 @@ fn storedResponse(head: *const object.Head, alt: ?usize) Stored {
 
 /// A 304 as ATS builds it: a new Date, and the stored ETag,
 /// Content-Location, Expires, Cache-Control and Vary (duplicates joined).
-fn notModified(arena: std.mem.Allocator, io: Io, res: *report.ObjectResult, stored: []const Field) !Response {
+fn preconditionFailed(arena: std.mem.Allocator) !Response {
+    const fields = try arena.alloc(Field, 2);
+    fields[0] = json_type[0];
+    fields[1] = .{ .name = "X-Cyclone-Cache", .value = "hit" };
+    return .{ .status = 412, .fields = fields, .body = .{ .bytes = try stringify(arena, .{ .@"error" = "a precondition (If-Match or If-Unmodified-Since) failed against the cached response" }) } };
+}
+
+fn notModified(arena: std.mem.Allocator, io: Io, key: []const u8, alt: ?usize, stored: []const Field) !Response {
     var fields: std.ArrayList(Field) = .empty;
     const date = try arena.create([29]u8);
     try fields.append(arena, .{ .name = "Date", .value = conditional.formatDate(date, Io.Clock.real.now(io).toSeconds()) });
@@ -633,8 +721,8 @@ fn notModified(arena: std.mem.Allocator, io: Io, res: *report.ObjectResult, stor
         if (found) try fields.append(arena, .{ .name = name, .value = value.items });
     }
     try fields.append(arena, .{ .name = "X-Cyclone-Cache", .value = "hit" });
-    try fields.append(arena, .{ .name = "X-Cyclone-Key", .value = res.report.key });
-    if (res.report.selected) |i| try fields.append(arena, .{ .name = "X-Cyclone-Alternate", .value = try std.fmt.allocPrint(arena, "{d}", .{i}) });
+    try fields.append(arena, .{ .name = "X-Cyclone-Key", .value = key });
+    if (alt) |i| try fields.append(arena, .{ .name = "X-Cyclone-Alternate", .value = try std.fmt.allocPrint(arena, "{d}", .{i}) });
     return .{ .status = 304, .reason = "Not Modified", .fields = fields.items };
 }
 

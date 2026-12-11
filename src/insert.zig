@@ -226,6 +226,10 @@ pub const Plan = struct {
     /// For an alternate delete (`planAltDelete`) that leaves no
     /// alternates: the head entry to remove, with nothing written.
     remove_head: ?dir_fmt.Dir = null,
+    /// For a store into an object cached already: its alternates as the
+    /// store found them (ATS's `od->vector`, which readers choose from
+    /// with the writer's alternate, `openReadChooseWriter`).
+    existing: []const http.Alternate = &.{},
 };
 
 /// The records.yaml settings an update of a cached object depends on.
@@ -397,7 +401,9 @@ pub fn planStoreBody(arena: std.mem.Allocator, cache: *Cache, s: *Stripe, probe:
     const existing = (try existingFor(arena, cache, s, probe)) orelse return planBody(arena, first_key, earliest_key, alt, body, opts);
     const request: []const http.Field = if (alt.request) |r| r.fields else &.{};
     const chosen = try select.select(arena, so.select, request, existing.alternates, so.now);
-    return planUpdateBody(arena, first_key, earliest_key, alt, body, opts, existing, chosen.index, so.update);
+    var p = try planUpdateBody(arena, first_key, earliest_key, alt, body, opts, existing, chosen.index, so.update);
+    p.existing = existing.alternates;
+    return p;
 }
 
 /// The head Doc for new headers of an alternate cached already (`alt`: its
@@ -1231,6 +1237,13 @@ pub const Writer = struct {
     /// Forgets the entries of `owner`'s Docs still in the buffer: they are
     /// written with it, but filed under nothing (a store cut short, whose
     /// Docs share the buffer with other stores'). Returns how many.
+    /// Whether the buffer holds a Doc of the store tagged `owner`.
+    pub fn holds(self: *const Writer, w: *const StripeWrite, owner: u64) bool {
+        _ = self;
+        for (w.pending.items) |p| if (p.owner == owner) return true;
+        return false;
+    }
+
     pub fn dropOwned(self: *Writer, w: *StripeWrite, owner: u64) usize {
         _ = self;
         var n: usize = 0;

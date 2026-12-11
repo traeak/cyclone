@@ -786,4 +786,20 @@ else
   echo "skip  readers' objects evacuated (needs ATS_PREFIX and $wfix)"
 fi
 
+# 26. Reads while an object is being stored (check-rww.sh): ATS's read
+#     while writer, a second GET following the writer once it has a
+#     fragment, giving up before (ECACHE_DOC_BUSY), cut short when the
+#     writer is, ranges from the writer; cyclone-d --writable the same,
+#     404 busy where ATS goes to the origin, for new objects and for
+#     cached ones stored again; ATS on its copy serving the stores, the
+#     offsets as with no read; --read-while-writer 0 as ATS's 0. Needs ATS
+#     and the wrapped fixture.
+if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
+  out=$("$(dirname "$0")/check-rww.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  check "reads while an object is stored, as ATS reads from a writer" "0 problems" "$(echo "$out" | tail -1)"
+else
+  echo "skip  reads while an object is stored (needs ATS_PREFIX and $wfix)"
+fi
+
 exit $fail

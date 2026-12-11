@@ -58,7 +58,10 @@
 //!   into a buffer of the store's own and added to the stripe's; a source
 //!   that fails drops that store alone (`dropStore`).
 //!
-//! One store per URL key at a time (`Owned.writing`, ATS's `OpenDir`).
+//! One store per URL key at a time (`Owned.writing`, ATS's `OpenDir`). A
+//! read of a URL being stored follows the store once it has a fragment
+//! (`readFromWriter`, `follow.zig`; ATS's read while writer), the
+//! stripe's buffer written early if the fragment it needs is there.
 
 const std = @import("std");
 const Io = std.Io;
@@ -86,6 +89,13 @@ pub const Options = struct {
     /// `hit_evacuate_size_limit` (evacuate.zig).
     hit_evacuate_percent: u32 = 0,
     hit_evacuate_size_limit: u64 = 0,
+    /// `proxy.config.cache.enable_read_while_writer` (1 or 0; 2, which
+    /// differs only for an origin, is not taken),
+    /// `read_while_writer.max_retries` and `read_while_writer_retry.delay`
+    /// (milliseconds).
+    read_while_writer: bool = true,
+    read_while_writer_max_retries: u32 = 10,
+    read_while_writer_delay_ms: u32 = 50,
 };
 
 /// One stripe the store writes.
@@ -108,9 +118,13 @@ const Owned = struct {
     store: *Store = undefined,
     /// A sync is flushing the buffer: `before_write` does not sync.
     syncing: bool = false,
-    /// The URL keys being written (ATS's `OpenDir`), under `lock`: a
-    /// second store of one is refused, and a delete marks it.
+    /// The URL keys being written (ATS's `OpenDir`): a second store of one
+    /// is refused, a delete marks it, a read follows it. Changed (and
+    /// `Writing.added`) under both `lock` and `writers_lock`, read under
+    /// either: a read looks for a store of its URL under `writers_lock`
+    /// alone, so it never waits for a buffer being written.
     writing: std.AutoHashMapUnmanaged([16]u8, *Writing) = .empty,
+    writers_lock: Io.Mutex = .init,
     /// The next streamed store's tag for its Docs in the buffer.
     next_owner: u64 = 1,
     /// Held by a streamed store from start to end with the fault
@@ -176,6 +190,44 @@ const Writing = struct {
     /// Removed while written (`dont_update_directory`): the head is not
     /// filed.
     deleted: bool = false,
+    /// The store's tag for its Docs (`Piece.owner`); a later store of the
+    /// same URL has another, and is not the writer a read follows.
+    owner: u64 = 0,
+    /// The alternates a read chooses from while this store goes on
+    /// (`openReadChooseWriter`: the vector the store found, with its own
+    /// alternate where it goes), and which is its own.
+    vector: []const http.Alternate = &.{},
+    index: usize = 0,
+    earliest: CacheKey = undefined,
+    body_len: u64 = 0,
+    /// Data fragments added to the stripe's buffer (ATS's
+    /// `write_vc->fragment`).
+    added: u32 = 0,
+};
+
+/// What a read finds of a store of its URL under way (`openReadFromWriter`).
+pub const WriterRead = union(enum) {
+    /// None, or one whose alternate the read does not choose: a read as
+    /// any other.
+    none,
+    /// One that has not added a fragment in time, or read while writer
+    /// off: ATS's `ECACHE_DOC_BUSY`.
+    busy,
+    follow: Follow,
+};
+
+/// A store a read follows: its alternate's response (copied), its keys
+/// and length, and the hook to wait for its fragments.
+pub const Follow = struct {
+    stripe: *Stripe,
+    owner: u64,
+    earliest: CacheKey,
+    body_len: u64,
+    status: i16,
+    reason: []const u8,
+    fields: []const http.Field,
+    received: i64,
+    hook: @import("follow.zig").Hook,
 };
 
 fn keyId(k: CacheKey) [16]u8 {
@@ -589,13 +641,21 @@ pub const Store = struct {
             o.writer.forget(s);
             defer o.writer.forget(s);
             try o.writer.reserve(s, &o.live.dir, plan.pieces);
-            try o.writing.put(self.gpa, keyId(key), &writing);
             owner = o.next_owner;
             o.next_owner += 1;
+            writing.owner = owner;
+            writing.earliest = earliest;
+            writing.body_len = body_len;
+            writing.vector, writing.index = try readerVector(arena, plan);
+            o.writers_lock.lockUncancelable(self.io);
+            defer o.writers_lock.unlock(self.io);
+            try o.writing.put(self.gpa, keyId(key), &writing);
         }
         defer {
             self.lockStripe(o);
+            o.writers_lock.lockUncancelable(self.io);
             _ = o.writing.remove(keyId(key));
+            o.writers_lock.unlock(self.io);
             self.unlockStripe(o);
         }
 
@@ -620,7 +680,7 @@ pub const Store = struct {
             piece.stream_len = 0;
             piece.owner = owner;
             if (i == 0) piece.filed = &earliest_dir;
-            if (self.append(o, piece) catch |err| {
+            if (self.append(o, piece, &writing) catch |err| {
                 self.dropStore(o, owner, earliest, &earliest_dir);
                 return err;
             }) synced_first = true;
@@ -674,10 +734,129 @@ pub const Store = struct {
     /// stripe's lock: checked against where the stripe is now (a pinned
     /// object in the way, the run since the last sync, synced first if a
     /// lap would pass), then added. Returns whether it synced first.
-    fn append(self: *Store, o: *Owned, piece: insert.Piece) !bool {
+    fn append(self: *Store, o: *Owned, piece: insert.Piece, writing: *Writing) !bool {
         self.lockStripe(o);
         defer self.unlockStripe(o);
-        return self.appendLocked(o, piece);
+        const synced = try self.appendLocked(o, piece);
+        o.writers_lock.lockUncancelable(self.io);
+        writing.added += 1;
+        o.writers_lock.unlock(self.io);
+        return synced;
+    }
+
+    /// The alternates a read chooses from while a store goes on
+    /// (`openReadChooseWriter`): the vector it found, with its alternate
+    /// over the one it replaces (`f.update`) or after the others; and the
+    /// index of its own.
+    fn readerVector(arena: std.mem.Allocator, plan: insert.Plan) !struct { []const http.Alternate, usize } {
+        const replaced: ?usize = if (plan.update) |u| u.replaced else null;
+        if (replaced) |r| if (r < plan.existing.len) {
+            const v = try arena.dupe(http.Alternate, plan.existing);
+            v[r] = plan.alternate;
+            return .{ v, r };
+        };
+        const v = try arena.alloc(http.Alternate, plan.existing.len + 1);
+        @memcpy(v[0..plan.existing.len], plan.existing);
+        v[plan.existing.len] = plan.alternate;
+        return .{ v, plan.existing.len };
+    }
+
+    /// `openReadFromWriter` for a read of `key` choosing with `request`: a
+    /// store of it under way, its alternate chosen, is followed once it
+    /// has added a fragment, waited for until then (`max_retries` times,
+    /// `VC_SCHED_WRITER_RETRY`: the delay, doubled after the second), and
+    /// busy after. A store that ends meanwhile, or one whose alternate is
+    /// not chosen, leaves an ordinary read. Under `writers_lock` alone: a
+    /// fragment the read then needs from the buffer is written by
+    /// `followWait`.
+    pub fn readFromWriter(self: *Store, arena: std.mem.Allocator, key: CacheKey, request: []const http.Field, sel: @import("select.zig").Config, now: i64) !WriterRead {
+        const ref = self.cache.home(&key);
+        const s = self.cache.stripe(ref.span_index, ref.block_index) catch return .none;
+        const o = self.owned.get(s) orelse return .none;
+        var owner: ?u64 = null;
+        var retry: u32 = 0;
+        while (true) {
+            found: {
+                o.writers_lock.lockUncancelable(self.io);
+                defer o.writers_lock.unlock(self.io);
+                const w = o.writing.get(keyId(key)) orelse return .none;
+                if (owner) |x| {
+                    // `writer_done`: not the store first found.
+                    if (w.owner != x) return .none;
+                } else {
+                    if (!self.opts.read_while_writer) return .busy;
+                    const fields = try @import("select.zig").normalizeAcceptEncoding(arena, request, sel.normalize_ae);
+                    const chosen = try @import("select.zig").select(arena, sel, fields, w.vector, now);
+                    if (chosen.index != w.index) return .none;
+                    owner = w.owner;
+                }
+                if (w.added == 0) break :found;
+                const a = w.vector[w.index];
+                const resp = a.response;
+                const fields: []http.Field = if (resp) |h| try arena.alloc(http.Field, h.fields.len) else &.{};
+                if (resp) |h| for (h.fields, fields) |f, *d| {
+                    d.* = .{ .name = try arena.dupe(u8, f.name), .value = try arena.dupe(u8, f.value) };
+                };
+                return .{ .follow = .{
+                    .stripe = s,
+                    .owner = w.owner,
+                    .earliest = w.earliest,
+                    .body_len = w.body_len,
+                    .status = if (resp) |h| h.status else 200,
+                    .reason = if (resp) |h| try arena.dupe(u8, h.reason) else "",
+                    .fields = fields,
+                    .received = a.response_received_time,
+                    .hook = .{ .ctx = self, .wait = followWait },
+                } };
+            }
+            if (retry >= self.opts.read_while_writer_max_retries) return .busy;
+            retry += 1;
+            self.writerRetry(retry);
+        }
+    }
+
+    /// `VC_SCHED_WRITER_RETRY`: the delay, twice it from the third retry.
+    fn writerRetry(self: *Store, retry: u32) void {
+        const ms: i64 = @as(i64, self.opts.read_while_writer_delay_ms) * @as(i64, if (retry > 2) 2 else 1);
+        self.io.sleep(.fromMilliseconds(ms), .awake) catch {};
+    }
+
+    /// The stripe's buffer written now, its entries filed, if it holds
+    /// Docs of the store `owner`, for a read of one of them: ATS reads
+    /// them from its buffer (`load_from_aggregation_buffer`), cyclone from
+    /// the span. Takes the stripe's `lock`.
+    fn writeBufferFor(self: *Store, o: *Owned, owner: u64) !void {
+        self.lockStripe(o);
+        defer self.unlockStripe(o);
+        const w = o.writer.stripes.get(o.stripe) orelse return;
+        if (!o.writer.holds(w, owner)) return;
+        o.writer.flush(w) catch |err| {
+            o.fail(self.io, err);
+            return err;
+        };
+    }
+
+    /// `follow.Hook.wait`: fragment `index` of store `owner` not found.
+    /// While the store is on it, waited for (`openReadMain` retries every
+    /// `delay`, `writer_lock_retry` reset at each); once added, its buffer
+    /// written; once the store is over, gone.
+    fn followWait(ctx: *anyopaque, s: *Stripe, key: CacheKey, owner: u64, index: u32) @import("follow.zig").Wait {
+        const self: *Store = @ptrCast(@alignCast(ctx));
+        const o = self.owned.get(s) orelse return .gone;
+        const added = blk: {
+            o.writers_lock.lockUncancelable(self.io);
+            defer o.writers_lock.unlock(self.io);
+            const w = o.writing.get(keyId(key)) orelse return .gone;
+            if (w.owner != owner) return .gone;
+            break :blk w.added > index;
+        };
+        if (o.failure(self.io) != null) return .gone;
+        if (added) {
+            self.writeBufferFor(o, owner) catch return .gone;
+            return .ready;
+        }
+        self.writerRetry(1);
+        return .retry;
     }
 
     fn appendLocked(self: *Store, o: *Owned, piece: insert.Piece) !bool {

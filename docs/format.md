@@ -569,7 +569,14 @@ What ATS writes for an HTTP object, checked against the fixture's objects
   `write_pos`; so the last write must stay under `RECOVERY_SIZE`, which
   `AGG_SIZE` guarantees. Docs written past `write_pos` without moving it are
   cleared by that recovery, which is also what happens to a `cyc-insert` cut
-  short before its directory is written.
+  short before its directory is written. A buffer is written when the
+  next Doc would not fit; `cyclone-d --writable` also writes it early for
+  a read following a store under way, which needs a fragment in it (ATS
+  reads it from the buffer instead, `load_from_aggregation_buffer`;
+  docs/service.md, "Reads while storing"): for a store that completes,
+  the same bytes at the same offsets, in more writes; a store cut off
+  after that leaves on the span the Docs a full buffer would have
+  dropped.
 - **Overwriting.** On a stripe that has wrapped, the space after
   `write_pos` holds the previous lap's oldest objects. ATS writes over
   them without touching their entries: once `agg_pos` passes an entry of

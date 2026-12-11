@@ -29,6 +29,9 @@ It takes the same span options as the tools (`--span`, `--seed`, `--skip`,
 | `--permit-pinning 0\|1` | with `--writable`, `proxy.config.cache.permit.pinning` of the ATS that runs on the cache: with 1, pinned objects (cache.config `pin-in-cache`) in the space a store overwrites are evacuated ahead of it, as ATS evacuates them; with 0, written over, as ATS's are; not given, a store that would reach one is refused (409). See docs/format.md, "Evacuating pinned objects" |
 | `--hit-evacuate-percent N` | with `--writable`, `proxy.config.cache.hit_evacuate_percent` (default 0): a read of an object whose body starts within N% of the stripe ahead of the write position has the object evacuated ahead of the writes when it ends, as ATS's hit evacuation does |
 | `--hit-evacuate-size-limit BYTES` | with `--writable`, `proxy.config.cache.hit_evacuate_size_limit` (default 0: none): larger objects are not hit-evacuated |
+| `--read-while-writer 0\|1` | with `--writable`, `proxy.config.cache.enable_read_while_writer` (default 1): a `GET` of an object being stored follows the store (see "Reads while storing"); with 0, it is 404 `busy` |
+| `--read-while-writer-retries N` | `proxy.config.cache.read_while_writer.max_retries` (default 10): how many times a read waits for a store's first fragment before it is 404 `busy` |
+| `--read-while-writer-delay MS` | `proxy.config.cache.read_while_writer_retry.delay` (default 50): the wait, doubled from the third |
 | `--max-alts N` | with `--writable`, `proxy.config.cache.limits.http.max_alts` (default 5): alternates a URL keeps before the oldest is evicted |
 | `--alt-rewrite-max-size BYTES` | with `--writable`, `proxy.config.cache.alt_rewrite_max_size` (default 4096) |
 | `--sync-interval S` | with `--writable`, write the directories changed every S seconds, as ATS's `proxy.config.cache.dir.sync_frequency` (default 60; 0: only on stopping, or when needed) |
@@ -128,10 +131,11 @@ less hop-by-hop fields and Content-Length (set from the body), plus:
 
 | field | |
 |---|---|
-| `X-Cyclone-Cache` | `hit`; or why there is no body: `miss`, `no-match` (no alternate fits the request; ATS would go to the origin), `no-such-alternate`, `incomplete` (a fragment is missing, or the alternate is one ATS refuses), `error` |
+| `X-Cyclone-Cache` | `hit`; or why there is no body: `miss`, `no-match` (no alternate fits the request; ATS would go to the origin), `no-such-alternate`, `incomplete` (a fragment is missing, or the alternate is one ATS refuses), `busy` (with `--writable`: the object is being stored and has no fragment yet; ATS would go to the origin), `error` |
 | `X-Cyclone-Key` | the key |
 | `X-Cyclone-Alternate` | the alternate read |
 | `X-Cyclone-Dropped` | with `--writable`: the alternates this read dropped from the vector, by the index each had then (see below) |
+| `X-Cyclone-Writer` | `following`: the body is read as a store under way writes it (see "Reads while storing") |
 
 With `--writable`, a `body` read that chooses its alternate (no `alt`)
 does what ATS's read does when that alternate has lost its first data
@@ -152,6 +156,75 @@ range starting past the end gives 416 with `Content-Range: bytes */SIZE`. A
 Range that cannot be served as one range (several ranges, bad syntax) is
 ignored and the whole body sent, as RFC 9110 allows. `If-Range` lets the
 range through only when it equals the stored strong ETag or Last-Modified.
+
+### Reads while storing
+
+With `--writable`, a `GET` (or `HEAD`) of a URL whose streamed `PUT` is
+under way goes as ATS's read while writer does (`openReadFromWriter`,
+`openReadChooseWriter` in CacheRead.cc):
+
+- The alternate is chosen among those the store found cached, with the
+  store's own where it goes (over the one it replaces, or after the
+  others). If the store's is not chosen, the read is an ordinary one, of
+  what the directory holds.
+- Once the store has added its first data fragment, the read follows it:
+  the stored response's status and fields, the length the `PUT`
+  announced, and the body read fragment by fragment from the store's
+  earliest key (`openReadStartEarliest`, the earliest fragment held as
+  any read holds it); a fragment the store has not added yet is waited
+  for every 50 ms (`openReadMain`), however long the store takes. A
+  fragment the store has added but whose buffer is not written yet is
+  written to the span for the read (the buffer written early: a store
+  that completes has its Docs at the same offsets; one cut off afterwards
+  leaves its Docs written there, where they would have been dropped from
+  the buffer, so what follows lies further on): ATS reads it from its aggregation buffer
+  (`load_from_aggregation_buffer`), which cyclone never does. The
+  conditionals and a range are evaluated on the stored response; a range
+  is reached by reading the body from its start, as ATS's range transform
+  reads from a writer. If the store is cut off or fails, the body is cut
+  short.
+- Until then, the read waits `--read-while-writer-retries` times
+  (`read_while_writer.max_retries`, 10: 50, 50, then 100 ms, about 0.9 s),
+  then answers 404 `busy` (ATS's `ECACHE_DOC_BUSY`, after which ATS goes
+  to the origin). A store whose body rides in its head Doc (up to a
+  fragment and a quarter, about 1.3 MB) adds no fragment before it ends, so such a read is busy unless the
+  store ends within that time; it then reads the object stored. With
+  `--read-while-writer 0`, it is busy at once, even with an older object
+  cached (ATS's test comes before the alternate is chosen).
+- A store that ends while the read waits for its first fragment leaves an
+  ordinary read; a later store of the URL is not followed (`writer_done`).
+- Not ported: hit evacuation for such a read (ATS's read from a writer
+  never sets `first_dir`, which `openReadClose` tests; what it does with
+  it is not worked out); a header update (`PATCH`) or alternate delete
+  under way (they are written whole under the stripe's lock, so a read
+  never meets one); reading the body of a store that ended from its
+  buffers (cyclone files the store before it ends). `/v1/object`,
+  lookups and reads with `alt` read the directory alone.
+
+Checked by `tools/fixture/check-rww.sh` (check 26) against ATS master on
+copies of the wrapped fixture: ATS fetching 3000000-byte objects from an
+origin that holds the rest of the body at a gate (`gate_origin.py`), a
+second client 1.5 s after the first. After 1500000 bytes, the second
+follows the writer and gets the whole body, the origin asked once; after
+500000 (no fragment yet), it waits about 0.9 s and goes to the origin; with
+the origin cutting the body off, it is cut short after the fragment
+written; a range in the written fragment is 206 at once, one across its
+end 206 once the second fragment is written; with
+`enable_read_while_writer 0`, the origin is asked again at once. For an
+object cached already and stale, fetched again: after a fragment, the
+second client follows the new writer; before one, or with
+`enable_read_while_writer 0`, it goes to the origin. cyclone-d with
+uploads held the same way (`cut.py`), and a stored URL stored again,
+gives the same, with 404 `busy` (0.9 s, or at once with 0) where ATS goes
+to the origin. ATS on cyclone-d's copy serves the six objects stored
+whole and not the one cut off, and every recorded object as cyclone
+predicts after the recovery; objects stored with a read following them
+lie at the same offsets as stored with none. `--read-while-writer 0` is
+ATS's own setting, not a control for the early buffer write. Not reached
+by a check: conditionals on a store under way, a read choosing an older
+alternate while a store adds another, several reads of one store, a read
+waiting at SIGTERM; the window in which a store ends between a read's
+lookup and its wait (the read looks once more) is from the source.
 
 ### Conditional requests
 
@@ -344,7 +417,8 @@ How it writes (`src/store.zig`):
 - One store per URL at a time: a `PUT` or `PATCH` of a URL being stored
   is 409, as ATS refuses a second writer (`ECACHE_DOC_BUSY`). A `DELETE`
   of it goes through, and the store under way then files no head
-  (`dont_update_directory`) and answers 409.
+  (`dont_update_directory`) and answers 409. A `GET` of it reads from the
+  store (below).
 - What a store alone must pass (size, a pinned object in the way without
   `--permit-pinning`) is checked before its body is read; each fragment is
   checked again as it is added, against where the stripe is then. A

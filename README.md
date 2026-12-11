@@ -175,7 +175,8 @@ for the stored request's fields), written as `cyc-insert` writes it, readable as
 every 60 seconds and on SIGTERM. Its reads hold the objects they read
 as ATS's do, so that its stores evacuate them ahead of the space they
 overwrite (and, with `--hit-evacuate-percent`, keep objects read just
-ahead of it). See [docs/service.md](docs/service.md) for the options, every route,
+ahead of it); a `GET` of an object still being stored follows the store
+as ATS's read while writer does. See [docs/service.md](docs/service.md) for the options, every route,
 and its limits.
 
 ## How it is checked

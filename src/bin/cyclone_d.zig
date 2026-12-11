@@ -81,6 +81,17 @@ const usage =
     \\  --hit-evacuate-size-limit BYTES
     \\                      proxy.config.cache.hit_evacuate_size_limit (default 0:
     \\                      no limit): larger objects are not
+    \\  --read-while-writer 0|1
+    \\                      with --writable: proxy.config.cache.enable_read_while_writer
+    \\                      (default 1): a GET of an object being stored follows
+    \\                      the store once it has a fragment written; with 0, or
+    \\                      before then, 404 busy
+    \\  --read-while-writer-retries N
+    \\                      proxy.config.cache.read_while_writer.max_retries
+    \\                      (default 10): waits for that first fragment
+    \\  --read-while-writer-delay MS
+    \\                      proxy.config.cache.read_while_writer_retry.delay
+    \\                      (default 50; doubled from the third wait)
     \\  --max-alts N        proxy.config.cache.limits.http.max_alts (default 5)
     \\  --alt-rewrite-max-size BYTES
     \\                      proxy.config.cache.alt_rewrite_max_size (default 4096)
@@ -151,6 +162,9 @@ pub fn main(init: std.process.Init) !void {
     var pinning: cyclone.insert.Pinning = .unknown;
     var hit_percent: u32 = 0;
     var hit_size_limit: u64 = 0;
+    var rww = true;
+    var rww_retries: u32 = 10;
+    var rww_delay: u32 = 50;
     var max_connections: u32 = 256;
     // Linux lowers a backlog beyond net.core.somaxconn to it.
     var backlog: u31 = std.math.maxInt(u31);
@@ -206,6 +220,15 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--hit-evacuate-size-limit")) {
             const text = it.value(arg);
             hit_size_limit = std.fmt.parseInt(u64, text, 10) catch cli.fatal("bad --hit-evacuate-size-limit '{s}'", .{text});
+        } else if (std.mem.eql(u8, arg, "--read-while-writer")) {
+            const text = it.value(arg);
+            if (std.mem.eql(u8, text, "1")) rww = true else if (std.mem.eql(u8, text, "0")) rww = false else cli.fatal("bad --read-while-writer '{s}': 0 or 1", .{text});
+        } else if (std.mem.eql(u8, arg, "--read-while-writer-retries")) {
+            const text = it.value(arg);
+            rww_retries = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --read-while-writer-retries '{s}'", .{text});
+        } else if (std.mem.eql(u8, arg, "--read-while-writer-delay")) {
+            const text = it.value(arg);
+            rww_delay = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --read-while-writer-delay '{s}'", .{text});
         } else if (std.mem.eql(u8, arg, "--max-alts")) {
             const text = it.value(arg);
             update.max_alts = std.fmt.parseInt(u32, text, 10) catch cli.fatal("bad --max-alts '{s}'", .{text});
@@ -224,7 +247,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (common.spans.items.len == 0) cli.fatal("give every --span, in storage.yaml order\n\n{s}", .{usage});
     if (unix_paths.items.len == 0 and tcp.items.len == 0) cli.fatal("give at least one --unix PATH or --listen HOST:PORT", .{});
-    var store_opts: cyclone.store.Options = .{ .update = update, .insert = .{ .pinning = pinning }, .hit_evacuate_percent = hit_percent, .hit_evacuate_size_limit = hit_size_limit };
+    var store_opts: cyclone.store.Options = .{ .update = update, .insert = .{ .pinning = pinning }, .hit_evacuate_percent = hit_percent, .hit_evacuate_size_limit = hit_size_limit, .read_while_writer = rww, .read_while_writer_max_retries = rww_retries, .read_while_writer_delay_ms = rww_delay };
     if (writable) {
         if (common.recover) cli.fatal("--writable runs ATS's recovery itself; drop --recover", .{});
         if (disk_directories) cli.fatal("--writable keeps the directories in memory; drop --disk-directories", .{});
