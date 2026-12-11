@@ -845,4 +845,17 @@ else
   echo "skip  block devices laid out, read and cleared as ATS does (needs ATS_PREFIX, $wfix and CYCLONE_DEVICES)"
 fi
 
+# 30. Entries a read removes (check-readdrop.sh): a head or earliest
+#     fragment whose Doc is corrupt, a later fragment missing or corrupt
+#     (the earliest fragment's entry removed), the vector rewrite on an
+#     unsatisfiable range; cyclone-d's directory after the read equals
+#     ATS's. Needs ATS and the wrapped fixture.
+if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
+  out=$("$(dirname "$0")/check-readdrop.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
+  echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
+  check "entries a read removes, as ATS's read removes them" "0 problems" "$(echo "$out" | tail -1)"
+else
+  echo "skip  entries a read removes, as ATS's read removes them (needs ATS_PREFIX and $wfix)"
+fi
+
 exit $fail

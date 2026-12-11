@@ -21,7 +21,9 @@ in; docs/format.md is the on-disk format with ATS source references.
   the lookaside until the object's fragments are all moved. In
   `cyclone-d --writable` a GET can write too: a read
   that finds no first fragment rewrites the vector, as ATS's does
-  (`Store.readRewrite`), and a read following a store under way writes
+  (`Store.readRewrite`), a read that meets a corrupt head or earliest
+  Doc, or a later fragment gone, removes entries as ATS's read does
+  (`Store.removeForRead`), and a read following a store under way writes
   the stripe's buffer early, before it is full (`Store.writeBufferFor`);
   `object` reads and reads with `alt` never write.
   Everything else opens spans read-only and must stay that way. A new kind of write needs the same standard: ATS itself
@@ -74,8 +76,9 @@ zig build -Doptimize=ReleaseFast       # what check.sh and benchmarks use
 zig build test                         # unit tests, golden replays included
 zig build dev                          # alt-encode, which tools/ats-httpinfo/build.sh runs
 zig fmt src                            # before committing
-tools/fixture/check.sh                 # 29 checks against the fixtures; needs a build first
-ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 to 18 and 20 to 29 also start ATS on what cyclone wrote (18 and 20 to 29 need it)
+tools/fixture/check.sh                 # 30 checks against the fixtures; needs a build first
+ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 to 18 and 20 to 30 also start ATS on what cyclone wrote (18 and 20 to 30 need it)
+ATS_RELEASE=/path/to/release-ats ATS_PREFIX=... tools/fixture/check.sh   # check 30 also runs its wrong-magic cases on a Release ATS (a debug one asserts on them)
 CYCLONE_DEVICES="/dev/loop0 /dev/loop1" ATS_PREFIX=... tools/fixture/check.sh   # check 29: block devices this user may overwrite (loop devices of 512- and 4096-byte sectors)
 ```
 
@@ -84,12 +87,12 @@ installed ATS master:
 
 ```
 tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/basic
-tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 to 22 and 24 to 29
+tools/fixture/make-fixture.sh ATS_PREFIX tests/fixtures/wrapped wrapped   # checks 15 to 22 and 24 to 30
 tools/ats-httpinfo/build.sh ../trafficserver .ats-build tests/fixtures/basic   # alts_golden.txt for check 6
 ```
 
 Without `alts_golden.txt` check 6 is skipped; without `select.tsv` check 9 is;
-without `tests/fixtures/wrapped` checks 15 to 22 and 24 to 29 are; without
+without `tests/fixtures/wrapped` checks 15 to 22 and 24 to 30 are; without
 `CYCLONE_DEVICES` check 29 is.
 
 ## Where things are
@@ -117,7 +120,7 @@ without `tests/fixtures/wrapped` checks 15 to 22 and 24 to 29 are; without
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `check-revalidate.sh`, `check-stripes.sh`, `check-evacuate.sh`, `check-readers.sh`, `check-init.sh`, `check-dirload.sh`, `check-device.sh`, `check-rww.sh` (with `gate_origin.py`, an origin that holds bodies at a gate), `ats-lib.sh` (their shared ATS helpers), `alts-lib.sh` (what checks 21 and 22 share: their scenarios run as parallel jobs, `JOBS` at a time, each with its own ATS port and runroot), `cut.py` (uploads cut off, stalled, head only or held at a gate, for checks 17 and 23), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `check-revalidate.sh`, `check-stripes.sh`, `check-evacuate.sh`, `check-readers.sh`, `check-init.sh`, `check-dirload.sh`, `check-device.sh`, `check-readdrop.sh`, `check-rww.sh` (with `gate_origin.py`, an origin that holds bodies at a gate), `ats-lib.sh` (their shared ATS helpers), `alts-lib.sh` (what checks 21 and 22 share: their scenarios run as parallel jobs, `JOBS` at a time, each with its own ATS port and runroot), `cut.py` (uploads cut off, stalled, head only or held at a gate, for checks 17 and 23), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 

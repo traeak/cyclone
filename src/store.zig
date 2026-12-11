@@ -24,6 +24,10 @@
 //!   rewritten with the whole vector and its entry overwritten in place. Entries are filed only once their buffer is written,
 //!   never for Docs still in memory (ATS also reads from its buffer; here
 //!   nothing is published before it is on the device's page cache).
+//! - **Reads that write**: a read that finds no first fragment rewrites
+//!   the vector (`readRewrite`), and one that meets a corrupt head or
+//!   earliest Doc, or a later fragment gone, removes entries
+//!   (`removeForRead`), each as ATS's read does.
 //! - **Syncing** writes the directory to the copy not in use, after the
 //!   Docs are synced, as `cyc-delete` does. Before a store would take the
 //!   space written since the last sync past a lap less `run_margin` (where
@@ -67,6 +71,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Cache = @import("cache.zig").Cache;
+const cache_mod = @import("cache.zig");
 const CacheKey = @import("key.zig").CacheKey;
 const Stripe = @import("stripe.zig").Stripe;
 const Directory = @import("dir_edit.zig").Directory;
@@ -576,6 +581,50 @@ pub const Store = struct {
         }
         _ = try self.writePlan(o, plan.pieces);
         return done;
+    }
+
+    /// Why a read removes an entry (`removeForRead`), with ATS's warning.
+    pub const ReadRemoval = enum {
+        /// `openReadStartHead`: a head Doc without `DOC_MAGIC`.
+        head,
+        /// `openReadStartEarliest`: an earliest fragment's.
+        earliest,
+        /// `openReadReadDone`: a later fragment missing or corrupt; the
+        /// earliest fragment's entry goes.
+        truncated,
+    };
+
+    /// Removes the entries `entries` of `key`'s bucket in `s` (each by tag
+    /// and offset, `Directory::remove`), as ATS's read does (`why`). For a
+    /// head or earliest fragment, only an entry still valid as it was
+    /// taken: ATS checks `dir_agg_valid` under the stripe's lock before
+    /// removing. Returns how many went. Under the stripe's lock, as
+    /// `delete`; the directory is marked dirty.
+    pub fn removeForRead(self: *Store, s: *Stripe, key: CacheKey, entries: []const cache_mod.Candidate, why: ReadRemoval) !usize {
+        const o = self.owned.get(s) orelse return error.NotOwned;
+        self.lockStripe(o);
+        defer self.unlockStripe(o);
+        if (o.failure(self.io) != null) return error.StripeFailed;
+        const g = s.geometry;
+        const slot = @import("format/dir.zig").Slot.of(&key, g.segments, g.buckets);
+        o.live.lock.lockUncancelable(self.io);
+        defer o.live.lock.unlock(self.io);
+        var n: usize = 0;
+        for (entries) |c| {
+            if (why != .truncated and !dir_mod.stillValidUnder(o.live.dir.header(), g, c.dir, c.mark)) continue;
+            if (!try o.live.dir.remove(slot, c.dir.offset())) continue;
+            n += 1;
+            switch (why) {
+                .head, .earliest => std.debug.print("cyclone-d: warning: {s}: Doc {s} does not match for {f}: entry at {d} removed, as ATS's read removes it\n", .{
+                    if (why == .head) "Head" else "Earliest",
+                    if (c.verdict == .bad_magic) "magic" else "checksum",
+                    key,
+                    c.offset,
+                }),
+                .truncated => std.debug.print("cyclone-d: warning: Document {f} truncated .. clearing: its entry at {d} removed, as ATS's read removes it\n", .{ key, c.offset }),
+            }
+        }
+        return n;
     }
 
     /// Removes `key`'s object, as ATS's `Cache::remove` does

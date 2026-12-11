@@ -14,6 +14,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Cache = @import("cache.zig").Cache;
+const cache_mod = @import("cache.zig");
 const CacheKey = @import("key.zig").CacheKey;
 const url_mod = @import("url.zig");
 const http = @import("format/http.zig");
@@ -73,6 +74,9 @@ pub const Request = struct {
     heads_only: bool = false,
     /// `dir`: only entries ATS would trust.
     valid_only: bool = false,
+    /// `body`: a HEAD, whose answer reads no body: with a store, a later
+    /// fragment missing does not fail the read (no `openReadReadDone`).
+    head_method: bool = false,
 };
 
 /// A body the transport pulls from.
@@ -423,6 +427,11 @@ pub const Service = struct {
 
         const res = try arena.create(report.ObjectResult);
         res.* = try report.readObject(arena, svc.cache, key, req.target, svc.query(req, range));
+        // As `rewriteVector`: a failure here is logged, and the read goes on.
+        svc.removeCorrupt(arena, req, key, range, res) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => std.debug.print("cyclone-d: {s}: removing a corrupt Doc's entry failed: {s}\n", .{ req.target, @errorName(err) }),
+        };
         const dropped = try svc.rewriteVector(arena, req, key, range, res);
         const resp = try svc.bodyRead(arena, req, key, range, res);
         errdefer resp.close();
@@ -447,7 +456,15 @@ pub const Service = struct {
         const st = svc.store orelse return &.{};
         if (req.alt != null) return &.{};
         var dropped: std.ArrayList(usize) = .empty;
-        while (res.outcome == .read and earliestMissing(res.chain.?) and dropped.items.len < 64) {
+        while (dropped.items.len < 64) {
+            // ATS opens the read, the earliest fragment's included, before
+            // it looks at a range, so an unsatisfiable one drops it too.
+            const missing = switch (res.outcome) {
+                .read => earliestMissing(res.chain.?),
+                .unsatisfiable => try svc.earliestMissingUnranged(arena, req, key, res),
+                else => false,
+            };
+            if (!missing) break;
             const q = svc.query(req, range);
             const done = st.readRewrite(arena, key.*, req.fields, q.select_config, q.now, res.report.selected orelse break) catch |err| {
                 std.debug.print("cyclone-d: {s}: the vector rewrite failed: {s}\n", .{ req.target, @errorName(err) });
@@ -457,6 +474,43 @@ pub const Service = struct {
             res.* = try report.readObject(arena, svc.cache, key, req.target, q);
         }
         return dropped.items;
+    }
+
+    /// For an unsatisfiable range: whether the alternate chosen has lost
+    /// its earliest fragment, from a read of it without the range.
+    fn earliestMissingUnranged(svc: *Service, arena: std.mem.Allocator, req: Request, key: *const CacheKey, res: *const report.ObjectResult) !bool {
+        var q = svc.query(req, null);
+        q.alt = res.report.selected orelse return false;
+        q.select = false;
+        const r = try report.readObject(arena, svc.cache, key, req.target, q);
+        return r.outcome == .read and earliestMissing(r.chain.?);
+    }
+
+    /// With a store, for a read that selects (no `alt`): the entries ATS's
+    /// read removes on its way to the head and to the earliest fragment of
+    /// the alternate it chose, whose Docs are corrupt (`Probe.corruptAhead`:
+    /// `openReadStartHead`, `openReadStartEarliest`), then the object read
+    /// again. What is served does not change: ATS probes on to the entry
+    /// cyclone's read finds.
+    fn removeCorrupt(svc: *Service, arena: std.mem.Allocator, req: Request, key: *const CacheKey, range: ?object.RangeSpec, res: *report.ObjectResult) !void {
+        const st = svc.store orelse return;
+        if (req.alt != null) return;
+        const s = try svc.cache.homeStripe(key);
+        const p = try svc.cache.probe(arena, s, key);
+        const heads = try p.corruptAhead(arena, key, .head);
+        if (heads.len != 0 and try st.removeForRead(s, key.*, heads, .head) != 0)
+            res.* = try report.readObject(arena, svc.cache, key, req.target, svc.query(req, range));
+        if (res.outcome != .read and res.outcome != .unsatisfiable) return;
+        const h = &(res.head orelse return);
+        const a = res.report.selected orelse return;
+        if (h.alternates.len == 0) return;
+        const k = h.alternates[a].object_key;
+        // A body in the head has no earliest fragment to read.
+        if (k.eql(&h.doc.key)) return;
+        const pe = try svc.cache.probe(arena, h.stripe, &k);
+        const bad = try pe.corruptAhead(arena, &k, .earliest);
+        if (bad.len != 0 and try st.removeForRead(h.stripe, k, bad, .earliest) != 0)
+            res.* = try report.readObject(arena, svc.cache, key, req.target, svc.query(req, range));
     }
 
     /// The probe for the alternate's earliest fragment found nothing
@@ -494,15 +548,28 @@ pub const Service = struct {
             fields[2] = .{ .name = "X-Cyclone-Cache", .value = "hit" };
             return .{ .status = 416, .fields = fields, .body = .{ .bytes = try stringify(arena, .{ .@"error" = res.report.error_message.? }) } };
         }
-        // What ATS could not read, it would not answer from the cache.
-        if (!res.chain.?.complete) return jsonErrorCache(arena, 404, "incomplete", &res.report);
+        // What ATS could not read, it would not answer from the cache. With
+        // a store, a GET whose body read fails at a later fragment removes
+        // the earliest fragment's entry, as ATS's does (`openReadReadDone`).
+        if (!res.chain.?.complete) {
+            const c = res.chain.?;
+            if (svc.store) |st| if (req.alt == null and !req.head_method and code == 200 and c.read_fails_at != null) if (c.earliest) |e| {
+                const entry: cache_mod.Candidate = .{ .index = 0, .dir = e.dir.?, .offset = e.offset.?, .valid = true, .mark = e.mark, .agg_valid = true };
+                _ = st.removeForRead(res.head.?.stripe, e.key, &.{entry}, .truncated) catch |err|
+                    std.debug.print("cyclone-d: {s}: removing the earliest fragment's entry failed: {s}\n", .{ req.target, @errorName(err) });
+            };
+            return jsonErrorCache(arena, 404, "incomplete", &res.report);
+        }
         // ATS answers these from a cache read too, opened (the earliest
         // fragment read) and closed: with hit evacuation, the object counts.
         if (code == 304 or code == 412) svc.touch(res);
         switch (code) {
             304 => return notModified(arena, svc.cache.io, res.report.key, res.report.selected, stored.fields),
             412 => return preconditionFailed(arena),
-            else => return bodyResponse(arena, svc.cache, res, ranged, svc.store == null),
+            else => return bodyResponse(arena, svc.cache, res, ranged, svc.store == null, if (svc.store != null and req.alt == null and !req.head_method)
+                .{ .ctx = svc, .call = truncated }
+            else
+                null),
         }
     }
 
@@ -734,7 +801,17 @@ const not_copied = [_][]const u8{
 };
 
 /// `extents`: the body may be sent from the span unread (no store).
-fn bodyResponse(arena: std.mem.Allocator, cache: *Cache, res: *report.ObjectResult, ranged: bool, extents: bool) !Response {
+/// `BodyReader.on_truncated` with a store: the earliest fragment's entry
+/// removed (`Store.removeForRead`, `.truncated`).
+fn truncated(ctx: *anyopaque, stripe: *Stripe, e: object.Fragment) void {
+    const svc: *Service = @ptrCast(@alignCast(ctx));
+    const st = svc.store orelse return;
+    const entry: cache_mod.Candidate = .{ .index = 0, .dir = e.dir.?, .offset = e.offset.?, .valid = true, .mark = e.mark, .agg_valid = true };
+    _ = st.removeForRead(stripe, e.key, &.{entry}, .truncated) catch |err|
+        std.debug.print("cyclone-d: removing the earliest fragment's entry failed: {s}\n", .{@errorName(err)});
+}
+
+fn bodyResponse(arena: std.mem.Allocator, cache: *Cache, res: *report.ObjectResult, ranged: bool, extents: bool, on_truncated: ?object.BodyReader.Truncated) !Response {
     const r = &res.report;
     const head = &res.head.?;
     const c = res.chain.?;
@@ -767,6 +844,7 @@ fn bodyResponse(arena: std.mem.Allocator, cache: *Cache, res: *report.ObjectResu
 
     const reader = try arena.create(object.BodyReader);
     reader.* = .init(cache, head, c);
+    reader.on_truncated = on_truncated;
     // With a writer, the earliest fragment read and held now, as ATS's
     // open read does before it answers: if the writer reached it
     // meanwhile, a miss.

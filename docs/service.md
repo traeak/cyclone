@@ -143,7 +143,14 @@ fragment (`openReadStartEarliest`; docs/format.md, "A read that finds no
 first fragment"): the alternate is dropped from the vector, the rest
 written in a new head Doc (or, for the last one, the head entry
 removed), and the alternate chosen again from what is left, which may
-drop another. Nothing is dropped while the URL is being stored (ATS's
+drop another, also when the request's range is unsatisfiable (ATS opens
+the read before it looks at the range). Such a read also removes the
+entries ATS's read removes (docs/format.md, "Entries a read removes"): a
+head or earliest fragment whose Doc is corrupt, met before the hit, and,
+for a GET that reads the body, the earliest fragment's entry when a
+later fragment is missing or corrupt (the answer is then 404
+"incomplete", where ATS sends the body cut short); each logged as
+ATS warns. Nothing is dropped while the URL is being stored (ATS's
 `open_write` fails; the read just misses), and `object` reads, and reads
 with `alt`, never write.
 

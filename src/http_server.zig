@@ -108,7 +108,11 @@ fn handle(svc: *service.Service, io: Io, arena: std.mem.Allocator, request: *std
         // The body, if any, is not read.
         reuse = false;
     } else switch (try route(arena, target, request)) {
-        .request => |req| resp = try svc.handle(arena, req),
+        .request => |req| {
+            var r = req;
+            r.head_method = method == .HEAD;
+            resp = try svc.handle(arena, r);
+        },
         .not_found => resp = try plain(arena, 404, help),
         .bad => |why| resp = try plain(arena, 400, why),
     }

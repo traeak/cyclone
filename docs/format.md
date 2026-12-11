@@ -1283,12 +1283,56 @@ the object (`open_write` fails, and the read just misses):
 given request fields selects (`planReadRewrite` in `src/insert.zig`; one
 rewrite per run, nothing when the alternate has its first fragment), and
 `cyclone-d --writable` on a `body` read that chooses its alternate,
-again until one is whole or none fits. Not ported: the removal of an
-entry whose Doc does not have `DOC_MAGIC` (ATS's read removes it, then
-probes again); the rewrite on a read whose range is unsatisfiable
-(cyclone answers 416 without probing); and the rewrite's place at the
-front of ATS's aggregation queue (`f.evac_vector`), which only orders
-Docs of writes in flight at once.
+again until one is whole or none fits, a read whose range is
+unsatisfiable included (ATS opens the read, the earliest fragment's
+probe included, before it looks at the range). Not ported: the
+rewrite's place at the front of ATS's aggregation queue
+(`f.evac_vector`), which only orders Docs of writes in flight at once.
+
+### Entries a read removes
+
+ATS's read removes directory entries in three more places, all ported to
+`cyclone-d --writable` reads that choose their alternate (`body`, not
+`object`, not with `alt`):
+
+| where | what ATS's read finds | what it removes |
+|---|---|---|
+| `openReadStartHead` | a head candidate passing `dir_agg_valid` whose Doc is not `DOC_MAGIC` | that entry; the probe starts again |
+| `openReadStartEarliest` | the same for the earliest fragment | that entry; the probe starts again (and with none left, the vector rewrite above) |
+| `openReadReadDone` | a later fragment missing (no writer), or the first valid candidate's Doc not `DOC_MAGIC` before one with the key | the earliest fragment's entry ("Document ... truncated .. clearing"); the read fails |
+
+A Doc is not `DOC_MAGIC` for the reader when its magic is wrong, or when
+`handleReadDone` sets `DOC_CORRUPT`: a future version, or a length that
+does not fit what was read when the Doc has the key as `first_key` or
+`key` (another's stays a collision) (`Candidate.corrupt`,
+`Probe.corruptAhead`, `Probe.corruptFirst`). Checksums
+(`enable_checksum`, off by default) are not checked. A debug build of
+ATS asserts on a wrong magic in `handleReadDone` before any of this.
+
+The head and earliest removals change nothing that is served: cyclone's
+probe goes on past such a Doc as ATS's does after removing it. The later
+fragment's applies to a GET whose answer reads the body (200 or 206),
+not a HEAD or a 304: ATS reads no body for those. ATS sends the body up
+to the failing fragment and cuts the connection; cyclone-d answers 404
+"incomplete", as before. Every read (cyc-doc and the tools too) now
+stops at a later fragment whose first valid candidate is corrupt, where
+it went on to a later candidate before, as ATS's read does.
+
+Verified by `tools/fixture/check-readdrop.sh` (check 30) against ATS
+master on the wrapped fixture's /large/31 (four fragments): a head Doc
+of a future version, a head Doc too long for its entry, an earliest
+fragment of a future version, a later fragment of a future version or
+with another key (two reads: the earliest entry, then the head), and
+an unsatisfiable range with the earliest fragment lost, a range inside
+the damaged fragment (the earliest's entry removed) and one before it
+(nothing removed), and a later fragment changed while cyclone-d's read is
+paused before reaching it (the body cut short there, as ATS's is, and the
+same entries removed). With a Release ATS (`ATS_RELEASE`), a head's and a
+later fragment's magic wrong, too. After ATS's
+read and cyclone-d's, the directory copies they write are equal (free
+list head and every entry); each differs from the one cyclone-d writes
+with no read, which a cyclone that removed nothing would leave. Two
+HEADs remove nothing past the head, in both.
 
 Verified by check 22 against ATS master. `cyc-insert` laps the stripe
 until a 16 MB alternate's first fragment is lost to a read while the head

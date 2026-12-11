@@ -122,6 +122,21 @@ pub const Candidate = struct {
     verdict: ?doc.Verdict = null,
     doc: ?doc.Doc = null,
     read_error: ?anyerror = null,
+
+    /// Whether ATS's reader of `key` finds this Doc without `DOC_MAGIC`:
+    /// the magic wrong, or set to `DOC_CORRUPT` by `handleReadDone` for a
+    /// future version, or for a length that does not fit what was read
+    /// when the Doc has the key as `first_key` or `key` (another's stays a
+    /// collision). Checksums are off by default and not checked. A debug
+    /// build of ATS asserts on a wrong magic before this.
+    pub fn corrupt(c: Candidate, key: *const CacheKey) bool {
+        const v = c.verdict orelse return false;
+        return switch (v) {
+            .bad_magic, .future_version => true,
+            .bad_length => c.doc.?.first_key.eql(key) or c.doc.?.key.eql(key),
+            else => false,
+        };
+    }
 };
 
 /// Everything a probe of one key in one stripe saw.
@@ -138,6 +153,36 @@ pub const Probe = struct {
         for (p.candidates) |c| {
             if (c.lookaside and want != .earliest) continue;
             if (c.valid and c.verdict == want.verdict() and (c.agg_valid or want == .fragment)) return c;
+        }
+        return null;
+    }
+
+    /// The candidates whose entries ATS's read of `key` as a head or an
+    /// earliest fragment removes on its way to the hit
+    /// (`openReadStartHead`, `openReadStartEarliest`: an entry that passes
+    /// `dir_agg_valid` whose Doc is `corrupt` is removed and the probe
+    /// starts again, so every one ahead of the hit goes). Not one from the
+    /// lookaside, which `Directory::remove` does not reach.
+    pub fn corruptAhead(p: Probe, arena: std.mem.Allocator, key: *const CacheKey, want: Want) ![]const Candidate {
+        std.debug.assert(want != .fragment);
+        var out: std.ArrayList(Candidate) = .empty;
+        for (p.candidates) |c| {
+            if (c.lookaside or !c.valid or !c.agg_valid) continue;
+            if (c.verdict == want.verdict()) break;
+            if (c.corrupt(key)) try out.append(arena, c);
+        }
+        return out.items;
+    }
+
+    /// For a later fragment (`openReadReadDone`): the first valid
+    /// candidate, in probe order, whose Doc is `corrupt` before one has
+    /// the key. ATS's read fails there ("Middle: Doc magic does not
+    /// match"), where `hit` would go on to a later candidate.
+    pub fn corruptFirst(p: Probe, key: *const CacheKey) ?Candidate {
+        for (p.candidates) |c| {
+            if (c.lookaside or !c.valid) continue;
+            if (c.verdict == .key) return null;
+            if (c.corrupt(key)) return c;
         }
         return null;
     }
@@ -351,3 +396,62 @@ pub const Cache = struct {
         return (try self.probe(arena.allocator(), s, key)).hit(want);
     }
 };
+
+test "a read's corrupt Docs: removed ahead of a head, failing a later fragment" {
+    const testing = std.testing;
+    const fmt_doc = @import("format/doc.zig");
+    const k = try CacheKey.parseHex(.md5, "00112233445566778899aabbccddeeff");
+    const other = try CacheKey.parseHex(.md5, "ffeeddccbbaa99887766554433221100");
+    var b: [10]u8 = @splat(0);
+    std.mem.writeInt(u16, b[0..2], 1, .little);
+    const d = dir.Dir.decode(&b);
+    const good: doc.Doc = .{
+        .magic = fmt_doc.magic,
+        .len = 500,
+        .total_len = 0,
+        .first_key = k,
+        .key = k,
+        .hlen = 0,
+        .doc_type = .http,
+        .v_major = 24,
+        .v_minor = 3,
+        .unused = 0,
+        .sync_serial = 0,
+        .write_serial = 0,
+        .pinned = 0,
+        .checksum = fmt_doc.no_checksum,
+    };
+    var future = good;
+    future.v_major = 99;
+    var long_other = good;
+    long_other.first_key = other;
+    long_other.key = other;
+    const base: Candidate = .{ .index = 0, .dir = d, .offset = 0, .valid = true, .mark = .{ .cycle = 0 }, .agg_valid = true };
+    var cands = [_]Candidate{ base, base, base, base };
+    cands[0].doc = future;
+    cands[0].verdict = .future_version;
+    // Another key's Doc too long for its entry: a collision, not corrupt.
+    cands[1].doc = long_other;
+    cands[1].verdict = .bad_length;
+    // Corrupt, but not agg-valid: skipped by a head's read.
+    cands[2].doc = future;
+    cands[2].verdict = .future_version;
+    cands[2].agg_valid = false;
+    cands[3].doc = good;
+    cands[3].verdict = .first_key;
+    const p: Probe = .{ .slot = .{ .segment = 0, .bucket = 0, .tag = 0 }, .candidates = &cands };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ahead = try p.corruptAhead(arena.allocator(), &k, .head);
+    try testing.expectEqual(1, ahead.len);
+    try testing.expectEqual(.future_version, ahead[0].verdict.?);
+    try testing.expect(!cands[1].corrupt(&k));
+    // A later fragment: the first corrupt candidate fails the read, even
+    // with a good one after it.
+    try testing.expect(p.corruptFirst(&k) != null);
+    cands[0].valid = false;
+    try testing.expect(p.corruptFirst(&k) != null); // cands[2] is valid, not agg-valid
+    cands[2].valid = false;
+    cands[3].verdict = .key;
+    try testing.expect(p.corruptFirst(&k) == null);
+}

@@ -95,6 +95,9 @@ pub const Fragment = struct {
     in_head: bool = false,
     /// Missing, but a stale entry (one ATS no longer trusts) has the key.
     stale_only: bool = false,
+    /// A later fragment whose probe meets a corrupt Doc first
+    /// (`Probe.corruptFirst`): ATS's read fails there.
+    corrupt: bool = false,
 };
 
 pub const Chain = struct {
@@ -118,6 +121,11 @@ pub const Chain = struct {
     /// (`openReadStartEarliest`) and its reader holds it
     /// (`begin_read`). Null for a body in the head, or when it is missing.
     earliest: ?Fragment = null,
+    /// The index of a later fragment, missing or `corrupt`, where ATS's
+    /// read of the body fails after reading the earliest one: it removes
+    /// the earliest fragment's entry then (`openReadReadDone`, "Document
+    /// ... truncated .. clearing").
+    read_fails_at: ?usize = null,
 };
 
 /// Body bytes `[start, end)`.
@@ -265,6 +273,12 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
             var arena_probe: std.heap.ArenaAllocator = .init(cache.gpa);
             defer arena_probe.deinit();
             const p = try cache.probe(arena_probe.allocator(), head.stripe, &key);
+            if (i > 0) if (p.corruptFirst(&key)) |_| {
+                f.corrupt = true;
+                try frags.append(arena, f);
+                try problems.append(arena, try std.fmt.allocPrint(arena, "fragment {d} (key {f}): the first valid entry's Doc is corrupt; ATS's read fails there", .{ i, key }));
+                break;
+            };
             const found = p.hit(if (i == 0) .earliest else .fragment) orelse {
                 f.stale_only = p.anyMatch(.fragment) != null;
                 try frags.append(arena, f);
@@ -291,6 +305,11 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
     }
     if (earliest == null and frags.items.len != 0 and frags.items[0].index == 0 and !frags.items[0].in_head and frags.items[0].offset != null)
         earliest = frags.items[0];
+    var read_fails_at: ?usize = null;
+    if (earliest != null and frags.items.len != 0) {
+        const last = frags.items[frags.items.len - 1];
+        if (last.index > 0 and (last.offset == null or last.corrupt)) read_fails_at = last.index;
+    }
     if (covered > size) try problems.append(arena, try std.fmt.allocPrint(arena, "the fragments hold {d} bytes, more than the object size {d}", .{ covered, size }));
     if (covered == size and alternate != null and frags.items.len != 0) {
         const last = frags.items[frags.items.len - 1].index;
@@ -307,6 +326,7 @@ pub fn chain(arena: std.mem.Allocator, cache: *Cache, head: *const Head, alt: us
         .complete = covered >= want.end and problems.items.len == 0,
         .problems = problems.items,
         .earliest = earliest,
+        .read_fails_at = read_fails_at,
     };
 }
 
@@ -351,6 +371,15 @@ pub const BodyReader = struct {
     /// (`closed > 0`), after the body or when none was sent.
     started: bool = false,
     failed: bool = false,
+    /// With a store: called when a later fragment is gone where reading
+    /// reaches it, as ATS's read then removes the earliest fragment's
+    /// entry (`openReadReadDone`, "truncated .. clearing").
+    on_truncated: ?Truncated = null,
+
+    pub const Truncated = struct {
+        ctx: *anyopaque,
+        call: *const fn (ctx: *anyopaque, stripe: *Stripe, earliest: Fragment) void,
+    };
 
     pub const Error = error{
         /// A fragment is missing (the chain was incomplete).
@@ -442,8 +471,28 @@ pub const BodyReader = struct {
     }
 
     /// With a writer: fragment `f` (not the earliest) found again where
-    /// reading reaches it, and read whole.
+    /// reading reaches it, and read whole. When it is gone (or its first
+    /// valid candidate corrupt), ATS's read probes once more and, finding
+    /// nothing, fails and removes the earliest fragment's entry
+    /// (`openReadReadDone`): `on_truncated`.
     fn loadLater(r: *BodyReader, f: Fragment) (Error || error{OutOfMemory})!void {
+        r.loadLaterOnce(f) catch |err| {
+            if (err == error.FragmentChanged) r.truncatedIfGone(f);
+            return err;
+        };
+    }
+
+    fn truncatedIfGone(r: *BodyReader, f: Fragment) void {
+        const t = r.on_truncated orelse return;
+        const e = r.chain.earliest orelse return;
+        var arena_probe: std.heap.ArenaAllocator = .init(r.cache.gpa);
+        defer arena_probe.deinit();
+        const p = r.cache.probe(arena_probe.allocator(), r.head.stripe, &f.key) catch return;
+        if (p.corruptFirst(&f.key) == null and p.hit(.fragment) != null) return;
+        t.call(t.ctx, r.head.stripe, e);
+    }
+
+    fn loadLaterOnce(r: *BodyReader, f: Fragment) (Error || error{OutOfMemory})!void {
         cache_mod.read_fault.at(r.cache.io, .fragment);
         var arena_probe: std.heap.ArenaAllocator = .init(r.cache.gpa);
         defer arena_probe.deinit();
@@ -451,6 +500,7 @@ pub const BodyReader = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.FragmentChanged,
         };
+        if (p.corruptFirst(&f.key) != null) return error.FragmentChanged;
         const found = p.hit(.fragment) orelse return error.FragmentChanged;
         var now = f;
         now.offset = found.offset;
