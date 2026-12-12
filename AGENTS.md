@@ -81,6 +81,7 @@ tools/fixture/check.sh                 # 31 checks against the fixtures; needs a
 ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 to 18 and 20 to 31 also start ATS on what cyclone wrote (18 and 20 to 31 need it; 31 a debug build)
 ATS_RELEASE=/path/to/release-ats ATS_PREFIX=... tools/fixture/check.sh   # check 30 also runs its wrong-magic cases on a Release ATS (a debug one asserts on them); checks 25 and 31 run again on it (RELEASE=1: no log counts, which a Release ATS does not write; about 10 minutes more)
 CYCLONE_DEVICES="/dev/loop0 /dev/loop1" ATS_PREFIX=... tools/fixture/check.sh   # check 29: block devices this user may overwrite (loop devices of 512- and 4096-byte sectors)
+tools/fixture/remote-check.sh HOST     # check.sh on another machine over ssh: this working tree synced there, built, run detached against its own ATS builds and fixtures (see the script for what it needs there); --follow HOST picks up a run under way
 ```
 
 `check.sh` needs `tests/fixtures/basic` (not committed). Making it needs an
@@ -123,7 +124,7 @@ without `tests/fixtures/wrapped` checks 15 to 22 and 24 to 31 are; without
 | `src/bin/` | the programs; `src/cli.zig` holds the shared options |
 | `src/testdata/` | golden data from the ATS harnesses (regenerate, never hand-edit) |
 | `tools/ats-keygen`, `tools/ats-httpinfo` | C++ harnesses linked against ATS's real functions; `alt_encode.zig` is the cyclone side of the encoder check |
-| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `check-revalidate.sh`, `check-stripes.sh`, `check-evacuate.sh`, `check-readers.sh`, `check-init.sh`, `check-dirload.sh`, `check-device.sh`, `check-readdrop.sh`, `check-rww.sh` (with `gate_origin.py`, an origin that holds bodies at a gate), `check-rwwhit.sh`, `ats-lib.sh` (their shared ATS helpers), `alts-lib.sh` (what checks 21 and 22 share: their scenarios run as parallel jobs, `JOBS` at a time, each with its own ATS port and runroot), `cut.py` (uploads cut off, stalled, head only or held at a gate, for checks 17 and 23), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
+| `tools/fixture/` | `origin.py`, `make-fixture.sh`, `check.sh`, `check-delete.sh`, `check-insert.sh`, `check-insert-wrapped.sh`, `check-store.sh`, `check-crash.sh`, `check-overwrite.sh`, `check-purge.sh`, `check-alternates.sh`, `check-revalidate.sh`, `check-stripes.sh`, `check-evacuate.sh`, `check-readers.sh`, `check-init.sh`, `check-dirload.sh`, `check-device.sh`, `check-readdrop.sh`, `check-rww.sh` (with `gate_origin.py`, an origin that holds bodies at a gate), `check-rwwhit.sh`, `ats-lib.sh` (their shared ATS helpers), `alts-lib.sh` (what checks 21 and 22 share: their scenarios run as parallel jobs, `JOBS` at a time, each with its own ATS port and runroot), `cut.py` (uploads cut off, stalled, head only or held at a gate, for checks 17 and 23), `remote-check.sh` (check.sh run on another machine), `bench.sh` (read throughput against ATS on the same cache; needs a Release ATS) and `wrapped.py` (which objects a wrapped stripe must still serve) |
 
 ## Golden data and the fixture
 
