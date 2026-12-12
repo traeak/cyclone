@@ -217,9 +217,7 @@ under way goes as ATS's read while writer does (`openReadFromWriter`,
   evaluates the conditionals or the range, and closes it unread.
   cyclone-d opens that read only with hit evacuation on (without it,
   opening and closing changes nothing), and answers the 304, 412 or 416
-  even when the open fails. (A 416 for an object cached already does not
-  hit-evacuate in cyclone-d: it is answered without reading the earliest
-  fragment, docs/format.md.) (ATS also forces the cleared `Dir` itself, a
+  even when the open fails. (ATS also forces the cleared `Dir` itself, a
   block at offset 0 that `evac_range` never takes: left out.) Checked by
   `tools/fixture/check-rwwhit.sh` (check 31) against a debug ATS master,
   below.

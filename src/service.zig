@@ -541,6 +541,11 @@ pub const Service = struct {
             if (res.outcome != .read) return jsonErrorCache(arena, 500, "error", &res.report);
         }
         if (res.outcome == .unsatisfiable) {
+            // ATS opened the read (head and earliest fragment) before
+            // `do_range_setup_if_necessary` found the range
+            // `NOT_SATISFIABLE`; `build_response_from_cache` answers 416
+            // with `INTERNAL_CACHE_NOOP`, the read closed unread.
+            try svc.touchUnranged(arena, req, key, res);
             const size = report.objectSize(&res.head.?, res.report.selected orelse 0);
             const fields = try arena.alloc(Field, 3);
             fields[0] = .{ .name = "Content-Range", .value = try std.fmt.allocPrint(arena, "bytes */{d}", .{size}) };
@@ -643,6 +648,18 @@ pub const Service = struct {
         var reader: object.BodyReader = .init(svc.cache, &res.head.?, res.chain.?);
         reader.open() catch {};
         reader.close();
+    }
+
+    /// `touch` for an unsatisfiable range: the alternate chosen read
+    /// again without the range, for its chain.
+    fn touchUnranged(svc: *Service, arena: std.mem.Allocator, req: Request, key: *const CacheKey, res: *const report.ObjectResult) !void {
+        const st = svc.store orelse return;
+        if (st.opts.hit_evacuate_percent == 0) return;
+        var q = svc.query(req, null);
+        q.alt = res.report.selected orelse return;
+        q.select = false;
+        var r = try report.readObject(arena, svc.cache, key, req.target, q);
+        if (r.outcome == .read) svc.touch(&r);
     }
 
     /// With a store and hit evacuation, a read from a store under way

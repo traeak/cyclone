@@ -1089,8 +1089,8 @@ of the body was pulled; the entries are checked valid
 before forcing with laps counted (`dir.stillValid`), stricter than
 `dir_valid`; an unsatisfiable
 range is answered without reading the earliest fragment (see "A read that
-finds no first fragment"), so it does not hit-evacuate (a read following
-a store does, as ATS's: docs/service.md); the run since the last sync is checked again
+finds no first fragment"), the alternate then read again without the
+range for hit evacuation (`touchUnranged`); the run since the last sync is checked again
 before each buffer is written, since readers can add to what evacuation
 writes after a store was checked.
 
@@ -1117,11 +1117,16 @@ client after 3 s at 60 KB/s, the same (negative control, done by hand:
 forced whatever the close, cyclone-d evacuates five Docs and serves the
 object). Ranges read by cyclone-d --writable inside the first fragment,
 in the second, across their boundary and at the end are the object's
-bytes. Unit tests: a reader's block
+bytes. A 416 (a range past the end) and a 304 (If-Modified-Since)
+answered from the cache, with hit evacuation at 10%: ATS answers them
+from its read (only-if-cached, so not from the origin) and evacuates the
+same five Docs, one refiled, and serves the object after; cyclone-d the
+same (negative control: before `touchUnranged`, the 416 evacuated
+nothing and the object was lost). Unit tests: a reader's block
 evacuated and left, its fragments moved; released while its Doc is read;
 taken over by a scan; the hit window around the stripe's end. Not reached
-by a check: a 304 or 412 counting as a hit for a cached object (check 31
-reaches it, and a 416, for a read following a store); several readers of one
+by a check: a 412 counting as a hit for a cached object (check 31
+reaches it for a read following a store); several readers of one
 object.
 
 ### Adding an alternate to a cached object (`CacheVC::updateVector`)

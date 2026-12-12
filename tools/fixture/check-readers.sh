@@ -44,6 +44,11 @@
 #     for a read its client gives up (closed with an error: closed < 0).
 #     Ranges read by cyclone-d --writable across the fragment boundary are
 #     the object's bytes.
+#  5. A 416 (a range past the end) and a 304 (If-Modified-Since now)
+#     answered from the cache, only-if-cached, hit evacuation 10%: ATS
+#     opens its read before it looks at the range or conditionals and
+#     closes it unread, so it evacuates the five Docs and serves the
+#     object after, as for the read whole; cyclone-d the same.
 #
 # Ends with "N problems". KEEP=1 keeps the scratch directory.
 set -eu
@@ -113,10 +118,20 @@ fills() {
   grep -F -e "$target	" -f "$tmp/fill" "$tmp/$1.got" | cut -f1,2 | sort
 }
 
+# answer_header r416|c304: the request field for a 416 (a range past the
+# end) or a 304 (If-Modified-Since now).
+answer_header() {
+  if [ "$1" = r416 ]; then
+    echo 'Range: bytes=99999999-'
+  else
+    echo "If-Modified-Since: $(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S GMT')"
+  fi
+}
 pget() { curl -s -o /dev/null -w '%{http_code}' -H 'Host: origin.test' "http://127.0.0.1:$proxy_port$1"; }
-# ats_case NAME slow|fast|abort [VAR=VALUE...]: ATS on a copy reading
+# ats_case NAME slow|fast|abort|r416|c304 [VAR=VALUE...]: ATS on a copy reading
 # /large/31 (at 60 KB/s, flow control on, while it caches the eight; at
-# full speed, before them; or given up after 3 s at 60 KB/s, before them), then asked for it again with only-if-cached; the
+# full speed, before them; or given up after 3 s at 60 KB/s, before them;
+# or answering 416 or 304 for it, before them), then asked for it again with only-if-cached; the
 # body in NAME.body, its status and curl's exit in NAME.code and NAME.rc,
 # the second answer in NAME.again; Docs evacuated, held by readers and
 # filed from the lookaside in NAME.ev, NAME.held, NAME.fixed.
@@ -134,6 +149,12 @@ ats_case() {
   rate=
   [ "$mode" = slow ] && rate="--limit-rate 60k"
   [ "$mode" = abort ] && rate="--limit-rate 60k --max-time 3"
+  if [ "$mode" = r416 ] || [ "$mode" = c304 ]; then
+    # only-if-cached: an answer ATS would get from the origin is a 504.
+    curl -s -H 'Host: origin.test' -H 'Cache-Control: only-if-cached' -H "$(answer_header "$mode")" -o "$tmp/$name.body" -w '%{http_code}' "http://127.0.0.1:$proxy_port/large/31" > "$tmp/$name.code" || true
+    echo 0 > "$tmp/$name.rc"
+    settle
+  else
   curl -s $rate -H 'Host: origin.test' -o "$tmp/$name.body" -w '%{http_code}' "http://127.0.0.1:$proxy_port/large/31" > "$tmp/$name.code" &
   get_pid=$!
   if [ "$mode" = slow ]; then
@@ -146,6 +167,7 @@ ats_case() {
     if wait "$get_pid"; then echo 0 > "$tmp/$name.rc"; else echo $? > "$tmp/$name.rc"; fi
     get_pid=
     settle
+  fi
   fi
   for u in $(cat "$tmp/fill"); do
     c=$(pget "/${u#*://*/}")
@@ -200,10 +222,10 @@ stores() { # NAME
     [ "$c" = 201 ] || problem "$1: PUT $u: $c $(cat "$tmp/put.json")"
   done
 }
-# cyc_case NAME paused FAULT | NAME fast|abort ARGS...: cyclone-d on a
+# cyc_case NAME paused FAULT | NAME fast|abort|r416|c304 ARGS...: cyclone-d on a
 # copy: a GET of /large/31 paused before its second fragment is looked up
 # while the eight are stored, then resumed; or a GET at full speed (or
-# given up after 3 s at 60 KB/s), then the stores. Then a GET of it again (NAME.again, its body NAME.body2); the
+# given up after 3 s at 60 KB/s, or answered 416 or 304), then the stores. Then a GET of it again (NAME.again, its body NAME.body2); the
 # evacuation counts cyclone-d logged in NAME.ev, NAME.held, NAME.fixed.
 cyc_case() {
   name=$1
@@ -228,7 +250,10 @@ cyc_case() {
     start_d "$tmp/$name" "$name" -- "$@"
     rate=
     [ "$mode" = abort ] && rate="--limit-rate 60k --max-time 3"
-    if curl -s $rate -o "$tmp/$name.body" -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$target")" > "$tmp/$name.code"; then echo 0 > "$tmp/$name.rc"; else echo $? > "$tmp/$name.rc"; fi
+    if [ "$mode" = r416 ] || [ "$mode" = c304 ]; then
+      curl -s -H "$(answer_header "$mode")" -o "$tmp/$name.body" -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$target")" > "$tmp/$name.code" || true
+      echo 0 > "$tmp/$name.rc"
+    elif curl -s $rate -o "$tmp/$name.body" -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$target")" > "$tmp/$name.code"; then echo 0 > "$tmp/$name.rc"; else echo $? > "$tmp/$name.rc"; fi
     stores "$name"
   fi
   curl -s -o "$tmp/$name.body2" -w '%{http_code}' "http://127.0.0.1:$dport/v1/body?url=$(enc "$target")" > "$tmp/$name.again"
@@ -347,5 +372,22 @@ if [ "$(cat "$tmp/lim.again")" = 504 ] && [ "$(cat "$tmp/lim.ev")" = 0 ] && [ "$
 else
   problem "hit evacuation with a size limit: ATS $(cat "$tmp/lim.ev") evacuated, then $(cat "$tmp/lim.again"); cyclone-d $(cat "$tmp/dlim.ev"), then $(cat "$tmp/dlim.again")"
 fi
+# A 416 and a 304 answered from the cache: ATS opens the read (the head
+# and the earliest fragment read) before it looks at the conditionals or
+# the range (build_response_from_cache: INTERNAL_CACHE_NOOP) and closes
+# it unread, with closed > 0, so it forces the vector and the earliest
+# fragment as for the read whole.
+for c in "416 r416" "304 c304"; do
+  set -- $c
+  ats_case "h$1" "$2" PROXY_CONFIG_CACHE_HIT_EVACUATE_PERCENT=10
+  cyc_case "d$1" "$2" --hit-evacuate-percent 10
+  a="$(cat "$tmp/h$1.code"), $(cat "$tmp/h$1.ev") evacuated, $(cat "$tmp/h$1.held") held, $(cat "$tmp/h$1.fixed") refiled, then $(cat "$tmp/h$1.again" | sed 's/504/miss/; s/200/served/')"
+  d="$(cat "$tmp/d$1.code"), $(cat "$tmp/d$1.ev") evacuated, $(cat "$tmp/d$1.held") held, $(cat "$tmp/d$1.fixed") refiled, then $(cat "$tmp/d$1.again" | sed 's/404/miss/; s/200/served/')"
+  if [ "$(cat "$tmp/h$1.code")" = "$1" ] && [ "$a" = "$d" ]; then
+    echo "hit evacuation 10%, /large/31 answered $a, by ATS and cyclone-d"
+  else
+    problem "hit evacuation, a $1 from the cache: ATS $a; cyclone-d $d"
+  fi
+done
 
 echo "$problems problems"
