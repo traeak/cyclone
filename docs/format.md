@@ -208,8 +208,8 @@ in span order. Then `cplist_reconfigure`:
   or its `spans:` entries' sizes); ATS then reads the largest of the
   volume's stripes, of which there is none, and crashes at every start
   (Debug: the assertion `cp->disk_stripes[sorted_vols[gndisks - 1]]`;
-  Release: SIGSEGV in `cplist_reconfigure`; reproduced on the 11.0.0
-  builds check 27 runs, the code that of 5c9ba32006 too). `cyc-init` and `cyclone-d
+  Release: SIGSEGV in `cplist_reconfigure`; ATS master at 2bae2ed8a7,
+  both builds). `cyc-init` and `cyclone-d
   --writable --storage` refuse that layout; under 128 MB the volume is
   made nothing and ATS goes on, as they do. Checked by check 27 on new
   spans and on spans laid out already.
@@ -226,7 +226,7 @@ in span order. Then `cplist_reconfigure`:
 - **A crash.** A span made exclusive to a volume while other volumes have
   stripes on it is cleared for that volume, but the others keep their
   `DiskStripe` for it, whose blocks are now the exclusive volume's; ATS
-  master (5c9ba32006, Debug and Release) writes the headers and then
+  master (5c9ba32006 and 2bae2ed8a7, Debug and Release) writes the headers and then
   crashes in `build_vol_hash_table` (SIGSEGV), at every start. `cyc-init
   --update` refuses any layout leaving a volume such a record.
 
@@ -1448,8 +1448,8 @@ then nothing could check it: ATS logs a writer only when it is copied
 cannot be told from arrival order. What it changes is the order of Docs
 in the buffer and how long the read waits; `openReadVecWrite` files the
 new head and a moved resident alternate either way, so nothing is lost.
-(ATS 5c9ba32006, `StripeSM.cc` and `CacheWrite.cc`; the same in the
-11.0.0 builds the checks run.)
+(ATS master 5c9ba32006 and 2bae2ed8a7, `StripeSM.cc` and
+`CacheWrite.cc`.)
 
 ### Entries a read removes
 
@@ -1693,7 +1693,7 @@ it; cyclone's fields print as `Name: value`), and the empty slots and stale
 accelerators that deleted fields leave behind.
 
 Verified against ATS (`tools/ats-httpinfo/build.sh`, ATS master at
-5c9ba32006, December 2026): `marshalq.cc` parses
+2bae2ed8a7, December 2026; at 5c9ba32006 before, the output the same): `marshalq.cc` parses
 266 generated cases (`gen-marshal-cases.py`: field blocks, duplicates,
 about 130 Cache-Control and Pragma cases, 6 with targeted headers, 41 URLs,
 status lines, fragment tables, 60 random mixes; 3 more URLs ATS's parser
@@ -1797,7 +1797,7 @@ Verified two ways. `tools/ats-httpinfo/selectq.cc` runs ATS's own
 functions, `CalcVariability`, `match_content_encoding` and
 `mime_parse_date` on the cases from `gen-select-cases.py`; the unit tests
 replay its output (`src/testdata/select_golden.txt`, 813 cases and 27 dates,
-from ATS master at 5c9ba32006).
+from ATS master at 2bae2ed8a7, as at 5c9ba32006).
 40,000 further random cases also matched. And `make-fixture.sh` asks the live
 ATS for 29 variants of three objects with `Cache-Control: only-if-cached`;
 check 9 confirms `cyc-doc object --select` picks the alternate whose body

@@ -392,11 +392,9 @@ pub const Error = error{
     /// its skip and header), so `fillExclusiveDisks` made none. ATS then
     /// takes the grow path of `cplist_reconfigure` (`cp->size` below the
     /// size configured) and reads the largest of the volume's stripes on
-    /// the spans, of which there is none (5c9ba32006: CacheProcessor.cc
-    /// 1065 and 1066). Reproduced on the ATS 11.0.0 builds check 27 runs
-    /// (whose `cplist_reconfigure` differs from 5c9ba32006's only in
-    /// `create_volume`'s `next_disk`): the assertion
-    /// `cp->disk_stripes[sorted_vols[gndisks - 1]]` fails (Debug) or
+    /// the spans, of which there is none (CacheProcessor.cc 1068 and 1069
+    /// at 2bae2ed8a7): ATS master, Debug and Release, fails the assertion
+    /// `cp->disk_stripes[sorted_vols[gndisks - 1]]` (Debug) or takes
     /// SIGSEGV (Release) at every start. This is the only way
     /// to that path, as a volume with stripes is never grown (above), so
     /// it is refused and there is nothing more of it to port.
@@ -405,8 +403,8 @@ pub const Error = error{
     /// cleared for another volume (`fillExclusiveDisks` on a span other
     /// volumes have stripes on): ATS's `DiskStripe` for them survives, its
     /// blocks now another volume's. The case reproduced (a span shared by
-    /// two volumes made exclusive to one) crashes ATS master 5c9ba32006,
-    /// Debug and Release, at every start (`build_vol_hash_table`, SIGSEGV)
+    /// two volumes made exclusive to one) crashes ATS master (5c9ba32006
+    /// and 2bae2ed8a7), Debug and Release, at every start (`build_vol_hash_table`, SIGSEGV)
     /// after it writes the headers; any other would at best give the volume
     /// stripes that are another's. Refused.
     AtsCrashes,
