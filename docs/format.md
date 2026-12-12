@@ -1119,7 +1119,8 @@ in the second, across their boundary and at the end are the object's
 bytes. Unit tests: a reader's block
 evacuated and left, its fragments moved; released while its Doc is read;
 taken over by a scan; the hit window around the stripe's end. Not reached
-by a check: a 304 or 412 counting as a hit; several readers of one
+by a check: a 304 or 412 counting as a hit for a cached object (check 31
+reaches it for a read following a store); several readers of one
 object.
 
 ### Adding an alternate to a cached object (`CacheVC::updateVector`)

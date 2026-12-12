@@ -577,10 +577,12 @@ pub const Service = struct {
         const status: u16 = @intCast(@max(0, f.status));
         const code = conditional.evaluate(req.fields, f.fields, status, f.received);
         const ranged = range != null and code == 200 and conditional.ifRangeValid(req.fields, f.fields);
-        // Not ported: ATS's read from the writer is opened (its earliest
-        // fragment read) and closed for a 304 or 412 too, which in phase 0
-        // with hit evacuation forces the earliest fragment (`touch` does
-        // it for a cached object); not checked against ATS, so left out.
+        // ATS answers these from its read from the writer too, opened
+        // (`openReadFromWriter` waits for the writer's first fragment,
+        // then `openReadStartEarliest` reads the earliest Doc before
+        // `CACHE_EVENT_OPEN_READ`) and closed: with hit evacuation, in
+        // phase 0, the earliest fragment is forced (`Reader.close`).
+        if (code == 304 or code == 412) svc.touchWriter(key, f);
         switch (code) {
             304 => return notModified(arena, svc.cache.io, key_text, null, f.fields),
             412 => return preconditionFailed(arena, svc.cache.io),
@@ -635,6 +637,16 @@ pub const Service = struct {
         const st = svc.store orelse return;
         if (st.opts.hit_evacuate_percent == 0) return;
         var reader: object.BodyReader = .init(svc.cache, &res.head.?, res.chain.?);
+        reader.open() catch {};
+        reader.close();
+    }
+
+    /// With a store and hit evacuation, a read from a store under way
+    /// opened and closed, sending nothing: `touch` for `fromWriter`.
+    fn touchWriter(svc: *Service, key: *const CacheKey, f: store_mod.Follow) void {
+        const st = svc.store orelse return;
+        if (st.opts.hit_evacuate_percent == 0) return;
+        var reader: follow.Reader = .init(svc.cache, f.stripe, f.hook, key.*, f.owner, f.earliest, f.body_len, .{ .start = 0, .end = 0 });
         reader.open() catch {};
         reader.close();
     }

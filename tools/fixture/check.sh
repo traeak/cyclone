@@ -884,7 +884,8 @@ fi
 #     read from a writer forces the earliest fragment in phase 0 and
 #     nothing in phase 1 (its first_dir is a cleared Dir), never the
 #     vector; cyclone-d evacuates as many Docs as ATS when the writes lap
-#     the stripe, in each phase and with no read (the control). Needs a
+#     the stripe, in each phase, for a read answered 304 or 412, and
+#     with no read (the control). Needs a
 #     debug ATS (its cache_evac lines) and the wrapped fixture.
 if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
   out=$("$(dirname "$0")/check-rwwhit.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true

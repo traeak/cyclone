@@ -211,14 +211,19 @@ under way goes as ATS's read while writer does (`openReadFromWriter`,
   limit against the writer's length), has its earliest fragment
   evacuated ahead of the writes when the stripe is in phase 0 as it
   closes, and nothing in phase 1; never the vector, so the object is lost
-  all the same once the writes pass its head. (ATS also forces the cleared `Dir` itself, a
+  all the same once the writes pass its head. A 304 or 412 answered
+  from such a read does the same: ATS opens the read (waiting for the
+  first fragment, then reading the earliest Doc) before it evaluates
+  the conditionals, and closes it unread. cyclone-d opens that read
+  only with hit evacuation on (without it, opening and closing changes
+  nothing), and answers the 304 or 412 even when the open fails. (ATS also forces the cleared `Dir` itself, a
   block at offset 0 that `evac_range` never takes: left out.) Checked by
   `tools/fixture/check-rwwhit.sh` (check 31) against a debug ATS master,
   below.
 - Not ported: a header update (`PATCH`) or alternate delete
   under way (they are written whole under the stripe's lock, so a read
-  never meets one); hit evacuation for a 304 or 412 answered from such a
-  read (ATS opens and closes the read for them too; not checked);
+  never meets one); hit evacuation for a 416 answered from such a read
+  (ATS opens its read before it looks at the range; not checked);
   reading the body of a store that ended from its buffers (cyclone files
   the store before it ends). `/v1/object`, lookups and reads with `alt`
   read the directory alone.
@@ -243,7 +248,8 @@ whole and not the one cut off, and every recorded object as cyclone
 predicts after the recovery; objects stored with a read following them
 lie at the same offsets as stored with none. `--read-while-writer 0` is
 ATS's own setting, not a control for the early buffer write. Not reached
-by a check: conditionals on a store under way, a read choosing an older
+by a check: conditionals on a store under way other than
+If-Modified-Since (304) and If-Match (412), which check 31 sends, a read choosing an older
 alternate while a store adds another, several reads of one store, a read
 waiting at SIGTERM; the window in which a store ends between a read's
 lookup and its wait (the read looks once more) is from the source.
@@ -255,12 +261,14 @@ then 34 objects of 4 MB that lap the 128 MB stripe. With the stripe in
 phase 1 (the fixture as it is), ATS marks the read (`cache_hit_evac`) and
 evacuates nothing; in phase 0 (13 objects first) it evacuates 3 Docs,
 the earliest fragment and those after it, one earliest fragment filed
-from the lookaside; with no second GET, nothing
+from the lookaside; the same with the second GET answered 304
+(If-Modified-Since) or 412 (If-Match); with no second GET, nothing
 (the control). Its object is lost after the lap in each. cyclone-d with
 the same stores as PUTs evacuates as many Docs in each case, as many held
 by a reader and refiled, and loses the object too. Negative controls by hand: forcing in both phases (phase 1:
 3 Docs, ATS 0) and never forcing (phase 0: 0, ATS 3) each fail the
-check.
+check, and so does leaving out the read for a 304 or 412 (0 Docs, ATS 3
+in each).
 
 ### Conditional requests
 
