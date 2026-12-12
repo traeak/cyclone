@@ -789,8 +789,8 @@ fi
 #     --writable does the same: the read finishes, the same Docs
 #     evacuated, the same fragment keys after, ATS serving the same; with
 #     hit evacuation (10%), the object read kept, as ATS keeps it, and not
-#     past the size limit or for a read given up, and kept for a 416 or
-#     304 answered from the cache; ranges read whole.
+#     past the size limit or for a read given up, and kept for a 416,
+#     304 or 412 answered from the cache; ranges read whole.
 #     Negative control: readers holding nothing, the
 #     read cut short. Needs ATS and the wrapped fixture.
 if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
