@@ -792,12 +792,21 @@ fi
 #     past the size limit or for a read given up, and kept for a 416,
 #     304 or 412 answered from the cache; ranges read whole.
 #     Negative control: readers holding nothing, the
-#     read cut short. Needs ATS and the wrapped fixture.
+#     read cut short. Needs ATS and the wrapped fixture. With ATS_RELEASE,
+#     run on the Release ATS too (RELEASE=1: no log counts compared).
 if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
   out=$("$(dirname "$0")/check-readers.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
   echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
   n=$(echo "$out" | sed -n 's/^cyc: Docs \([0-9]*\) evacuated.*/\1/p')
-  check "readers' objects evacuated as ATS evacuates them (${n:-?} Docs for a reader)" "0 problems" "$(echo "$out" | tail -1)"
+  got=$(echo "$out" | tail -1)
+  rel=
+  if [ -n "${ATS_RELEASE:-}" ]; then
+    rout=$(RELEASE=1 "$(dirname "$0")/check-readers.sh" "$wfix" "$ATS_RELEASE" 2>&1) || true
+    echo "$rout" | grep -e '^problem' | sed 's/^/  Release: /' >&2 || true
+    rel=", and on a Release ATS"
+    if [ "$(echo "$rout" | tail -1)" != "0 problems" ]; then got="$got; Release: $(echo "$rout" | tail -1)"; fi
+  fi
+  check "readers' objects evacuated as ATS evacuates them (${n:-?} Docs for a reader)$rel" "0 problems" "$got"
 else
   echo "skip  readers' objects evacuated (needs ATS_PREFIX and $wfix)"
 fi
@@ -886,12 +895,22 @@ fi
 #     nothing in phase 1 (its first_dir is a cleared Dir), never the
 #     vector; cyclone-d evacuates as many Docs as ATS when the writes lap
 #     the stripe, in each phase, for a read answered 304, 412 or 416, and
-#     with no read (the control). Needs a
-#     debug ATS (its cache_evac lines) and the wrapped fixture.
+#     with no read (the control); the entries left after the lap the
+#     same. Needs a debug ATS (its cache_evac lines) and the wrapped
+#     fixture. With ATS_RELEASE, run on the Release ATS too (RELEASE=1:
+#     the entries left compared, not the log counts).
 if [ -n "${ATS_PREFIX:-}" ] && [ -d "$wfix" ]; then
   out=$("$(dirname "$0")/check-rwwhit.sh" "$wfix" "$ATS_PREFIX" 2>&1) || true
   echo "$out" | grep -e '^problem' | sed 's/^/  /' >&2 || true
-  check "hit evacuation for a read following a store, as ATS's" "0 problems" "$(echo "$out" | tail -1)"
+  got=$(echo "$out" | tail -1)
+  rel=
+  if [ -n "${ATS_RELEASE:-}" ]; then
+    rout=$(RELEASE=1 "$(dirname "$0")/check-rwwhit.sh" "$wfix" "$ATS_RELEASE" 2>&1) || true
+    echo "$rout" | grep -e '^problem' | sed 's/^/  Release: /' >&2 || true
+    rel=", and on a Release ATS"
+    if [ "$(echo "$rout" | tail -1)" != "0 problems" ]; then got="$got; Release: $(echo "$rout" | tail -1)"; fi
+  fi
+  check "hit evacuation for a read following a store, as ATS's$rel" "0 problems" "$got"
 else
   echo "skip  hit evacuation for a read following a store (needs ATS_PREFIX and $wfix)"
 fi

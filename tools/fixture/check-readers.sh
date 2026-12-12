@@ -50,6 +50,12 @@
 #     closes it unread, so it evacuates the five Docs and serves the
 #     object after, as for the read whole; cyclone-d the same.
 #
+# RELEASE=1 for a Release ATS, whose cache_evac and dir_lookaside lines
+# are compiled out (DDbg): the Docs evacuated, held and refiled are not
+# compared, only the reads, the fragment keys, what is served after the
+# writes, and ATS on cyclone-d's copy. That shows whether ATS evacuated,
+# not how many Docs.
+#
 # Ends with "N problems". KEEP=1 keeps the scratch directory.
 set -eu
 
@@ -269,7 +275,9 @@ cyc_case() {
 alike() {
   a="$(cat "$tmp/$1.ev") evacuated, $(cat "$tmp/$1.held") held, $(cat "$tmp/$1.fixed") refiled"
   c="$(cat "$tmp/$2.ev") evacuated, $(cat "$tmp/$2.held") held, $(cat "$tmp/$2.fixed") refiled"
-  if [ "$a" = "$c" ]; then
+  if [ -n "${RELEASE:-}" ]; then
+    echo "$2: Docs $c (not compared: a Release ATS logs none)"
+  elif [ "$a" = "$c" ]; then
     echo "$2: Docs $c, as ATS ($1)"
   else
     problem "$2: Docs $c; ATS ($1): $a"
@@ -301,7 +309,7 @@ if whole ats; then
 else
   problem "ATS: /large/31: $(said ats)"
 fi
-[ "$(cat "$tmp/ats.held")" -gt 0 ] || problem "ATS evacuated nothing for the reader"
+if [ -z "${RELEASE:-}" ] && [ "$(cat "$tmp/ats.held")" -le 0 ]; then problem "ATS evacuated nothing for the reader"; fi
 [ "$(cat "$tmp/ats.again")" = 504 ] || problem "ATS: /large/31 after the writes: $(cat "$tmp/ats.again") with only-if-cached, not a miss (504)"
 
 # 2. cyclone-d, the reader paused.
@@ -383,6 +391,10 @@ for c in "416 r416" "304 c304" "412 c412"; do
   cyc_case "d$1" "$2" --hit-evacuate-percent 10
   a="$(cat "$tmp/h$1.code"), $(cat "$tmp/h$1.ev") evacuated, $(cat "$tmp/h$1.held") held, $(cat "$tmp/h$1.fixed") refiled, then $(cat "$tmp/h$1.again" | sed 's/504/miss/; s/200/served/')"
   d="$(cat "$tmp/d$1.code"), $(cat "$tmp/d$1.ev") evacuated, $(cat "$tmp/d$1.held") held, $(cat "$tmp/d$1.fixed") refiled, then $(cat "$tmp/d$1.again" | sed 's/404/miss/; s/200/served/')"
+  if [ -n "${RELEASE:-}" ]; then
+    a="$(cat "$tmp/h$1.code"), then $(cat "$tmp/h$1.again" | sed 's/504/miss/; s/200/served/')"
+    d="$(cat "$tmp/d$1.code"), then $(cat "$tmp/d$1.again" | sed 's/404/miss/; s/200/served/')"
+  fi
   if [ "$(cat "$tmp/h$1.code")" = "$1" ] && [ "$a" = "$d" ]; then
     echo "hit evacuation 10%, /large/31 answered $a, by ATS and cyclone-d"
   else

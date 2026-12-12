@@ -270,7 +270,17 @@ the same stores as PUTs evacuates as many Docs in each case, as many held
 by a reader and refiled, and loses the object too. Negative controls by hand: forcing in both phases (phase 1:
 3 Docs, ATS 0) and never forcing (phase 0: 0, ATS 3) each fail the
 check, and so does leaving out the read for a 304, 412 or 416 (0 Docs,
-ATS 3 in each).
+ATS 3 in each). The entries left for the object after the lap (its Docs
+carry its length) are compared too: one in phase 0 and for the 304, 412
+and 416 (its last fragment, refiled, at the same offset after ATS's
+writes and cyclone-d's), none in phase 1 or with no second GET.
+
+A Release ATS logs none of the lines counted (`DDbg` is compiled out
+without `DEBUG`), so with `ATS_RELEASE` checks 25 and 31 also run on it
+with `RELEASE=1`, comparing what a Release build shows: the answers,
+what is served or lost after the writes, the fragment keys and ATS on
+cyclone-d's copy (check 25), and the entries left (check 31). That shows
+whether ATS evacuated, not how many Docs.
 
 ### Conditional requests
 

@@ -79,7 +79,7 @@ zig build dev                          # alt-encode, which tools/ats-httpinfo/bu
 zig fmt src                            # before committing
 tools/fixture/check.sh                 # 31 checks against the fixtures; needs a build first
 ATS_PREFIX=/path/to/ats tools/fixture/check.sh   # checks 13, 14, 16 to 18 and 20 to 31 also start ATS on what cyclone wrote (18 and 20 to 31 need it; 31 a debug build)
-ATS_RELEASE=/path/to/release-ats ATS_PREFIX=... tools/fixture/check.sh   # check 30 also runs its wrong-magic cases on a Release ATS (a debug one asserts on them)
+ATS_RELEASE=/path/to/release-ats ATS_PREFIX=... tools/fixture/check.sh   # check 30 also runs its wrong-magic cases on a Release ATS (a debug one asserts on them); checks 25 and 31 run again on it (RELEASE=1: no log counts, which a Release ATS does not write; about 10 minutes more)
 CYCLONE_DEVICES="/dev/loop0 /dev/loop1" ATS_PREFIX=... tools/fixture/check.sh   # check 29: block devices this user may overwrite (loop devices of 512- and 4096-byte sectors)
 ```
 

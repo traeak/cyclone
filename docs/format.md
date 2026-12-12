@@ -1115,7 +1115,9 @@ serving it). With a size limit of 3000000 bytes (the object has 3272797),
 neither evacuates anything, and both miss; with the read given up by its
 client after 3 s at 60 KB/s, the same (negative control, done by hand:
 forced whatever the close, cyclone-d evacuates five Docs and serves the
-object). Ranges read by cyclone-d --writable inside the first fragment,
+object). On a Release ATS (`ATS_RELEASE`, the script's `RELEASE=1`) the
+counts are not compared, as it logs none; the reads, fragment keys,
+what is served after and ATS on cyclone-d's copy are. Ranges read by cyclone-d --writable inside the first fragment,
 in the second, across their boundary and at the end are the object's
 bytes. A 416 (a range past the end), a 304 (If-Modified-Since) and a
 412 (If-Match) answered from the cache, with hit evacuation at 10%: ATS answers them

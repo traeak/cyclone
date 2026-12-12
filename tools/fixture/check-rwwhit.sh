@@ -34,6 +34,16 @@
 # of them earliest fragments held by a reader and refiled from the
 # lookaside, and the object lost.
 #
+# In each, the entries left for the object after the lap (its Docs
+# carry its length: offset and length of each) are the same in ATS's
+# copy and cyclone-d's, none in p1 and alone, some in the others: the
+# evacuation seen on disk.
+#
+# RELEASE=1 for a Release ATS, whose cache_evac and cache_hit_evac lines
+# are compiled out (DDbg): the counts and marks are not compared, only
+# the answers, the object lost, and the entries left. That shows whether
+# ATS evacuated, not how many Docs.
+#
 # Ends with "N problems". KEEP=1 keeps the scratch directory.
 set -eu
 
@@ -62,6 +72,14 @@ origin_pid=$!
 enc() { echo "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's|/|%2F|g' -e 's/?/%3F/g' -e 's/&/%26/g'; }
 len=3000000
 big=4000000
+# left DIR: "offset:length" of each directory entry whose Doc is the
+# object's (its length $len), sorted, on one line.
+left() {
+  "$bin/cyc-doc" dir $(spans_of "$1") --entries --docs 2>/dev/null |
+    awk -v want=" object $len " '/first_key/ { if (index($0, want)) { for (i = 1; i <= NF; i++) if ($i == "len") l = $(i + 1); print off ":" l } next } { off = $4 }' |
+    sort | tr '\n' ' ' | sed 's/ $//'
+  echo
+}
 
 # --- ATS ---
 # cond MODE: the second GET's conditional header for MODE (304, 412), if any.
@@ -127,7 +145,8 @@ ats_case() {
     "http://127.0.0.1:$proxy_port/rww/x$1?len=$len&sent=1500000" > "$tmp/$1.after" || true
   stop_ats "$tmp/$1.ts"
   phase=$("$bin/cyc-doc" stripe $(spans_of "$tmp/$1") 2>/dev/null | sed -n 's/^write_pos .* phase \([01]\),.*/\1/p')
-  echo "  ATS $1: read marked $(cat "$tmp/$1.marked") time(s), $(cat "$tmp/$1.ev") Docs evacuated ($(cat "$tmp/$1.held") held, $(cat "$tmp/$1.fixed") refiled), the object after: $(cat "$tmp/$1.after"); phase at the end $phase"
+  left "$tmp/$1" > "$tmp/$1.left"
+  echo "  ATS $1: read marked $(cat "$tmp/$1.marked") time(s), $(cat "$tmp/$1.ev") Docs evacuated ($(cat "$tmp/$1.held") held, $(cat "$tmp/$1.fixed") refiled), the object after: $(cat "$tmp/$1.after"); phase at the end $phase; entries left: $(cat "$tmp/$1.left")"
 }
 ats_case p1 1
 ats_case p0 0
@@ -191,7 +210,8 @@ d_case() { # NAME 0|1 [alone|304|412|416]
   echo "${n:-0}" > "$tmp/c$1.held"
   n=$(echo "$line" | sed -n 's/.*, \([0-9]*\) earliest fragments refiled.*/\1/p')
   echo "${n:-0}" > "$tmp/c$1.fixed"
-  echo "  cyclone-d $1: $(cat "$tmp/c$1.ev") Docs evacuated ($(cat "$tmp/c$1.held") held, $(cat "$tmp/c$1.fixed") refiled), the object after: $(cat "$tmp/c$1.after")"
+  left "$tmp/c$1" > "$tmp/c$1.left"
+  echo "  cyclone-d $1: $(cat "$tmp/c$1.ev") Docs evacuated ($(cat "$tmp/c$1.held") held, $(cat "$tmp/c$1.fixed") refiled), the object after: $(cat "$tmp/c$1.after"); entries left: $(cat "$tmp/c$1.left")"
 }
 d_case p1 1
 d_case p0 0
@@ -213,21 +233,34 @@ done
 for c in p1 p0 alone n304 n412 n416; do
   a="$(cat "$tmp/$c.ev") evacuated, $(cat "$tmp/$c.held") held, $(cat "$tmp/$c.fixed") refiled"
   d="$(cat "$tmp/c$c.ev") evacuated, $(cat "$tmp/c$c.held") held, $(cat "$tmp/c$c.fixed") refiled"
-  if [ "$a" != "$d" ]; then problem "$c: ATS $a, cyclone-d $d"; fi
+  if [ -z "${RELEASE:-}" ] && [ "$a" != "$d" ]; then problem "$c: ATS $a, cyclone-d $d"; fi
+  if [ "$(cat "$tmp/$c.left")" != "$(cat "$tmp/c$c.left")" ]; then problem "$c: entries left after the lap: ATS $(cat "$tmp/$c.left"), cyclone-d $(cat "$tmp/c$c.left")"; fi
+  case $c in
+    p1 | alone) if [ -n "$(cat "$tmp/$c.left")" ]; then problem "$c: ATS left entries of the object ($(cat "$tmp/$c.left")); none expected"; fi ;;
+    *) if [ -z "$(cat "$tmp/$c.left")" ]; then problem "$c: ATS left no entry of the object (evacuated Docs expected)"; fi ;;
+  esac
   if [ "$(cat "$tmp/$c.after")" = 200 ]; then problem "$c: ATS still serves the object after the lap"; fi
   if [ "$(cat "$tmp/c$c.after")" = 200 ]; then problem "$c: cyclone-d still serves the object after the lap"; fi
 done
+if [ -z "${RELEASE:-}" ]; then
 if [ "$(cat "$tmp/p1.marked")" != 1 ] || [ "$(cat "$tmp/p0.marked")" != 1 ] || [ "$(cat "$tmp/n304.marked")" != 1 ] || [ "$(cat "$tmp/n412.marked")" != 1 ] || [ "$(cat "$tmp/n416.marked")" != 1 ]; then
   problem "ATS did not mark the following read for hit evacuation once in each case: $(cat "$tmp/p1.marked"), $(cat "$tmp/p0.marked"), $(cat "$tmp/n304.marked"), $(cat "$tmp/n412.marked"), $(cat "$tmp/n416.marked")"
+fi
 fi
 # A 416 could come from the origin (ATS tunnels a range it cannot serve
 # from the cache): the origin was asked once for the object.
 n=$(grep -c "^xn416 " "$tmp/o/requests" || true)
 if [ "$n" != 1 ]; then problem "n416: ATS asked the origin $n times for the object (once expected)"; fi
+if [ -z "${RELEASE:-}" ]; then
 if [ "$(cat "$tmp/p1.ev")" != 0 ]; then problem "phase 1: ATS evacuated $(cat "$tmp/p1.ev") Docs (none expected)"; fi
 for c in p0 n304 n412 n416; do
   if [ "$(cat "$tmp/$c.ev")" = 0 ]; then problem "$c: ATS evacuated nothing (the earliest fragment and those after it expected)"; fi
 done
 if [ "$(cat "$tmp/alone.ev")" != 0 ]; then problem "control: with no read, ATS evacuated $(cat "$tmp/alone.ev") Docs"; fi
-echo "phase 1: the read marked, nothing evacuated, by ATS and cyclone-d ($(cat "$tmp/cp1.ev")); phase 0: $(cat "$tmp/p0.ev") Docs evacuated ($(cat "$tmp/p0.held") held, $(cat "$tmp/p0.fixed") refiled) by ATS, $(cat "$tmp/cp0.ev") ($(cat "$tmp/cp0.held"), $(cat "$tmp/cp0.fixed")) by cyclone-d; with no read: $(cat "$tmp/alone.ev") and $(cat "$tmp/calone.ev"); a 304: $(cat "$tmp/n304.ev") and $(cat "$tmp/cn304.ev"); a 412: $(cat "$tmp/n412.ev") and $(cat "$tmp/cn412.ev"); a 416: $(cat "$tmp/n416.ev") and $(cat "$tmp/cn416.ev"); the object lost after the lap in each"
+fi
+if [ -n "${RELEASE:-}" ]; then
+  echo "Release ATS (no counts): entries left after the lap, ATS and cyclone-d alike: phase 1 $(cat "$tmp/p1.left" | wc -w), phase 0 $(cat "$tmp/p0.left" | wc -w), no read $(cat "$tmp/alone.left" | wc -w), a 304 $(cat "$tmp/n304.left" | wc -w), a 412 $(cat "$tmp/n412.left" | wc -w), a 416 $(cat "$tmp/n416.left" | wc -w); the object lost after the lap in each"
+else
+echo "phase 1: the read marked, nothing evacuated, by ATS and cyclone-d ($(cat "$tmp/cp1.ev")); phase 0: $(cat "$tmp/p0.ev") Docs evacuated ($(cat "$tmp/p0.held") held, $(cat "$tmp/p0.fixed") refiled) by ATS, $(cat "$tmp/cp0.ev") ($(cat "$tmp/cp0.held"), $(cat "$tmp/cp0.fixed")) by cyclone-d; with no read: $(cat "$tmp/alone.ev") and $(cat "$tmp/calone.ev"); a 304: $(cat "$tmp/n304.ev") and $(cat "$tmp/cn304.ev"); a 412: $(cat "$tmp/n412.ev") and $(cat "$tmp/cn412.ev"); a 416: $(cat "$tmp/n416.ev") and $(cat "$tmp/cn416.ev"); the object lost after the lap in each; entries left after the lap: phase 0 $(cat "$tmp/p0.left" | wc -w), a 304 $(cat "$tmp/n304.left" | wc -w), a 412 $(cat "$tmp/n412.left" | wc -w), a 416 $(cat "$tmp/n416.left" | wc -w), none in phase 1 or with no read"
+fi
 echo "$problems problems"
