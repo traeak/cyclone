@@ -25,6 +25,8 @@
 #         ATS's read from the writer is opened and closed for it too, the
 #         earliest fragment forced as for p0.
 #  n412   as p0, the second GET with If-Match "nope", answered 412: the same.
+#  n416   as p0, the second GET with a range past the end, answered 416
+#         from the cache (the origin asked once): the same.
 # In each, the object is lost after the lap: its vector was not forced.
 # cyclone-d --writable --hit-evacuate-percent 100 on more copies, the
 # uploads held the same way (cut.py), a GET following, the same objects
@@ -67,17 +69,18 @@ cond() {
   case "$1" in
     304) echo "If-Modified-Since: $(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S GMT')" ;;
     412) echo 'If-Match: "nope"' ;;
+    416) echo 'Range: bytes=4000000-' ;;
     *) echo 'X-None: 1' ;;
   esac
 }
 # want MODE: the second GET's expected status.
 want() {
   case "$1" in
-    304 | 412) echo "$1" ;;
+    304 | 412 | 416) echo "$1" ;;
     *) echo 200 ;;
   esac
 }
-# ats_x NAME [alone|304|412]: /rww/NAME fetched with a second GET
+# ats_x NAME [alone|304|412|416]: /rww/NAME fetched with a second GET
 # following it (none, or a conditional one), the gate opened 2 s later.
 ats_x() {
   u="http://127.0.0.1:$proxy_port/rww/$1?len=$len&sent=1500000"
@@ -103,7 +106,7 @@ ats_fill() {
   done
   settle
 }
-# ats_case NAME 0|1 [alone|304|412]: the case; NAME.ev the Docs evacuated, NAME.marked
+# ats_case NAME 0|1 [alone|304|412|416]: the case; NAME.ev the Docs evacuated, NAME.marked
 # the reads marked for hit evacuation, NAME.after the object's status after
 # the lap (only-if-cached).
 ats_case() {
@@ -131,6 +134,7 @@ ats_case p0 0
 ats_case alone 0 alone
 ats_case n304 0 304
 ats_case n412 0 412
+ats_case n416 0 416
 
 # --- cyclone-d ---
 start_d() { # DIR LOG
@@ -153,7 +157,7 @@ d_put() {
   out=$(python3 -I "$here/cut.py" $dport "$(enc "http://127.0.0.1:$origin_port/rww/$1")" "$2" 0 gate "$tmp/$1.gate" 2>&1)
   echo "$out" | grep -q "^201 " || problem "cyclone-d: the PUT of /rww/$1: $out"
 }
-# d_x NAME [alone|304|412]: /rww/NAME's upload held after 1500000 bytes, a GET
+# d_x NAME [alone|304|412|416]: /rww/NAME's upload held after 1500000 bytes, a GET
 # following it 1 s later (none, or a conditional one), the gate opened 2 s after that.
 d_x() {
   u="http://127.0.0.1:$origin_port/rww/$1"
@@ -171,7 +175,7 @@ d_x() {
   if [ -n "$b" ]; then wait "$b" || true; fi
   grep -q "^201 " "$tmp/$1.put" || problem "cyclone-d: the PUT of /rww/$1: $(cat "$tmp/$1.put")"
 }
-d_case() { # NAME 0|1 [alone|304|412]
+d_case() { # NAME 0|1 [alone|304|412|416]
   copy "$tmp/c$1"
   start_d "$tmp/c$1" "$tmp/c$1.log"
   if [ "$2" = 0 ]; then for i in $(seq 13); do d_put "cw$1$i" $big; done; fi
@@ -194,31 +198,36 @@ d_case p0 0
 d_case alone 0 alone
 d_case n304 0 304
 d_case n412 0 412
+d_case n416 0 416
 
 # --- the comparison ---
 # The following GETs' answers: a 304 or 412 from cyclone-d can only come
 # from the store under way (the object is not in the directory before it
 # ends; a miss is a 404).
-for c in p1 p0 n304 n412; do
+for c in p1 p0 n304 n412 n416; do
   w=$(want "${c#n}")
   a=$(sed -n '1s/^HTTP[^ ]* \([0-9]*\).*/\1/p' "$tmp/x$c.h")
   d=$(sed -n '1s/^HTTP[^ ]* \([0-9]*\).*/\1/p' "$tmp/cx$c.h")
   if [ "$a" != "$w" ] || [ "$d" != "$w" ]; then problem "$c: the following GET answered $a by ATS, $d by cyclone-d ($w expected)"; fi
 done
-for c in p1 p0 alone n304 n412; do
+for c in p1 p0 alone n304 n412 n416; do
   a="$(cat "$tmp/$c.ev") evacuated, $(cat "$tmp/$c.held") held, $(cat "$tmp/$c.fixed") refiled"
   d="$(cat "$tmp/c$c.ev") evacuated, $(cat "$tmp/c$c.held") held, $(cat "$tmp/c$c.fixed") refiled"
   if [ "$a" != "$d" ]; then problem "$c: ATS $a, cyclone-d $d"; fi
   if [ "$(cat "$tmp/$c.after")" = 200 ]; then problem "$c: ATS still serves the object after the lap"; fi
   if [ "$(cat "$tmp/c$c.after")" = 200 ]; then problem "$c: cyclone-d still serves the object after the lap"; fi
 done
-if [ "$(cat "$tmp/p1.marked")" != 1 ] || [ "$(cat "$tmp/p0.marked")" != 1 ] || [ "$(cat "$tmp/n304.marked")" != 1 ] || [ "$(cat "$tmp/n412.marked")" != 1 ]; then
-  problem "ATS did not mark the following read for hit evacuation once in each case: $(cat "$tmp/p1.marked"), $(cat "$tmp/p0.marked"), $(cat "$tmp/n304.marked"), $(cat "$tmp/n412.marked")"
+if [ "$(cat "$tmp/p1.marked")" != 1 ] || [ "$(cat "$tmp/p0.marked")" != 1 ] || [ "$(cat "$tmp/n304.marked")" != 1 ] || [ "$(cat "$tmp/n412.marked")" != 1 ] || [ "$(cat "$tmp/n416.marked")" != 1 ]; then
+  problem "ATS did not mark the following read for hit evacuation once in each case: $(cat "$tmp/p1.marked"), $(cat "$tmp/p0.marked"), $(cat "$tmp/n304.marked"), $(cat "$tmp/n412.marked"), $(cat "$tmp/n416.marked")"
 fi
+# A 416 could come from the origin (ATS tunnels a range it cannot serve
+# from the cache): the origin was asked once for the object.
+n=$(grep -c "^xn416 " "$tmp/o/requests" || true)
+if [ "$n" != 1 ]; then problem "n416: ATS asked the origin $n times for the object (once expected)"; fi
 if [ "$(cat "$tmp/p1.ev")" != 0 ]; then problem "phase 1: ATS evacuated $(cat "$tmp/p1.ev") Docs (none expected)"; fi
-for c in p0 n304 n412; do
+for c in p0 n304 n412 n416; do
   if [ "$(cat "$tmp/$c.ev")" = 0 ]; then problem "$c: ATS evacuated nothing (the earliest fragment and those after it expected)"; fi
 done
 if [ "$(cat "$tmp/alone.ev")" != 0 ]; then problem "control: with no read, ATS evacuated $(cat "$tmp/alone.ev") Docs"; fi
-echo "phase 1: the read marked, nothing evacuated, by ATS and cyclone-d ($(cat "$tmp/cp1.ev")); phase 0: $(cat "$tmp/p0.ev") Docs evacuated ($(cat "$tmp/p0.held") held, $(cat "$tmp/p0.fixed") refiled) by ATS, $(cat "$tmp/cp0.ev") ($(cat "$tmp/cp0.held"), $(cat "$tmp/cp0.fixed")) by cyclone-d; with no read: $(cat "$tmp/alone.ev") and $(cat "$tmp/calone.ev"); a 304: $(cat "$tmp/n304.ev") and $(cat "$tmp/cn304.ev"); a 412: $(cat "$tmp/n412.ev") and $(cat "$tmp/cn412.ev"); the object lost after the lap in each"
+echo "phase 1: the read marked, nothing evacuated, by ATS and cyclone-d ($(cat "$tmp/cp1.ev")); phase 0: $(cat "$tmp/p0.ev") Docs evacuated ($(cat "$tmp/p0.held") held, $(cat "$tmp/p0.fixed") refiled) by ATS, $(cat "$tmp/cp0.ev") ($(cat "$tmp/cp0.held"), $(cat "$tmp/cp0.fixed")) by cyclone-d; with no read: $(cat "$tmp/alone.ev") and $(cat "$tmp/calone.ev"); a 304: $(cat "$tmp/n304.ev") and $(cat "$tmp/cn304.ev"); a 412: $(cat "$tmp/n412.ev") and $(cat "$tmp/cn412.ev"); a 416: $(cat "$tmp/n416.ev") and $(cat "$tmp/cn416.ev"); the object lost after the lap in each"
 echo "$problems problems"

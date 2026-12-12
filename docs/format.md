@@ -1089,7 +1089,8 @@ of the body was pulled; the entries are checked valid
 before forcing with laps counted (`dir.stillValid`), stricter than
 `dir_valid`; an unsatisfiable
 range is answered without reading the earliest fragment (see "A read that
-finds no first fragment"); the run since the last sync is checked again
+finds no first fragment"), so it does not hit-evacuate (a read following
+a store does, as ATS's: docs/service.md); the run since the last sync is checked again
 before each buffer is written, since readers can add to what evacuation
 writes after a store was checked.
 
@@ -1120,7 +1121,7 @@ bytes. Unit tests: a reader's block
 evacuated and left, its fragments moved; released while its Doc is read;
 taken over by a scan; the hit window around the stripe's end. Not reached
 by a check: a 304 or 412 counting as a hit for a cached object (check 31
-reaches it for a read following a store); several readers of one
+reaches it, and a 416, for a read following a store); several readers of one
 object.
 
 ### Adding an alternate to a cached object (`CacheVC::updateVector`)

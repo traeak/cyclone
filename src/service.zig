@@ -590,6 +590,10 @@ pub const Service = struct {
         }
         var br: object.ByteRange = .{ .start = 0, .end = f.body_len };
         if (ranged) br = range.?.resolve(f.body_len) orelse {
+            // A 416 the same way (`do_range_setup_if_necessary`, then
+            // `build_response_from_cache`'s `NOT_SATISFIABLE` branch:
+            // `INTERNAL_CACHE_NOOP`, the read closed unread).
+            svc.touchWriter(key, f);
             const fields = try arena.alloc(Field, 3);
             fields[0] = .{ .name = "Content-Range", .value = try std.fmt.allocPrint(arena, "bytes */{d}", .{f.body_len}) };
             fields[1] = json_type[0];
